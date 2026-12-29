@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# KodaOS 2.0 Instant LAN File Drop (share any folder/file to your phone with zero cables!)
+set -u
+TARGET="${1:-$HOME/Pictures/Screenshots}"
+PORT="${2:-8787}"
+IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1)"
+URL="http://${IP:-localhost}:${PORT}"
+
+echo "════════════════════════════════════════════════════════"
+echo "  VetraOS LAN Drop — Instant File Share to Phone / PC"
+echo "════════════════════════════════════════════════════════"
+echo "  Serving : $TARGET"
+echo "  Open URL: $URL"
+echo "  Press Ctrl+C to stop sharing."
+echo ""
+ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
+cd "$TARGET" 2>/dev/null || cd "$HOME"
+python3 -m http.server "$PORT" --bind 0.0.0.0

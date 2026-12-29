@@ -1,0 +1,22 @@
+[Default Applications]
+application/x-ms-dos-executable=vibe-exe.desktop
+application/x-msdownload=vibe-exe.desktop
+application/x-msi=vibe-exe.desktop
+application/vnd.microsoft.portable-executable=vibe-exe.desktop
+application/zip=org.gnome.FileRoller.desktop
+application/x-7z-compressed=org.gnome.FileRoller.desktop
+application/x-rar=org.gnome.FileRoller.desktop
+application/x-tar=org.gnome.FileRoller.desktop
+application/gzip=org.gnome.FileRoller.desktop
+application/pdf=org.gnome.Evince.desktop
+image/png=imv.desktop
+image/jpeg=imv.desktop
+image/webp=imv.desktop
+image/gif=imv.desktop
+video/mp4=mpv.desktop
+video/x-matroska=mpv.desktop
+video/webm=mpv.desktop
+audio/mpeg=mpv.desktop
+audio/flac=mpv.desktop
+text/plain=org.xfce.mousepad.desktop
+inode/directory=thunar.desktop

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# VetraOS 2.0 Audio Auto-Initializer for ASUS TUF A15 (Realtek ALC256 + AMD/NVIDIA HDMI)
+# 1. Unmutes hardware ALSA Master/Speaker/Headphone/PCM channels on every card
+# 2. Ensures PipeWire + pipewire-pulse + WirePlumber are running cleanly
+# 3. Auto-selects Analog Stereo (laptop speakers) if default sink accidentally landed on HDMI
+set -u
+
+# 1. Unmute hardware ALSA controls on all sound cards (fixes silent-on-boot ALC256!)
+for card in /proc/asound/card[0-9]*; do
+  [ -d "$card" ] || continue
+  cnum="${card##*card}"
+  for ctrl in Master Speaker Front Headphone PCM "Auto-Mute Mode"; do
+    if [ "$ctrl" = "Auto-Mute Mode" ]; then
+      amixer -c "$cnum" sset "$ctrl" Enabled >/dev/null 2>&1 || true
+    else
+      amixer -c "$cnum" sset "$ctrl" 85% unmute >/dev/null 2>&1 || true
+    fi
+  done
+done
+
+# 2. Wait briefly for PipeWire + WirePlumber to enumerate sinks (up to 6s)
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  if pactl info >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+# 3. Prefer internal Analog Stereo speakers over unplugged HDMI sinks on fresh boot
+if command -v pactl >/dev/null 2>&1; then
+  ANALOG_SINK="$(pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -iE 'analog|speaker|alc|pci.*00\.6|HiFi__Speaker' | head -n1 || true)"
+  if [ -n "$ANALOG_SINK" ]; then
+    pactl set-default-sink "$ANALOG_SINK" 2>/dev/null || true
+    pactl set-sink-mute "$ANALOG_SINK" 0 2>/dev/null || true
+    pactl set-sink-volume "$ANALOG_SINK" 80% 2>/dev/null || true
+  fi
+fi
+
+# 4. Also unmute & set sensible volume via WirePlumber
+wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 2>/dev/null || true
+wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.80 2>/dev/null || true

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Vibe Explain (Win+Shift+E) — Takes the copied error from Wayland clipboard and explains it in plain English
+set -euo pipefail
+
+CLIP="$(wl-paste 2>/dev/null || true)"
+if [ -z "$CLIP" ]; then
+  echo "Copy any terminal error or stack trace first, then press Win+Shift+E."
+  read -r -p "Press Enter to close..."
+  exit 0
+fi
+
+echo "═══════════════════════════════════════════════════════"
+echo "  Vibe Explain — Plain-English Error Diagnosis"
+echo "═══════════════════════════════════════════════════════"
+echo ""
+
+PROMPT="Explain this programming error in plain, beginner-friendly English in 4 short lines, then give the exact command or code fix:\n\n${CLIP}"
+
+if command -v ollama >/dev/null 2>&1 && ollama list 2>/dev/null | grep -q "coder"; then
+  MODEL="$(ollama list | awk 'NR==2 {print $1}')"
+  printf "%b" "$PROMPT" | ollama run "$MODEL"
+elif command -v claude >/dev/null 2>&1; then
+  claude -p "$PROMPT"
+elif command -v opencode >/dev/null 2>&1; then
+  opencode run "$PROMPT"
+else
+  echo "Captured error:"
+  echo "$CLIP"
+  echo ""
+  echo "Tip: Run 'vibe-wizard' to connect an AI API key or local Ollama model."
+fi
+
+echo ""
+read -r -p "Press Enter to close..."

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# VibeOS Doctor — verifies kernel ntsync, Wine, Rust core, IDEs, runtimes, and Agent Skills
+set -u
+
+echo "═══════════════════════════════════════════════════════"
+echo "  VetraOS 2.0 System Health & Vibe Coder's Heaven Check"
+echo "═══════════════════════════════════════════════════════"
+
+check_bin() {
+  local label="$1"
+  local bin="$2"
+  if command -v "$bin" >/dev/null 2>&1; then
+    printf "  [OK]   %-22s (%s)\n" "$label" "$(command -v "$bin")"
+  else
+    printf "  [MISS] %-22s (%s)\n" "$label" "$bin"
+  fi
+}
+
+echo ""
+echo "1. Bare Linux + Windows .exe Layer"
+if [ -e /dev/ntsync ]; then
+  echo "  [OK]   /dev/ntsync            (Linux 6.14+ kernel NT sync active)"
+else
+  echo "  [WARN] /dev/ntsync            (not loaded; Wine will use fsync/esync)"
+fi
+check_bin "Wine (.exe runner)" "wine"
+check_bin "vibe-exe" "vibe-exe"
+
+echo ""
+echo "2. Rust Desktop, Compositor & VibeOS Tools"
+check_bin "cosmic-comp" "cosmic-comp"
+check_bin "labwc (fallback)" "labwc"
+check_bin "cosmic-files" "cosmic-files"
+check_bin "Chromium Browser" "chromium"
+check_bin "vibe-shell" "vibe-shell"
+check_bin "vibe-session" "vibe-session"
+check_bin "vibe-wizard" "vibe-wizard"
+check_bin "vibe-box (sandbox)" "vibe-box"
+check_bin "vibe-stack" "vibe-stack"
+check_bin "vibe-record" "vibe-record"
+check_bin "vibe-explain" "vibe-explain"
+check_bin "Alacritty" "alacritty"
+check_bin "Zed Editor" "zed"
+check_bin "ripgrep (rg)" "rg"
+check_bin "bottom (btm)" "btm"
+
+echo ""
+echo "3. Vibe Coding IDEs & AI Agents"
+check_bin "Google Antigravity" "antigravity-app"
+check_bin "Claude Desktop" "claude-desktop"
+check_bin "VS Code" "code"
+check_bin "Claude Code CLI" "claude"
+check_bin "OpenCode CLI" "opencode"
+check_bin "Aider" "aider"
+check_bin "Goose" "goose"
+check_bin "Gemini CLI" "gemini"
+check_bin "Codex CLI" "codex"
+check_bin "skills.sh CLI" "skills"
+check_bin "Ollama" "ollama"
+
+echo ""
+echo "4. Full Dev Runtimes (React/Node, Python, Java, Rust)"
+check_bin "Node.js" "node"
+check_bin "pnpm" "pnpm"
+check_bin "Bun" "bun"
+check_bin "Python 3" "python3"
+check_bin "uv" "uv"
+check_bin "Java (OpenJDK 21)" "java"
+check_bin "Maven" "mvn"
+check_bin "Gradle" "gradle"
+check_bin "Rust (cargo)" "cargo"
+
+echo ""
+echo "5. Unified Agent Skills Vault"
+if command -v vibe-skills >/dev/null 2>&1; then
+  vibe-skills stats
+else
+  echo "  [WARN] vibe-skills binary not found in PATH"
+fi

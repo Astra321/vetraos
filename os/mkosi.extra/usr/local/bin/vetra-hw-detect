@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# VetraOS 2.2 — Universal Worldwide Hardware & Driver Auto-Detection Engine
+# Runs automatically on first boot (and anytime via `sudo vetra-hw-detect`) on ANY x86_64 PC,
+# laptop, legacy BIOS machine, or VM — installs & configures the exact drivers for the detected hardware.
+set -uo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo "$0" "$@"
+fi
+
+LOG="/var/log/vetra-hw-detect.log"
+mkdir -p /var/log /etc/systemd/system/ollama.service.d /etc/modprobe.d /etc/modules-load.d
+exec > >(tee -a "$LOG") 2>&1
+
+echo "═══════════════════════════════════════════════════════════════"
+echo "  VetraOS Universal Hardware & Driver Auto-Detector"
+echo "  $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+echo "═══════════════════════════════════════════════════════════════"
+
+PCI="$(lspci -nn 2>/dev/null || true)"
+USB="$(lsusb 2>/dev/null || true)"
+CPU_VENDOR="$(awk -F: '/vendor_id/ {gsub(/ /,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+DMI_VENDOR="$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo Unknown)"
+DMI_PRODUCT="$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo Unknown)"
+VIRT="$(systemd-detect-virt 2>/dev/null || echo none)"
+BOOT_MODE="Legacy BIOS (MBR/CSM)"
+[ -d /sys/firmware/efi ] && BOOT_MODE="UEFI x86_64"
+
+echo "Machine   : ${DMI_VENDOR} · ${DMI_PRODUCT}"
+echo "Boot Mode : ${BOOT_MODE}"
+echo "CPU       : ${CPU_VENDOR}"
+echo "VM/Virt   : ${VIRT}"
+
+PKGS=()
+
+# 1. CPU Microcode
+if [ "$CPU_VENDOR" = "GenuineIntel" ]; then
+  dpkg -s intel-microcode >/dev/null 2>&1 || PKGS+=(intel-microcode)
+elif [ "$CPU_VENDOR" = "AuthenticAMD" ]; then
+  dpkg -s amd64-microcode >/dev/null 2>&1 || PKGS+=(amd64-microcode)
+fi
+
+# 2. GPU Detection (NVIDIA, AMD, Intel, VM)
+GPU_LINES="$(echo "$PCI" | grep -iE 'vga|3d|display' || true)"
+echo "GPUs      :"
+echo "$GPU_LINES" | sed 's/^/  /'
+
+HAS_NVIDIA=0
+HAS_AMD=0
+HAS_INTEL=0
+echo "$GPU_LINES" | grep -qi "nvidia\|10de:" && HAS_NVIDIA=1
+echo "$GPU_LINES" | grep -qi "amd\|ati\|1002:" && HAS_AMD=1
+echo "$GPU_LINES" | grep -qi "intel\|8086:" && HAS_INTEL=1
+
+if [ "$HAS_AMD" -eq 1 ]; then
+  dpkg -s firmware-amd-graphics >/dev/null 2>&1 || PKGS+=(firmware-amd-graphics)
+  dpkg -s mesa-vulkan-drivers >/dev/null 2>&1 || PKGS+=(mesa-vulkan-drivers)
+fi
+
+if [ "$HAS_INTEL" -eq 1 ]; then
+  dpkg -s firmware-intel-graphics >/dev/null 2>&1 || PKGS+=(firmware-intel-graphics)
+  dpkg -s intel-media-va-driver >/dev/null 2>&1 || PKGS+=(intel-media-va-driver)
+  dpkg -s mesa-vulkan-drivers >/dev/null 2>&1 || PKGS+=(mesa-vulkan-drivers)
+fi
+
+if [ "$HAS_NVIDIA" -eq 1 ] && [ "$VIRT" = "none" ]; then
+  echo "→ NVIDIA GPU detected!"
+  for p in nvidia-driver nvidia-vulkan-icd libcuda1 nvidia-smi; do
+    dpkg -s "$p" >/dev/null 2>&1 || PKGS+=("$p")
+  done
+  cat > /etc/modprobe.d/vetra-nvidia.conf <<'EOF'
+options nvidia-drm modeset=1 fbdev=1
+EOF
+fi
+
+# 3. Wi-Fi & Bluetooth Chipset Detection
+NET_LINES="$(echo "$PCI" | grep -iE 'network|wireless|wi-fi|ethernet' || true)"
+echo "Network   :"
+echo "$NET_LINES" | sed 's/^/  /'
+
+echo "$NET_LINES" | grep -qi "intel\|8086:" && { dpkg -s firmware-iwlwifi >/dev/null 2>&1 || PKGS+=(firmware-iwlwifi); }
+echo "$NET_LINES" | grep -qi "mediatek\|14c3:" && { dpkg -s firmware-mediatek >/dev/null 2>&1 || PKGS+=(firmware-mediatek); }
+echo "$NET_LINES" | grep -qi "realtek\|10ec:" && { dpkg -s firmware-realtek >/dev/null 2>&1 || PKGS+=(firmware-realtek); }
+echo "$NET_LINES" | grep -qi "qualcomm\|atheros\|168c:\|17cb:" && { dpkg -s firmware-atheros >/dev/null 2>&1 || PKGS+=(firmware-atheros); }
+echo "$NET_LINES" | grep -qi "broadcom\|14e4:" && { dpkg -s firmware-brcm80211 >/dev/null 2>&1 || PKGS+=(firmware-brcm80211); }
+
+# 4. Audio (Intel SOF / Realtek HDA / AMD ACP)
+dpkg -s alsa-ucm-conf >/dev/null 2>&1 || PKGS+=(alsa-ucm-conf)
+dpkg -s firmware-sof-signed >/dev/null 2>&1 || PKGS+=(firmware-sof-signed)
+
+# 5. Laptop Vendor WMI / Hotkeys
+case "${DMI_VENDOR,,}" in
+  *asus*)      modprobe asus-nb-wmi 2>/dev/null || true ;;
+  *lenovo*)    modprobe thinkpad_acpi 2>/dev/null || true ;;
+  *dell*)      modprobe dell-wmi 2>/dev/null || true ;;
+  *hp*|*hewlett*) modprobe hp-wmi 2>/dev/null || true ;;
+  *apple*)     modprobe applesmc 2>/dev/null || true ;;
+esac
+
+# 6. Virtual Machine Optimization (QEMU / VirtualBox / VMware / Hyper-V)
+if [ "$VIRT" != "none" ]; then
+  echo "→ Virtual Machine (${VIRT}) detected — enabling Wayland software cursor safety..."
+  mkdir -p /etc/environment.d
+  printf "WLR_NO_HARDWARE_CURSORS=1\n" > /etc/environment.d/90-vetra-vm.conf
+  [ "$VIRT" = "kvm" ] || [ "$VIRT" = "qemu" ] && { dpkg -s qemu-guest-agent >/dev/null 2>&1 || PKGS+=(qemu-guest-agent); }
+  [ "$VIRT" = "vmware" ] && { dpkg -s open-vm-tools >/dev/null 2>&1 || PKGS+=(open-vm-tools); }
+fi
+
+# Install any missing detected hardware packages if online
+if [ ${#PKGS[@]} -gt 0 ]; then
+  echo "→ Missing hardware packages detected: ${PKGS[*]}"
+  if ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 || curl -sf --max-time 3 https://deb.debian.org >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install -y --no-install-recommends "${PKGS[@]}" || true
+  else
+    echo "  (Offline right now — connect Wi-Fi and run 'sudo vetra-hw-detect' to install these packages.)"
+  fi
+else
+  echo "✓ All detected hardware drivers & firmware are already installed!"
+fi
+
+# 7. Auto-Tune Local Ollama Backend for Detected GPU (Zero CUDA mismatch on ANY GPU!)
+OLLAMA_BACKEND="cpu"
+OLLAMA_FA="0"
+if [ "$HAS_NVIDIA" -eq 1 ] && command -v nvidia-smi >/dev/null 2>&1; then
+  NV_MAJOR="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 || echo 0)"
+  if [ "${NV_MAJOR:-0}" -ge 570 ] 2>/dev/null; then
+    OLLAMA_BACKEND="cuda"
+    OLLAMA_FA="1"
+    echo "→ Ollama GPU Profile: NVIDIA CUDA 12.8+ (driver ${NV_MAJOR}.x)"
+  else
+    OLLAMA_BACKEND="vulkan"
+    OLLAMA_FA="0"
+    echo "→ Ollama GPU Profile: NVIDIA Vulkan GPU (driver ${NV_MAJOR}.x < 570 — avoids CUDA 12.8 mismatch!)"
+  fi
+elif [ "$HAS_AMD" -eq 1 ] || [ "$HAS_INTEL" -eq 1 ]; then
+  OLLAMA_BACKEND="vulkan"
+  OLLAMA_FA="0"
+  echo "→ Ollama GPU Profile: Mesa Vulkan GPU (AMD/Intel)"
+else
+  echo "→ Ollama GPU Profile: CPU (AVX2 / x86_64)"
+fi
+
+cat > /etc/systemd/system/ollama.service.d/vetra-auto-gpu.conf <<EOF
+[Service]
+Environment="OLLAMA_MAX_LOADED_MODELS=1"
+Environment="OLLAMA_NUM_PARALLEL=1"
+Environment="OLLAMA_CONTEXT_LENGTH=4096"
+Environment="OLLAMA_GPU_OVERHEAD=536870912"
+Environment="OLLAMA_KEEP_ALIVE=5m"
+Environment="OLLAMA_FLASH_ATTENTION=${OLLAMA_FA}"
+$( [ "$OLLAMA_BACKEND" = "vulkan" ] && echo 'Environment="OLLAMA_VULKAN=1"' )
+EOF
+
+# Remove legacy TUF-specific drop-in if replaced by universal auto-gpu drop-in
+rm -f /etc/systemd/system/ollama.service.d/vetra-tuf-a15.conf
+systemctl daemon-reload 2>/dev/null || true
+systemctl restart ollama 2>/dev/null || true
+
+# 8. Refresh Backlight permissions & Audio sink routing
+[ -x /usr/local/bin/vetra-brightness ] && /usr/local/bin/vetra-brightness init 2>/dev/null || true
+[ -x /usr/local/bin/vetra-audio-init ] && /usr/local/bin/vetra-audio-init 2>/dev/null || true
+
+touch /var/lib/vetra-hw-detected
+echo "✓ VetraOS Universal Hardware Auto-Detection complete! (Log: ${LOG})"

@@ -1,0 +1,17 @@
+/* KodaOS 1.1 Obsidian — Unified sleek GTK4 styling */
+window, .background {
+  background-color: #0b101b;
+  color: #e6edf7;
+}
+
+button {
+  border-radius: 9px;
+}
+
+entry {
+  border-radius: 10px;
+}
+
+scrollbar slider {
+  border-radius: 999px;
+}

@@ -1,0 +1,20 @@
+# VibeOS Windows-Familiar Compositor Profile for cosmic-comp
+# Floating windows by default (with optional per-workspace tiling via Win+Y)
+
+[windows]
+default_mode = "floating"
+focus_follows_cursor = false
+center_new_windows = true
+
+[shortcuts]
+open_start = "Super"
+open_vibe_hub = "Super+Space"
+open_files = "Super+E"
+open_terminal = "Super+T"
+open_run_exe = "Super+R"
+switch_window = "Alt+Tab"
+close_window = "Alt+F4"
+toggle_tiling = "Super+Y"
+snap_left = "Super+Left"
+snap_right = "Super+Right"
+maximize = "Super+Up"

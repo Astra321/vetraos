@@ -1,0 +1,13 @@
+{
+  "workbench.colorTheme": "Default Dark Modern",
+  "editor.fontFamily": "'JetBrains Mono', monospace",
+  "editor.fontLigatures": true,
+  "editor.fontSize": 13.5,
+  "editor.formatOnSave": true,
+  "editor.minimap.enabled": false,
+  "editor.smoothScrolling": true,
+  "terminal.integrated.fontFamily": "'JetBrains Mono', monospace",
+  "window.titleBarStyle": "custom",
+  "files.autoSave": "afterDelay",
+  "telemetry.telemetryLevel": "off"
+}

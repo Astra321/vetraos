@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "═══════════════════════════════════════════════════════════"
+echo "  VibeOS Post-Install Provisioner (Vibe Coder's Heaven)"
+echo "═══════════════════════════════════════════════════════════"
+
+export DEBIAN_FRONTEND=noninteractive
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d /usr/share/keyrings /usr/local/bin /usr/share/vibeos/skills/curated
+
+# 1. Enable 32-bit multiarch for full Windows .exe (Win32 + Win64) compatibility
+dpkg --add-architecture i386 || true
+
+# 2. Add Official APT Repositories: VS Code, Claude Desktop, Google Antigravity, GitHub CLI
+echo "[1/7] Adding official APT repositories (VS Code, Claude Desktop, Antigravity, gh)..."
+
+# Microsoft VS Code
+curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
+  | gpg --dearmor --yes -o /usr/share/keyrings/microsoft.gpg || true
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/code stable main" \
+  > /etc/apt/sources.list.d/vscode.list
+
+# Anthropic Claude Desktop
+curl -fsSLo /usr/share/keyrings/claude-desktop-archive-keyring.asc \
+  https://downloads.claude.ai/claude-desktop/key.asc || true
+echo "deb [signed-by=/usr/share/keyrings/claude-desktop-archive-keyring.asc] https://downloads.claude.ai/claude-desktop/apt/stable stable main" \
+  > /etc/apt/sources.list.d/claude-desktop.list
+
+# Google Antigravity IDE
+curl -fsSL https://us-central1-apt.pkg.dev/doc/repo-signing-key.gpg \
+  | gpg --dearmor --yes -o /usr/share/keyrings/antigravity-repo-key.gpg || true
+echo "deb [signed-by=/usr/share/keyrings/antigravity-repo-key.gpg] https://us-central1-apt.pkg.dev/projects/antigravity-auto-updater-dev/ antigravity-app-debian main" \
+  > /etc/apt/sources.list.d/antigravity-app.list
+
+# GitHub CLI
+curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+  -o /usr/share/keyrings/githubcli-archive-keyring.gpg || true
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+  > /etc/apt/sources.list.d/github-cli.list
+
+apt-get update || true
+
+# 3. Create default 'vibe' user early so user-scoped IDEs/agents install cleanly for vibe
+echo "[2/7] Creating default 'vibe' user with auto-login into VibeOS Rust Wayland session..."
+if ! id -u vibe >/dev/null 2>&1; then
+  useradd -m -s /bin/bash -G sudo,video,render,audio,input,plugdev vibe
+  echo "vibe:vibe" | chpasswd
+  echo "vibe ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/vibe
+  chmod 0440 /etc/sudoers.d/vibe
+fi
+
+# 4. Install IDEs, Desktop AI Apps, Wine32, and File Explorer
+echo "[3/7] Installing VS Code, Claude Desktop, Antigravity, gh, File Explorer, and Wine32..."
+apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" code gh thunar || true
+apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" wine32:i386 || true
+apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" claude-desktop || echo "[warn] claude-desktop skipped; run 'sudo apt install claude-desktop' after boot"
+apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" antigravity-app || echo "[warn] antigravity-app skipped; run 'sudo apt install antigravity-app' after boot"
+apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" cosmic-comp cosmic-files || echo "[info] cosmic-comp/cosmic-files unavailable in snapshot; labwc + thunar fallback ready"
+
+# Ensure 'cosmic-files' command falls back cleanly to Thunar if cosmic-files wasn't in Debian snapshot
+if ! command -v cosmic-files >/dev/null 2>&1 && command -v thunar >/dev/null 2>&1; then
+  ln -sf "$(command -v thunar)" /usr/local/bin/cosmic-files
+fi
+
+# Install Zed (Rust GPU Code Editor) for user 'vibe' and link globally
+su - vibe -c "curl -f https://zed.dev/install.sh | ZED_CHANNEL=stable sh" || true
+if [ -x /home/vibe/.local/bin/zed ]; then
+  ln -sf /home/vibe/.local/bin/zed /usr/local/bin/zed
+fi
+
+# 5. Install Node.js 22 LTS (NodeSource) + React ecosystem (pnpm, bun) + Python uv + Vibe Coding CLIs
+echo "[4/7] Installing Node.js 22 LTS, Bun, pnpm, uv, Claude Code, OpenCode, Aider, Goose, skills.sh, Ollama..."
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash - || true
+apt-get install -y --no-install-recommends nodejs || true
+if command -v npm >/dev/null 2>&1; then
+  npm install -g pnpm typescript vite create-vite create-next-app @anthropic-ai/claude-code @google/gemini-cli @openai/codex skills || true
+fi
+
+# Bun (ultra-fast JS/TS/React runtime)
+curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash || true
+
+# uv (Rust-powered ultra-fast Python package & venv manager) + Aider
+curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh || true
+su - vibe -c "UV_TOOL_BIN_DIR=/home/vibe/.local/bin /usr/local/bin/uv tool install aider-chat" || true
+
+# OpenCode & Goose (open-source terminal coding agents) installed for user 'vibe'
+su - vibe -c "curl -fsSL https://opencode.ai/install | bash" || true
+su - vibe -c "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash" || true
+
+# Ollama (local LLM runner with NVIDIA GTX 1650 CUDA support)
+curl -fsSL https://ollama.com/install.sh | sh || true
+
+# 6. Pre-warm React / Vite / Tailwind starter template dependencies
+echo "[5/7] Pre-warming React 19 + Vite + TypeScript + Tailwind Vibe Starter..."
+if [ -d /home/vibe/Templates/react-vibe-starter ]; then
+  su - vibe -c "cd /home/vibe/Templates/react-vibe-starter && (pnpm install || npm install)" || true
+fi
+
+# 7. Ensure VibeOS Rust binaries are executable, sync skills & VS Code extensions
+echo "[6/7] Syncing all bundled local (199) + curated (10 packs) skills for user 'vibe'..."
+chmod +x /usr/local/bin/vibe-* 2>/dev/null || true
+su - vibe -c "/usr/local/bin/vibe-skills sync" || true
+
+if command -v code >/dev/null 2>&1; then
+  echo "[7/7] Installing VS Code React, TypeScript, Tailwind, Rust, Python, and Java extensions..."
+  for ext in \
+    dsznajder.es7-react-js-snippets \
+    bradlc.vscode-tailwindcss \
+    dbaeumer.vscode-eslint \
+    esbenp.prettier-vscode \
+    rust-lang.rust-analyzer \
+    ms-python.python \
+    vscjava.vscode-java-pack; do
+    su - vibe -c "code --install-extension $ext --force" || true
+  done
+fi
+
+# Enable NetworkManager, Bluetooth (MT7921 BLE mouse/earbuds), power-profiles, & binfmt
+systemctl enable NetworkManager.service || true
+systemctl enable bluetooth.service || true
+systemctl enable power-profiles-daemon.service || true
+systemctl enable systemd-binfmt.service || true
+
+# Rebuild initramfs so live-boot, amd64-microcode, NVMe, AMD GPU, NVIDIA, and MT7921 firmware are baked in
+update-initramfs -u -k all || true
+
+# Clean apt caches inside image to keep ISO compact
+apt-get clean || true
+
+echo "✓ VibeOS image provisioning complete!"

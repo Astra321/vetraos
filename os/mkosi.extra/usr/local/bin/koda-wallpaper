@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# KodaOS live Wayland wallpaper switcher (Obsidian Flow / Aurora Prism)
+set -euo pipefail
+
+THEME="${1:-obsidian}"
+ASSETS="/usr/share/kodaos/assets"
+
+case "$THEME" in
+  aurora)   IMG="${ASSETS}/wallpaper-aurora.png" ;;
+  obsidian) IMG="${ASSETS}/wallpaper-obsidian.png" ;;
+  *)        IMG="$THEME" ;;
+esac
+
+if [ ! -f "$IMG" ]; then
+  echo "[koda-wallpaper] Wallpaper not found: $IMG"
+  exit 0
+fi
+
+pkill -x swaybg 2>/dev/null || true
+if command -v swaybg >/dev/null 2>&1; then
+  swaybg -i "$IMG" -m fill >/dev/null 2>&1 &
+fi

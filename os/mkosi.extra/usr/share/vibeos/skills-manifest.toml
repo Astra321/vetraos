@@ -1,0 +1,82 @@
+# Curated Top-Starred GitHub Agent Skills Manifest for VibeOS
+# Synced automatically by `vibe-skills pull-curated` and bundled into the ISO
+
+[[repos]]
+id = "mattpocock-skills"
+repo = "mattpocock/skills"
+name = "Matt Pocock Skills"
+category = "Engineering"
+stars_hint = "~350k ★"
+description = "Composable engineering skills including Grill Me, Handoff, and structured planning workflows."
+
+[[repos]]
+id = "superpowers"
+repo = "obra/superpowers"
+name = "Obra Superpowers"
+category = "Engineering"
+stars_hint = "~340k ★"
+description = "Full agentic software engineering methodology: brainstorming, writing plans, TDD, and subagent code review."
+
+[[repos]]
+id = "ecc"
+repo = "affaan-m/everything-claude-code"
+name = "Everything Claude Code (ECC)"
+category = "Agents & AI"
+stars_hint = "~328k ★"
+description = "All-in-one pack of 300+ skills, agents, hooks, memory rules, and security checks for Claude Code."
+
+[[repos]]
+id = "karpathy-skills"
+repo = "multica-ai/andrej-karpathy-skills"
+name = "Andrej Karpathy Skills"
+category = "Engineering"
+stars_hint = "~241k ★"
+description = "Strict anti-slop coding discipline: think before coding, minimal diffs, zero silent assumptions, verifiable checks."
+
+[[repos]]
+id = "ponytail"
+repo = "DietrichGebert/ponytail"
+name = "Ponytail"
+category = "Engineering"
+stars_hint = "~215k ★"
+description = "The 'lazy senior engineer' skill: minimum code required, YAGNI discipline, anti-bloat audits, and debt ledger."
+
+[[repos]]
+id = "anthropics-skills"
+repo = "anthropics/skills"
+name = "Anthropic Official Skills"
+category = "Agents & AI"
+stars_hint = "~210k ★"
+description = "Official Anthropic Agent Skills for frontend design, Playwright testing, MCP servers, PDF/DOCX/PPTX/XLSX, and skill creation."
+
+[[repos]]
+id = "ui-ux-pro-max"
+repo = "nextlevelbuilder/ui-ux-pro-max-skill"
+name = "UI/UX Pro Max"
+category = "Design & UI"
+stars_hint = "~170k ★"
+description = "Cohesive frontend design systems with curated palettes, typography pairings, and anti-generic UI standards."
+
+[[repos]]
+id = "gstack"
+repo = "garrytan/gstack"
+name = "GStack (Garry Tan)"
+category = "Agents & AI"
+stars_hint = "~145k ★"
+description = "Turns your AI coder into a full engineering team with architecture reviews, live QA, and security audits."
+
+[[repos]]
+id = "caveman"
+repo = "JuliusBrussee/caveman"
+name = "Caveman"
+category = "Utilities"
+stars_hint = "~127k ★"
+description = "Action-first, ultra-concise output mode that strips conversational fluff and saves up to 65% tokens."
+
+[[repos]]
+id = "addyosmani-skills"
+repo = "addyosmani/agent-skills"
+name = "Addy Osmani Agent Skills"
+category = "Engineering"
+stars_hint = "~124k ★"
+description = "Structured web-quality engineering workflow (/spec, /plan, /build, /test, /review, /ship)."

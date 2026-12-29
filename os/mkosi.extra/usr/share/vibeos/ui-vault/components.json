@@ -1,0 +1,242 @@
+[
+  {
+    "id": "split-text",
+    "name": "SplitText",
+    "category": "Text",
+    "source": "React Bits",
+    "description": "Staggered per-character spring reveal for editorial hero headlines.",
+    "deps": "framer-motion \u00b7 Tailwind",
+    "filename": "SplitText.tsx",
+    "code": "import { motion } from \"framer-motion\";\n\ninterface SplitTextProps {\n  text: string;\n  className?: string;\n  delayStep?: number;\n}\n\nexport function SplitText({ text, className = \"\", delayStep = 0.03 }: SplitTextProps) {\n  return (\n    <span className={`inline-flex flex-wrap ${className}`} aria-label={text}>\n      {text.split(\"\").map((char, i) => (\n        <motion.span\n          key={i}\n          initial={{ opacity: 0, y: 24, filter: \"blur(6px)\" }}\n          animate={{ opacity: 1, y: 0, filter: \"blur(0px)\" }}\n          transition={{ duration: 0.45, delay: i * delayStep, ease: [0.22, 1, 0.36, 1] }}\n          className=\"inline-block whitespace-pre\"\n        >\n          {char}\n        </motion.span>\n      ))}\n    </span>\n  );\n}\n"
+  },
+  {
+    "id": "blur-text",
+    "name": "BlurText",
+    "category": "Text",
+    "source": "React Bits",
+    "description": "Word-by-word de-blur entrance triggered on scroll viewport entry.",
+    "deps": "framer-motion \u00b7 Tailwind",
+    "filename": "BlurText.tsx",
+    "code": "import { motion } from \"framer-motion\";\n\nexport function BlurText({ text, className = \"\" }: { text: string; className?: string }) {\n  return (\n    <p className={`flex flex-wrap gap-x-2 ${className}`}>\n      {text.split(\" \").map((word, idx) => (\n        <motion.span\n          key={idx}\n          initial={{ opacity: 0, y: 12, filter: \"blur(10px)\" }}\n          whileInView={{ opacity: 1, y: 0, filter: \"blur(0px)\" }}\n          viewport={{ once: true, amount: 0.6 }}\n          transition={{ duration: 0.5, delay: idx * 0.06, ease: \"easeOut\" }}\n        >\n          {word}\n        </motion.span>\n      ))}\n    </p>\n  );\n}\n"
+  },
+  {
+    "id": "shiny-text",
+    "name": "ShinyText",
+    "category": "Text",
+    "source": "React Bits",
+    "description": "Metallic light sweep across muted text \u2014 zero JS animation cost.",
+    "deps": "Pure CSS \u00b7 Tailwind",
+    "filename": "ShinyText.tsx",
+    "code": "export function ShinyText({ text, className = \"\" }: { text: string; className?: string }) {\n  return (\n    <span\n      className={`inline-block bg-clip-text text-transparent bg-[length:200%_100%] animate-[shimmer_3.2s_linear_infinite] ${className}`}\n      style={{\n        backgroundImage:\n          \"linear-gradient(110deg, #94a3b8 38%, #f8fafc 50%, #94a3b8 62%)\",\n      }}\n    >\n      {text}\n      <style>{`@keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }`}</style>\n    </span>\n  );\n}\n"
+  },
+  {
+    "id": "decrypted-text",
+    "name": "DecryptedText",
+    "category": "Text",
+    "source": "React Bits",
+    "description": "Cyber-terminal character scramble that resolves on hover or mount.",
+    "deps": "React \u00b7 Tailwind",
+    "filename": "DecryptedText.tsx",
+    "code": "import { useEffect, useState } from \"react\";\n\nconst CHARS = \"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%&*\";\n\nexport function DecryptedText({ text, className = \"\" }: { text: string; className?: string }) {\n  const [display, setDisplay] = useState(text);\n\n  const run = () => {\n    let frame = 0;\n    const id = window.setInterval(() => {\n      setDisplay(\n        text\n          .split(\"\")\n          .map((ch, idx) => (idx < frame ? ch : ch === \" \" ? \" \" : CHARS[Math.floor(Math.random() * CHARS.length)]))\n          .join(\"\")\n      );\n      frame += 0.5;\n      if (frame >= text.length) window.clearInterval(id);\n    }, 28);\n  };\n\n  useEffect(() => { run(); }, [text]);\n\n  return (\n    <span onMouseEnter={run} className={`font-mono tracking-tight cursor-default ${className}`}>\n      {display}\n    </span>\n  );\n}\n"
+  },
+  {
+    "id": "spotlight-card",
+    "name": "SpotlightCard",
+    "category": "Cards",
+    "source": "React Bits",
+    "description": "Cursor-tracking radial spotlight glow on a dark obsidian surface.",
+    "deps": "React \u00b7 Tailwind",
+    "filename": "SpotlightCard.tsx",
+    "code": "import { useState, type ReactNode, type MouseEvent } from \"react\";\n\nexport function SpotlightCard({\n  children,\n  className = \"\",\n  spotlightColor = \"rgba(56, 189, 248, 0.22)\",\n}: {\n  children: ReactNode;\n  className?: string;\n  spotlightColor?: string;\n}) {\n  const [pos, setPos] = useState({ x: 0, y: 0, opacity: 0 });\n\n  const onMove = (e: MouseEvent<HTMLDivElement>) => {\n    const rect = e.currentTarget.getBoundingClientRect();\n    setPos({ x: e.clientX - rect.left, y: e.clientY - rect.top, opacity: 1 });\n  };\n\n  return (\n    <div\n      onMouseMove={onMove}\n      onMouseLeave={() => setPos((p) => ({ ...p, opacity: 0 }))}\n      className={`relative overflow-hidden rounded-2xl border border-white/10 bg-[#0b101c] p-6 ${className}`}\n    >\n      <div\n        className=\"pointer-events-none absolute -inset-px transition-opacity duration-300\"\n        style={{\n          opacity: pos.opacity,\n          background: `radial-gradient(420px circle at ${pos.x}px ${pos.y}px, ${spotlightColor}, transparent 65%)`,\n        }}\n      />\n      <div className=\"relative z-10\">{children}</div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "tilted-card",
+    "name": "TiltedCard",
+    "category": "Cards",
+    "source": "React Bits",
+    "description": "3D perspective tilt card with smooth mouse spring physics.",
+    "deps": "React \u00b7 Tailwind",
+    "filename": "TiltedCard.tsx",
+    "code": "import { useState, type ReactNode, type MouseEvent } from \"react\";\n\nexport function TiltedCard({ children, className = \"\" }: { children: ReactNode; className?: string }) {\n  const [rot, setRot] = useState({ rx: 0, ry: 0 });\n\n  const onMove = (e: MouseEvent<HTMLDivElement>) => {\n    const r = e.currentTarget.getBoundingClientRect();\n    const px = (e.clientX - r.left) / r.width - 0.5;\n    const py = (e.clientY - r.top) / r.height - 0.5;\n    setRot({ rx: -py * 14, ry: px * 14 });\n  };\n\n  return (\n    <div style={{ perspective: 900 }}>\n      <div\n        onMouseMove={onMove}\n        onMouseLeave={() => setRot({ rx: 0, ry: 0 })}\n        style={{\n          transform: `rotateX(${rot.rx}deg) rotateY(${rot.ry}deg)`,\n          transition: \"transform 180ms cubic-bezier(0.22, 1, 0.36, 1)\",\n        }}\n        className={`rounded-2xl border border-white/10 bg-slate-950/80 p-6 shadow-2xl ${className}`}\n      >\n        {children}\n      </div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "border-beam-card",
+    "name": "BorderBeamCard",
+    "category": "Cards",
+    "source": "Motion / Obsidian",
+    "description": "Conic-gradient animated light beam orbiting a double-bezel glass card.",
+    "deps": "Pure CSS \u00b7 Tailwind",
+    "filename": "BorderBeamCard.tsx",
+    "code": "import type { ReactNode } from \"react\";\n\nexport function BorderBeamCard({ children, className = \"\" }: { children: ReactNode; className?: string }) {\n  return (\n    <div className={`relative rounded-[22px] p-[1.5px] overflow-hidden ${className}`}>\n      <div\n        className=\"absolute inset-[-100%] animate-[spin_5s_linear_infinite]\"\n        style={{\n          background:\n            \"conic-gradient(from 0deg, transparent 0 280deg, #38bdf8 320deg, #818cf8 345deg, transparent 360deg)\",\n        }}\n      />\n      <div className=\"relative z-10 h-full w-full rounded-[20.5px] bg-[#080d18] p-6\">\n        {children}\n      </div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "double-bezel-card",
+    "name": "DoubleBezelCard",
+    "category": "Cards",
+    "source": "Motion / Obsidian",
+    "description": "Concentric outer/inner machined bezel container (22px -> 17px radius).",
+    "deps": "Tailwind",
+    "filename": "DoubleBezelCard.tsx",
+    "code": "import type { ReactNode } from \"react\";\n\nexport function DoubleBezelCard({ children, className = \"\" }: { children: ReactNode; className?: string }) {\n  return (\n    <div className={`rounded-[22px] border border-sky-200/15 bg-[#080b14]/90 p-1.5 shadow-2xl ${className}`}>\n      <div className=\"rounded-[17px] border border-white/[0.06] bg-[#0d1220]/80 p-5\">\n        {children}\n      </div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "macos-dock",
+    "name": "FloatingDock",
+    "category": "Navigation",
+    "source": "React Bits",
+    "description": "Magnifying glass bottom dock with cursor-proximity scale interpolation.",
+    "deps": "framer-motion \u00b7 Tailwind",
+    "filename": "FloatingDock.tsx",
+    "code": "import { motion } from \"framer-motion\";\nimport type { ReactNode } from \"react\";\n\nexport interface DockItem {\n  id: string;\n  label: string;\n  icon: ReactNode;\n  onClick: () => void;\n}\n\nexport function FloatingDock({ items }: { items: DockItem[] }) {\n  return (\n    <div className=\"fixed bottom-4 left-1/2 -translate-x-1/2 flex items-end gap-2 rounded-2xl border border-white/15 bg-[#090d16]/85 px-3 py-2 backdrop-blur-xl shadow-2xl\">\n      {items.map((item) => (\n        <motion.button\n          key={item.id}\n          whileHover={{ scale: 1.28, y: -6 }}\n          whileTap={{ scale: 0.96 }}\n          transition={{ type: \"spring\", stiffness: 420, damping: 24 }}\n          onClick={item.onClick}\n          title={item.label}\n          className=\"flex h-11 w-11 items-center justify-center rounded-xl bg-white/[0.06] text-slate-100 hover:bg-sky-400/20\"\n        >\n          {item.icon}\n        </motion.button>\n      ))}\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "glass-navbar",
+    "name": "GlassNavbar",
+    "category": "Navigation",
+    "source": "Motion / Obsidian",
+    "description": "Sticky floating pill navigation bar with CTA and active state.",
+    "deps": "Tailwind",
+    "filename": "GlassNavbar.tsx",
+    "code": "export function GlassNavbar({\n  brand = \"Vetra\",\n  links = [\"Features\", \"Components\", \"Pricing\", \"Docs\"],\n}: {\n  brand?: string;\n  links?: string[];\n}) {\n  return (\n    <header className=\"sticky top-4 z-50 mx-auto flex max-w-4xl items-center justify-between rounded-full border border-white/10 bg-[#080c16]/80 px-5 py-2.5 backdrop-blur-xl shadow-xl\">\n      <span className=\"font-semibold tracking-tight text-white\">{brand}</span>\n      <nav className=\"hidden md:flex items-center gap-6 text-sm text-slate-300\">\n        {links.map((l) => (\n          <a key={l} href={`#${l.toLowerCase()}`} className=\"transition hover:text-sky-300\">\n            {l}\n          </a>\n        ))}\n      </nav>\n      <a\n        href=\"#start\"\n        className=\"rounded-full bg-sky-500 px-4 py-1.5 text-xs font-medium text-slate-950 transition hover:bg-sky-400\"\n      >\n        Get Started\n      </a>\n    </header>\n  );\n}\n"
+  },
+  {
+    "id": "command-palette",
+    "name": "CommandPalette",
+    "category": "Navigation",
+    "source": "Shadcn / Radix",
+    "description": "Cmd+K / Ctrl+K keyboard-first search modal with instant filtering.",
+    "deps": "React \u00b7 Tailwind",
+    "filename": "CommandPalette.tsx",
+    "code": "import { useEffect, useState } from \"react\";\n\nexport interface CmdAction {\n  id: string;\n  label: string;\n  shortcut?: string;\n  run: () => void;\n}\n\nexport function CommandPalette({ actions }: { actions: CmdAction[] }) {\n  const [open, setOpen] = useState(false);\n  const [q, setQ] = useState(\"\");\n\n  useEffect(() => {\n    const onKey = (e: KeyboardEvent) => {\n      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === \"k\") {\n        e.preventDefault();\n        setOpen((v) => !v);\n      } else if (e.key === \"Escape\") setOpen(false);\n    };\n    window.addEventListener(\"keydown\", onKey);\n    return () => window.removeEventListener(\"keydown\", onKey);\n  }, []);\n\n  if (!open) return null;\n  const filtered = actions.filter((a) => a.label.toLowerCase().includes(q.toLowerCase()));\n\n  return (\n    <div className=\"fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-24 backdrop-blur-sm\" onClick={() => setOpen(false)}>\n      <div className=\"w-full max-w-lg rounded-2xl border border-white/15 bg-[#0a0f1c] p-3 shadow-2xl\" onClick={(e) => e.stopPropagation()}>\n        <input\n          autoFocus\n          value={q}\n          onChange={(e) => setQ(e.target.value)}\n          placeholder=\"Type a command or search...\"\n          className=\"w-full rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5 text-sm text-white outline-none focus:border-sky-400\"\n        />\n        <div className=\"mt-2 max-h-64 overflow-y-auto space-y-1\">\n          {filtered.map((a) => (\n            <button\n              key={a.id}\n              onClick={() => { a.run(); setOpen(false); }}\n              className=\"flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-sm text-slate-200 hover:bg-sky-500/20\"\n            >\n              <span>{a.label}</span>\n              {a.shortcut && <kbd className=\"rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-sky-300\">{a.shortcut}</kbd>}\n            </button>\n          ))}\n        </div>\n      </div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "segmented-tabs",
+    "name": "AnimatedTabs",
+    "category": "Navigation",
+    "source": "Shadcn / Radix",
+    "description": "Spring-gliding shared-layout pill indicator tabs (Framer Motion layoutId).",
+    "deps": "framer-motion \u00b7 Tailwind",
+    "filename": "AnimatedTabs.tsx",
+    "code": "import { motion } from \"framer-motion\";\nimport { useState } from \"react\";\n\nexport function AnimatedTabs({\n  tabs,\n  onChange,\n}: {\n  tabs: string[];\n  onChange?: (tab: string) => void;\n}) {\n  const [active, setActive] = useState(tabs[0]);\n  return (\n    <div className=\"inline-flex rounded-xl border border-white/10 bg-black/40 p-1\">\n      {tabs.map((tab) => {\n        const isOn = active === tab;\n        return (\n          <button\n            key={tab}\n            onClick={() => { setActive(tab); onChange?.(tab); }}\n            className=\"relative rounded-lg px-4 py-1.5 text-xs font-medium text-slate-200\"\n          >\n            {isOn && (\n              <motion.span\n                layoutId=\"vetra-tab-pill\"\n                transition={{ type: \"spring\", stiffness: 450, damping: 32 }}\n                className=\"absolute inset-0 rounded-lg bg-sky-500/25 border border-sky-400/40\"\n              />\n            )}\n            <span className=\"relative z-10\">{tab}</span>\n          </button>\n        );\n      })}\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "aurora-bg",
+    "name": "AuroraBackground",
+    "category": "Backgrounds",
+    "source": "React Bits",
+    "description": "GPU-lightweight flowing obsidian aurora gradient backdrop.",
+    "deps": "Pure CSS \u00b7 Tailwind",
+    "filename": "AuroraBackground.tsx",
+    "code": "import type { ReactNode } from \"react\";\n\nexport function AuroraBackground({ children }: { children: ReactNode }) {\n  return (\n    <div className=\"relative min-h-screen overflow-hidden bg-[#060912] text-white\">\n      <div\n        className=\"pointer-events-none absolute -top-40 left-1/2 h-[540px] w-[960px] -translate-x-1/2 rounded-full opacity-35 blur-[120px]\"\n        style={{\n          background:\n            \"radial-gradient(circle at 30% 40%, #38bdf8, transparent 60%), radial-gradient(circle at 70% 50%, #6366f1, transparent 60%)\",\n        }}\n      />\n      <div className=\"relative z-10\">{children}</div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "dot-grid-bg",
+    "name": "DotGridBackground",
+    "category": "Backgrounds",
+    "source": "React Bits",
+    "description": "Subtle radial-masked architectural dot grid for SaaS heroes.",
+    "deps": "Pure CSS \u00b7 Tailwind",
+    "filename": "DotGridBackground.tsx",
+    "code": "import type { ReactNode } from \"react\";\n\nexport function DotGridBackground({ children }: { children: ReactNode }) {\n  return (\n    <div className=\"relative min-h-[420px] bg-[#070a13] overflow-hidden\">\n      <div\n        className=\"pointer-events-none absolute inset-0 opacity-40\"\n        style={{\n          backgroundImage: \"radial-gradient(rgba(148,163,184,0.35) 1px, transparent 1px)\",\n          backgroundSize: \"24px 24px\",\n          maskImage: \"radial-gradient(ellipse at center, black 45%, transparent 80%)\",\n        }}\n      />\n      <div className=\"relative z-10\">{children}</div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "particles-canvas",
+    "name": "ParticlesCanvas",
+    "category": "Backgrounds",
+    "source": "React Bits",
+    "description": "Zero-dependency HTML5 Canvas drifting starfield with smooth 60fps loop.",
+    "deps": "React \u00b7 Canvas",
+    "filename": "ParticlesCanvas.tsx",
+    "code": "import { useEffect, useRef } from \"react\";\n\nexport function ParticlesCanvas({ count = 65 }: { count?: number }) {\n  const ref = useRef<HTMLCanvasElement | null>(null);\n\n  useEffect(() => {\n    const c = ref.current;\n    if (!c) return;\n    const ctx = c.getContext(\"2d\");\n    if (!ctx) return;\n    const resize = () => { c.width = c.offsetWidth; c.height = c.offsetHeight; };\n    resize();\n    window.addEventListener(\"resize\", resize);\n    const pts = Array.from({ length: count }, () => ({\n      x: Math.random() * c.width,\n      y: Math.random() * c.height,\n      vx: (Math.random() - 0.5) * 0.35,\n      vy: (Math.random() - 0.5) * 0.35,\n      r: Math.random() * 1.6 + 0.5,\n    }));\n    let raf = 0;\n    const draw = () => {\n      ctx.clearRect(0, 0, c.width, c.height);\n      ctx.fillStyle = \"rgba(125, 211, 252, 0.55)\";\n      for (const p of pts) {\n        p.x = (p.x + p.vx + c.width) % c.width;\n        p.y = (p.y + p.vy + c.height) % c.height;\n        ctx.beginPath();\n        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);\n        ctx.fill();\n      }\n      raf = requestAnimationFrame(draw);\n    };\n    draw();\n    return () => { cancelAnimationFrame(raf); window.removeEventListener(\"resize\", resize); };\n  }, [count]);\n\n  return <canvas ref={ref} className=\"pointer-events-none absolute inset-0 h-full w-full\" />;\n}\n"
+  },
+  {
+    "id": "magnet-button",
+    "name": "MagnetButton",
+    "category": "Interactive",
+    "source": "React Bits",
+    "description": "Magnetic cursor-attraction wrapper for primary CTAs and icons.",
+    "deps": "React \u00b7 Tailwind",
+    "filename": "MagnetButton.tsx",
+    "code": "import { useState, type ReactNode, type MouseEvent } from \"react\";\n\nexport function MagnetButton({\n  children,\n  onClick,\n  strength = 0.28,\n}: {\n  children: ReactNode;\n  onClick?: () => void;\n  strength?: number;\n}) {\n  const [offset, setOffset] = useState({ x: 0, y: 0 });\n\n  const onMove = (e: MouseEvent<HTMLButtonElement>) => {\n    const r = e.currentTarget.getBoundingClientRect();\n    setOffset({\n      x: (e.clientX - (r.left + r.width / 2)) * strength,\n      y: (e.clientY - (r.top + r.height / 2)) * strength,\n    });\n  };\n\n  return (\n    <button\n      onMouseMove={onMove}\n      onMouseLeave={() => setOffset({ x: 0, y: 0 })}\n      onClick={onClick}\n      style={{\n        transform: `translate(${offset.x}px, ${offset.y}px)`,\n        transition: \"transform 160ms cubic-bezier(0.22, 1, 0.36, 1)\",\n      }}\n      className=\"rounded-full bg-sky-500 px-6 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-sky-500/25 hover:bg-sky-400\"\n    >\n      {children}\n    </button>\n  );\n}\n"
+  },
+  {
+    "id": "animated-list",
+    "name": "AnimatedList",
+    "category": "Interactive",
+    "source": "React Bits",
+    "description": "Staggered entrance list for notifications, activity feeds, or tasks.",
+    "deps": "framer-motion \u00b7 Tailwind",
+    "filename": "AnimatedList.tsx",
+    "code": "import { motion } from \"framer-motion\";\n\nexport function AnimatedList({ items }: { items: { id: string; title: string; meta: string }[] }) {\n  return (\n    <div className=\"space-y-2\">\n      {items.map((item, i) => (\n        <motion.div\n          key={item.id}\n          initial={{ opacity: 0, x: -16 }}\n          animate={{ opacity: 1, x: 0 }}\n          transition={{ duration: 0.35, delay: i * 0.06, ease: [0.22, 1, 0.36, 1] }}\n          className=\"flex items-center justify-between rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3\"\n        >\n          <span className=\"text-sm font-medium text-white\">{item.title}</span>\n          <span className=\"text-xs text-slate-400\">{item.meta}</span>\n        </motion.div>\n      ))}\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "glass-modal",
+    "name": "GlassDialog",
+    "category": "Interactive",
+    "source": "Shadcn / Radix",
+    "description": "Accessible Esc-dismissible modal dialog with frosted obsidian backdrop.",
+    "deps": "React \u00b7 Tailwind",
+    "filename": "GlassDialog.tsx",
+    "code": "import { useEffect, type ReactNode } from \"react\";\n\nexport function GlassDialog({\n  open,\n  title,\n  onClose,\n  children,\n}: {\n  open: boolean;\n  title: string;\n  onClose: () => void;\n  children: ReactNode;\n}) {\n  useEffect(() => {\n    const fn = (e: KeyboardEvent) => { if (e.key === \"Escape\") onClose(); };\n    if (open) window.addEventListener(\"keydown\", fn);\n    return () => window.removeEventListener(\"keydown\", fn);\n  }, [open, onClose]);\n\n  if (!open) return null;\n  return (\n    <div className=\"fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-md\" onClick={onClose}>\n      <div className=\"w-full max-w-md rounded-2xl border border-white/15 bg-[#0a0f1c] p-6 shadow-2xl\" onClick={(e) => e.stopPropagation()}>\n        <div className=\"mb-4 flex items-center justify-between\">\n          <h3 className=\"text-base font-semibold text-white\">{title}</h3>\n          <button onClick={onClose} className=\"rounded-lg px-2 py-1 text-slate-400 hover:bg-white/10 hover:text-white\">\u00d7</button>\n        </div>\n        {children}\n      </div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "toast-stack",
+    "name": "ToastStack",
+    "category": "Interactive",
+    "source": "Shadcn / Radix",
+    "description": "Bottom-right glass notification toast stack with auto-dismiss hook.",
+    "deps": "React \u00b7 Tailwind",
+    "filename": "ToastStack.tsx",
+    "code": "import { useState } from \"react\";\n\nexport function useToasts() {\n  const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);\n  const push = (text: string) => {\n    const id = Date.now();\n    setToasts((t) => [...t, { id, text }]);\n    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3200);\n  };\n  return { toasts, push };\n}\n\nexport function ToastStack({ toasts }: { toasts: { id: number; text: string }[] }) {\n  return (\n    <div className=\"fixed bottom-5 right-5 z-50 flex flex-col gap-2\">\n      {toasts.map((t) => (\n        <div key={t.id} className=\"rounded-xl border border-sky-400/30 bg-[#0b1222]/95 px-4 py-2.5 text-sm text-white shadow-xl backdrop-blur-lg\">\n          {t.text}\n        </div>\n      ))}\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "infinite-marquee",
+    "name": "InfiniteMarquee",
+    "category": "Interactive",
+    "source": "React Bits",
+    "description": "Seamless edge-faded horizontal logo/tech ticker with hover pause.",
+    "deps": "Pure CSS \u00b7 Tailwind",
+    "filename": "InfiniteMarquee.tsx",
+    "code": "export function InfiniteMarquee({ items }: { items: string[] }) {\n  return (\n    <div className=\"group relative overflow-hidden [mask-image:linear-gradient(to_right,transparent,black_12%,black_88%,transparent)]\">\n      <div className=\"flex w-max gap-6 animate-[marquee_20s_linear_infinite] group-hover:[animation-play-state:paused]\">\n        {[...items, ...items].map((label, idx) => (\n          <span key={idx} className=\"rounded-full border border-white/10 bg-white/[0.04] px-4 py-2 text-xs text-slate-300\">\n            {label}\n          </span>\n        ))}\n      </div>\n      <style>{`@keyframes marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }`}</style>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "bento-grid",
+    "name": "BentoGrid",
+    "category": "Layouts",
+    "source": "Motion / Obsidian",
+    "description": "Asymmetric 12-column responsive bento feature showcase layout.",
+    "deps": "Tailwind",
+    "filename": "BentoGrid.tsx",
+    "code": "import type { ReactNode } from \"react\";\n\nexport function BentoGrid({ children }: { children: ReactNode }) {\n  return <div className=\"grid grid-cols-1 gap-4 md:grid-cols-12\">{children}</div>;\n}\n\nexport function BentoCell({\n  span = \"md:col-span-4\",\n  title,\n  desc,\n  children,\n}: {\n  span?: string;\n  title: string;\n  desc: string;\n  children?: ReactNode;\n}) {\n  return (\n    <div className={`${span} rounded-2xl border border-white/10 bg-[#0b101d] p-6 flex flex-col justify-between`}>\n      <div>\n        <h3 className=\"text-base font-semibold text-white\">{title}</h3>\n        <p className=\"mt-1 text-xs text-slate-400\">{desc}</p>\n      </div>\n      {children && <div className=\"mt-4\">{children}</div>}\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "pricing-grid",
+    "name": "PricingGrid",
+    "category": "Layouts",
+    "source": "Shadcn / Radix",
+    "description": "Clean 3-tier SaaS pricing section with highlighted focal plan.",
+    "deps": "Tailwind",
+    "filename": "PricingGrid.tsx",
+    "code": "export interface Tier {\n  name: string;\n  price: string;\n  featured?: boolean;\n  features: string[];\n}\n\nexport function PricingGrid({ tiers }: { tiers: Tier[] }) {\n  return (\n    <div className=\"grid gap-6 md:grid-cols-3\">\n      {tiers.map((t) => (\n        <div\n          key={t.name}\n          className={`rounded-2xl border p-6 ${\n            t.featured\n              ? \"border-sky-400/50 bg-sky-950/20 shadow-xl shadow-sky-500/10\"\n              : \"border-white/10 bg-[#0b101c]\"\n          }`}\n        >\n          <p className=\"text-sm font-medium text-sky-300\">{t.name}</p>\n          <p className=\"mt-2 text-3xl font-bold text-white\">{t.price}</p>\n          <ul className=\"mt-5 space-y-2 text-xs text-slate-300\">\n            {t.features.map((f) => <li key={f}>\u2713 {f}</li>)}\n          </ul>\n          <button className={`mt-6 w-full rounded-xl py-2.5 text-xs font-semibold ${t.featured ? \"bg-sky-400 text-slate-950\" : \"bg-white/10 text-white hover:bg-white/15\"}`}>\n            Choose {t.name}\n          </button>\n        </div>\n      ))}\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "data-table",
+    "name": "DataTable",
+    "category": "Layouts",
+    "source": "Shadcn / Radix",
+    "description": "Searchable responsive admin data table with tabular numeric alignment.",
+    "deps": "React \u00b7 Tailwind",
+    "filename": "DataTable.tsx",
+    "code": "import { useState } from \"react\";\n\nexport function DataTable<T extends Record<string, string | number>>({\n  columns,\n  rows,\n}: {\n  columns: { key: keyof T; label: string }[];\n  rows: T[];\n}) {\n  const [q, setQ] = useState(\"\");\n  const filtered = rows.filter((r) =>\n    Object.values(r).some((v) => String(v).toLowerCase().includes(q.toLowerCase()))\n  );\n  return (\n    <div className=\"rounded-2xl border border-white/10 bg-[#0b101c] p-4\">\n      <input\n        value={q}\n        onChange={(e) => setQ(e.target.value)}\n        placeholder=\"Filter rows...\"\n        className=\"mb-3 w-full max-w-xs rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-white outline-none focus:border-sky-400\"\n      />\n      <div className=\"overflow-x-auto\">\n        <table className=\"w-full text-left text-xs\">\n          <thead className=\"border-b border-white/10 text-slate-400\">\n            <tr>{columns.map((c) => <th key={String(c.key)} className=\"px-3 py-2\">{c.label}</th>)}</tr>\n          </thead>\n          <tbody className=\"divide-y divide-white/[0.06] text-slate-200 tabular-nums\">\n            {filtered.map((r, i) => (\n              <tr key={i} className=\"hover:bg-white/[0.03]\">\n                {columns.map((c) => <td key={String(c.key)} className=\"px-3 py-2.5\">{String(r[c.key])}</td>)}\n              </tr>\n            ))}\n          </tbody>\n        </table>\n      </div>\n    </div>\n  );\n}\n"
+  },
+  {
+    "id": "skeleton-shimmer",
+    "name": "SkeletonShimmer",
+    "category": "Layouts",
+    "source": "Shadcn / Radix",
+    "description": "Zero-CLS loading skeleton block with soft obsidian pulse.",
+    "deps": "Tailwind",
+    "filename": "SkeletonShimmer.tsx",
+    "code": "export function SkeletonCard() {\n  return (\n    <div className=\"rounded-2xl border border-white/10 bg-[#0b101c] p-5 space-y-3 animate-pulse\">\n      <div className=\"h-4 w-1/3 rounded-md bg-white/10\" />\n      <div className=\"h-3 w-full rounded-md bg-white/[0.07]\" />\n      <div className=\"h-3 w-4/5 rounded-md bg-white/[0.07]\" />\n    </div>\n  );\n}\n"
+  }
+]

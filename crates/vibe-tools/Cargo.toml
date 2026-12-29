@@ -1,0 +1,31 @@
+[package]
+name = "vibe-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vibe-wizard"
+path = "src/wizard.rs"
+
+[[bin]]
+name = "vibe-box"
+path = "src/box.rs"
+
+[[bin]]
+name = "vibe-stack"
+path = "src/stack.rs"
+
+[[bin]]
+name = "koda-rewind"
+path = "src/rewind.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+vibe-core.workspace = true

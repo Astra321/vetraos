@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# KodaOS 2.0 Eyedropper Screen Color Picker (Win+Shift+C)
+set -euo pipefail
+
+PT="$(slurp -p -b '#00000000' -c '#38bdf8ff' 2>/dev/null || true)"
+if [ -z "$PT" ]; then
+  exit 0
+fi
+
+TMP="/tmp/koda-pixel.png"
+grim -g "$PT" "$TMP"
+
+HEX="$(python3 - "$TMP" <<'PYEOF'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+r, g, b = im.getpixel((0, 0))
+print(f"#{r:02X}{g:02X}{b:02X}")
+PYEOF
+)"
+rm -f "$TMP"
+
+printf "%s" "$HEX" | wl-copy 2>/dev/null || true
+if command -v notify-send >/dev/null 2>&1; then
+  notify-send -a "Vetra Color Picker" "Copied $HEX" "Hex color copied to clipboard"
+fi

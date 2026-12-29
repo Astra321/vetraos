@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# VetraOS 2.0 (Obsidian) Lock Screen (Win+L, idle lock, lid-close lock)
+set -u
+if pgrep -x swaylock >/dev/null 2>&1; then
+  exit 0
+fi
+
+# Always ensure backlight isn't stuck dimmed when lock screen appears
+if [ -x /usr/local/bin/vetra-brightness ]; then
+  /usr/local/bin/vetra-brightness restore >/dev/null 2>&1 || true
+fi
+
+IMG="/usr/share/kodaos/assets/lock-obsidian.png"
+[ -f "$IMG" ] || IMG="/usr/share/kodaos/assets/wallpaper-obsidian.png"
+
+COMMON_ARGS=(
+  -f
+  --indicator-idle-visible
+  -e
+  -k
+  -l
+  -F
+  --indicator-radius 64
+  --indicator-thickness 6
+  --font "Noto Sans"
+  --font-size 16
+  --ring-color 38bdf8cc
+  --ring-clear-color 7dd3fcff
+  --ring-caps-lock-color f59e0bff
+  --ring-ver-color 6366f1ee
+  --ring-wrong-color ef4444ee
+  --key-hl-color 7dd3fcff
+  --bs-hl-color f87171ff
+  --caps-lock-key-hl-color fbbf24ff
+  --inside-color 090d16dd
+  --inside-clear-color 0f172aee
+  --inside-caps-lock-color 1f1709dd
+  --inside-ver-color 090d16ee
+  --inside-wrong-color 2a0d12ee
+  --line-color 00000000
+  --line-clear-color 00000000
+  --line-ver-color 00000000
+  --line-wrong-color 00000000
+  --separator-color 00000000
+  --text-color eef4ffff
+  --text-clear-color eef4ffff
+  --text-caps-lock-color fbbf24ff
+  --text-ver-color 7dd3fcff
+  --text-wrong-color fca5a5ff
+  --layout-bg-color 090d16cc
+  --layout-border-color 38bdf855
+  --layout-text-color cbd5e1ff
+)
+
+if [ -f "$IMG" ]; then
+  exec swaylock "${COMMON_ARGS[@]}" -i "$IMG" -s fill
+else
+  exec swaylock "${COMMON_ARGS[@]}" -c 080c14
+fi

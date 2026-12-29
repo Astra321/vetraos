@@ -1,0 +1,13 @@
+[Unit]
+Description=VetraOS Universal Hardware & Driver Auto-Detection (First Boot)
+After=network-online.target udev.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/vetra-hw-detected
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vetra-hw-detect
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

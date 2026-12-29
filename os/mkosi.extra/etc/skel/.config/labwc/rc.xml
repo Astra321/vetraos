@@ -1,0 +1,159 @@
+<?xml version="1.0"?>
+<!-- KodaOS 2.0 (Obsidian) — Smooth Windows/macOS-familiar Wayland compositor config -->
+<labwc_config>
+  <theme>
+    <name>Adwaita-dark</name>
+    <cornerRadius>12</cornerRadius>
+    <dropShadows>yes</dropShadows>
+    <titlebar layout="icon:iconify,max,close" showTitle="yes"/>
+    <font place="ActiveWindow">
+      <name>Inter</name>
+      <size>10</size>
+      <weight>semibold</weight>
+    </font>
+    <font place="InactiveWindow">
+      <name>Inter</name>
+      <size>10</size>
+    </font>
+    <font place="MenuItem">
+      <name>Inter</name>
+      <size>10</size>
+    </font>
+  </theme>
+
+  <desktops>
+    <popupTime>450</popupTime>
+    <names>
+      <name>Code</name>
+      <name>Web</name>
+      <name>AI</name>
+      <name>WinBox</name>
+    </names>
+  </desktops>
+
+  <libinput>
+    <device category="touchpad">
+      <naturalScroll>yes</naturalScroll>
+      <tap>yes</tap>
+      <tapButtonMap>lrm</tapButtonMap>
+      <clickMethod>buttonAreas</clickMethod>
+      <accelSpeed>0.2</accelSpeed>
+      <disableWhileTyping>yes</disableWhileTyping>
+    </device>
+  </libinput>
+
+  <placement>
+    <policy>center</policy>
+  </placement>
+
+  <keyboard>
+    <default/>
+    <!-- Core KodaOS Overlays & Power Tools -->
+    <keybind key="W-space">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel start"/>
+    </keybind>
+    <keybind key="W-k">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel hub"/>
+    </keybind>
+    <keybind key="W-v">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel clip"/>
+    </keybind>
+    <keybind key="W-i">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel settings"/>
+    </keybind>
+    <keybind key="W-a">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel qs"/>
+    </keybind>
+    <keybind key="W-S-a">
+      <action name="Execute" command="/usr/local/bin/vetra-ai-studio"/>
+    </keybind>
+    <keybind key="W-d">
+      <action name="ToggleShowDesktop"/>
+    </keybind>
+    <keybind key="Print">
+      <action name="Execute" command="/usr/local/bin/koda-snip"/>
+    </keybind>
+    <keybind key="W-l">
+      <action name="Execute" command="/usr/local/bin/koda-lock"/>
+    </keybind>
+    <keybind key="W-S-s">
+      <action name="Execute" command="/usr/local/bin/koda-snip"/>
+    </keybind>
+    <keybind key="W-S-c">
+      <action name="Execute" command="/usr/local/bin/koda-colorpick"/>
+    </keybind>
+    <keybind key="W-F12">
+      <action name="Execute" command="/usr/local/bin/koda-focus toggle"/>
+    </keybind>
+    <keybind key="W-e">
+      <action name="Execute" command="cosmic-files || thunar || alacritty -e yazi"/>
+    </keybind>
+    <keybind key="W-t">
+      <action name="Execute" command="alacritty"/>
+    </keybind>
+    <keybind key="W-S-r">
+      <action name="Execute" command="vibe-record"/>
+    </keybind>
+    <keybind key="W-S-e">
+      <action name="Execute" command="alacritty -e vibe-explain"/>
+    </keybind>
+
+    <!-- Window Management & Snapping -->
+    <keybind key="A-F4">
+      <action name="Close"/>
+    </keybind>
+    <keybind key="A-Tab">
+      <action name="NextWindow"/>
+    </keybind>
+    <keybind key="W-Up">
+      <action name="ToggleMaximize"/>
+    </keybind>
+    <keybind key="W-Down">
+      <action name="Iconify"/>
+    </keybind>
+    <keybind key="W-Left">
+      <action name="SnapToEdge" direction="left"/>
+    </keybind>
+    <keybind key="W-Right">
+      <action name="SnapToEdge" direction="right"/>
+    </keybind>
+
+    <!-- Virtual Workspaces (Windows 11 + Power Dev Shortcuts) -->
+    <keybind key="W-1"><action name="GoToDesktop" to="1"/></keybind>
+    <keybind key="W-2"><action name="GoToDesktop" to="2"/></keybind>
+    <keybind key="W-3"><action name="GoToDesktop" to="3"/></keybind>
+    <keybind key="W-4"><action name="GoToDesktop" to="4"/></keybind>
+    <keybind key="W-S-1"><action name="SendToDesktop" to="1" follow="yes"/></keybind>
+    <keybind key="W-S-2"><action name="SendToDesktop" to="2" follow="yes"/></keybind>
+    <keybind key="W-S-3"><action name="SendToDesktop" to="3" follow="yes"/></keybind>
+    <keybind key="W-S-4"><action name="SendToDesktop" to="4" follow="yes"/></keybind>
+    <keybind key="C-W-Left"><action name="GoToDesktop" to="left"/></keybind>
+    <keybind key="C-W-Right"><action name="GoToDesktop" to="right"/></keybind>
+
+    <!-- ASUS TUF A15 Hardware Keys with Live Glass OSD HUD -->
+    <keybind key="XF86AudioRaiseVolume">
+      <action name="Execute" command="/usr/local/bin/koda-osd vol-up"/>
+    </keybind>
+    <keybind key="XF86AudioLowerVolume">
+      <action name="Execute" command="/usr/local/bin/koda-osd vol-down"/>
+    </keybind>
+    <keybind key="XF86AudioMute">
+      <action name="Execute" command="/usr/local/bin/koda-osd vol-mute"/>
+    </keybind>
+    <keybind key="XF86MonBrightnessUp">
+      <action name="Execute" command="/usr/local/bin/koda-osd bright-up"/>
+    </keybind>
+    <keybind key="XF86MonBrightnessDown">
+      <action name="Execute" command="/usr/local/bin/koda-osd bright-down"/>
+    </keybind>
+    <keybind key="XF86AudioPlay">
+      <action name="Execute" command="playerctl play-pause"/>
+    </keybind>
+    <keybind key="XF86AudioNext">
+      <action name="Execute" command="playerctl next"/>
+    </keybind>
+    <keybind key="XF86AudioPrev">
+      <action name="Execute" command="playerctl previous"/>
+    </keybind>
+  </keyboard>
+</labwc_config>

@@ -1,0 +1,23 @@
+name: VetraOS Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Wayland & graphics dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config libssl-dev libfontconfig1-dev
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Check entire Rust workspace
+        run: cargo check --workspace
+      - name: Run unit tests
+        run: cargo test -p vibe-core

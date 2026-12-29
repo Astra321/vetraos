@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Vibe Recorder (Win+Shift+R) — Toggle 60fps Wayland demo clip recording into ~/Videos/VibeClips/
+set -euo pipefail
+
+PID_FILE="/tmp/vibe-record.pid"
+OUT_DIR="${HOME}/Videos/VibeClips"
+mkdir -p "$OUT_DIR"
+
+if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+  kill -INT "$(cat "$PID_FILE")"
+  rm -f "$PID_FILE"
+  echo "[vibe-record] Saved demo clip to $OUT_DIR"
+  exit 0
+fi
+
+OUT_FILE="${OUT_DIR}/vibe-$(date +%Y%m%d-%H%M%S).mp4"
+REGION="$(slurp 2>/dev/null || true)"
+if [ -n "$REGION" ]; then
+  wf-recorder -g "$REGION" -f "$OUT_FILE" >/dev/null 2>&1 &
+else
+  wf-recorder -f "$OUT_FILE" >/dev/null 2>&1 &
+fi
+echo $! > "$PID_FILE"
+echo "[vibe-record] Recording to $OUT_FILE (press Win+Shift+R again to stop)"

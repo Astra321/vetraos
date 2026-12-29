@@ -1,0 +1,16 @@
+{
+  "theme": "One Dark",
+  "ui_font_family": "Inter",
+  "buffer_font_family": "JetBrains Mono",
+  "buffer_font_size": 14,
+  "autosave": "on_focus_change",
+  "format_on_save": "on",
+  "telemetry": {
+    "diagnostics": false,
+    "metrics": false
+  },
+  "terminal": {
+    "font_family": "JetBrains Mono",
+    "blinking": "on"
+  }
+}

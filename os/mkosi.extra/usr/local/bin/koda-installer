@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# VetraOS 2.0 (Obsidian) Real Bare-Metal Dual-Boot NVMe Installer (UEFI GRUB2 + Windows 11 Safe)
+# Supports both --auto (from VetraOS Setup GUI) and interactive CLI mode!
+# NEVER formats Windows NTFS partitions or \EFI\Microsoft\.
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo "$0" "$@"
+fi
+
+AUTO_MODE=0
+ROOT_PART=""
+EFI_PART=""
+TARGET_USER="vibe"
+TARGET_PASS="vibe"
+TARGET_HOST="vetraos"
+TARGET_FS="btrfs"
+TARGET_TZ="Africa/Cairo"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --auto) AUTO_MODE=1; shift ;;
+    --root) ROOT_PART="${2:-}"; shift 2 ;;
+    --efi) EFI_PART="${2:-}"; shift 2 ;;
+    --user) TARGET_USER="${2:-vibe}"; shift 2 ;;
+    --password) TARGET_PASS="${2:-vibe}"; shift 2 ;;
+    --hostname) TARGET_HOST="${2:-vetraos}"; shift 2 ;;
+    --fs) TARGET_FS="${2:-btrfs}"; shift 2 ;;
+    --tz) TARGET_TZ="${2:-Africa/Cairo}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+echo "╔═══════════════════════════════════════════════════════════════════╗"
+echo "║    VetraOS 2.0 (Obsidian) Bare-Metal Dual-Boot NVMe Installer     ║"
+echo "╚═══════════════════════════════════════════════════════════════════╝"
+echo ""
+
+if [ "$AUTO_MODE" -eq 0 ]; then
+  echo "Current disks & partitions:"
+  lsblk -o NAME,PATH,SIZE,FSTYPE,PARTTYPENAME,MOUNTPOINT,LABEL
+  echo ""
+  read -r -p "Target VetraOS ROOT partition (e.g. /dev/nvme0n1p7): " ROOT_PART
+  read -r -p "Existing UEFI EFI partition   (e.g. /dev/nvme0n1p1): " EFI_PART
+  read -r -p "Username [vibe]: " U_IN
+  [ -n "$U_IN" ] && TARGET_USER="$U_IN"
+  read -r -s -p "Password [vibe]: " P_IN
+  echo ""
+  [ -n "$P_IN" ] && TARGET_PASS="$P_IN"
+  read -r -p "Filesystem (btrfs or ext4) [btrfs]: " FS_IN
+  [ -n "$FS_IN" ] && TARGET_FS="$FS_IN"
+fi
+
+IS_UEFI=0
+[ -d /sys/firmware/efi ] && IS_UEFI=1
+
+if [ "$IS_UEFI" -eq 1 ]; then
+  if [ ! -b "$ROOT_PART" ] || [ ! -b "$EFI_PART" ]; then
+    echo "ERROR: Invalid block device path (root='$ROOT_PART', efi='$EFI_PART'). Aborting."
+    exit 1
+  fi
+else
+  if [ ! -b "$ROOT_PART" ]; then
+    echo "ERROR: Invalid root block device path (root='$ROOT_PART'). Aborting."
+    exit 1
+  fi
+fi
+
+# Strict safety guards — NEVER touch Windows NTFS or mounted live medium!
+FS_CHECK="$(blkid -s TYPE -o value "$ROOT_PART" 2>/dev/null || true)"
+if [ "$FS_CHECK" = "ntfs" ]; then
+  echo "SAFETY ABORT: $ROOT_PART is a Windows NTFS partition! Pick a dedicated non-NTFS partition."
+  exit 1
+fi
+if [ "$ROOT_PART" = "$EFI_PART" ]; then
+  echo "SAFETY ABORT: Root and EFI cannot be the same partition!"
+  exit 1
+fi
+if findmnt -n -o SOURCE /run/live/medium 2>/dev/null | grep -qx "$ROOT_PART"; then
+  echo "SAFETY ABORT: $ROOT_PART is currently mounted as the active Live Medium (/run/live/medium)."
+  echo "Select a separate partition (e.g. shrunk from Windows C: via GParted)."
+  exit 1
+fi
+
+echo "Install Plan:"
+echo "  Target Root : $ROOT_PART (format as $TARGET_FS)"
+echo "  UEFI EFI    : $EFI_PART (mount only — NEVER formatted, Windows 11 preserved)"
+echo "  Account     : ${TARGET_USER}@${TARGET_HOST} (TZ: ${TARGET_TZ})"
+echo "  Bootloader  : UEFI GRUB2 Dual-Boot Menu (VetraOS 2.0 + Windows 11)"
+echo ""
+
+if [ "$AUTO_MODE" -eq 0 ]; then
+  read -r -p "Type YES to start bare-metal installation: " CONFIRM
+  if [ "$CONFIRM" != "YES" ]; then
+    echo "Cancelled. Zero changes were made."
+    exit 0
+  fi
+fi
+
+# Unmount target partition if automounted by desktop
+umount "$ROOT_PART" 2>/dev/null || true
+
+MNT="/mnt/vetraos-install"
+mkdir -p "$MNT"
+
+echo "[1/7] Formatting $ROOT_PART as $TARGET_FS..."
+if [ "$TARGET_FS" = "btrfs" ]; then
+  mkfs.btrfs -f -L VetraOS "$ROOT_PART"
+  mount "$ROOT_PART" "$MNT"
+  btrfs subvolume create "${MNT}/@"
+  btrfs subvolume create "${MNT}/@home"
+  btrfs subvolume create "${MNT}/@snapshots"
+  umount "$MNT"
+  mount -o subvol=@,compress-force=zstd:3,noatime,space_cache=v2 "$ROOT_PART" "$MNT"
+  mkdir -p "${MNT}/home" "${MNT}/boot/efi" "${MNT}/.snapshots"
+  mount -o subvol=@home,compress-force=zstd:3,noatime,space_cache=v2 "$ROOT_PART" "${MNT}/home"
+else
+  mkfs.ext4 -F -L VetraOS "$ROOT_PART"
+  mount "$ROOT_PART" "$MNT"
+  mkdir -p "${MNT}/home" "${MNT}/boot/efi"
+fi
+
+[ "$IS_UEFI" -eq 1 ] && mount "$EFI_PART" "${MNT}/boot/efi"
+
+echo "[2/7] Copying full VetraOS 2.2 Obsidian system to NVMe (all apps, CUDA, AI Studio & 200+ skills)..."
+rsync -aAXH --info=progress2 \
+  --exclude='/dev/*' --exclude='/proc/*' --exclude='/sys/*' \
+  --exclude='/tmp/*' --exclude='/run/*' --exclude='/mnt/*' \
+  --exclude='/media/*' --exclude='/lost+found' --exclude='/.snapshots/*' \
+  --exclude='/var/cache/apt/archives/*.deb' --exclude='/var/log/*.gz' \
+  / "${MNT}/"
+
+mkdir -p "${MNT}/dev" "${MNT}/proc" "${MNT}/sys" "${MNT}/tmp" "${MNT}/run" "${MNT}/mnt" "${MNT}/media"
+chmod 1777 "${MNT}/tmp"
+
+echo "[3/7] Writing /etc/fstab, hostname, and timezone..."
+ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART")"
+EFI_UUID=""
+[ "$IS_UEFI" -eq 1 ] && EFI_UUID="$(blkid -s UUID -o value "$EFI_PART")"
+
+if [ "$TARGET_FS" = "btrfs" ]; then
+  cat > "${MNT}/etc/fstab" <<EOF
+UUID=${ROOT_UUID}  /           btrfs  subvol=@,compress-force=zstd:3,noatime,space_cache=v2      0  0
+UUID=${ROOT_UUID}  /home       btrfs  subvol=@home,compress-force=zstd:3,noatime,space_cache=v2  0  0
+EOF
+else
+  cat > "${MNT}/etc/fstab" <<EOF
+UUID=${ROOT_UUID}  /           ext4   defaults,noatime  0  1
+EOF
+fi
+if [ "$IS_UEFI" -eq 1 ] && [ -n "$EFI_UUID" ]; then
+  printf "UUID=%s   /boot/efi   vfat   umask=0077                                                 0  1\n" "$EFI_UUID" >> "${MNT}/etc/fstab"
+fi
+
+echo "$TARGET_HOST" > "${MNT}/etc/hostname"
+printf "127.0.0.1 localhost\n127.0.1.1 %s\n::1 localhost ip6-localhost ip6-loopback\n" "$TARGET_HOST" > "${MNT}/etc/hosts"
+if [ -f "${MNT}/usr/share/zoneinfo/${TARGET_TZ}" ]; then
+  ln -sf "/usr/share/zoneinfo/${TARGET_TZ}" "${MNT}/etc/localtime"
+  echo "$TARGET_TZ" > "${MNT}/etc/timezone"
+fi
+
+echo "[4/7] Configuring user account (${TARGET_USER}) and persistent auto-login..."
+mount --bind /dev "${MNT}/dev"
+mount --bind /dev/pts "${MNT}/dev/pts" 2>/dev/null || true
+mount -t proc proc "${MNT}/proc"
+mount -t sysfs sys "${MNT}/sys"
+mount -t efivarfs efivarfs "${MNT}/sys/firmware/efi/efivars" 2>/dev/null || true
+
+cleanup() {
+  umount -l "${MNT}/sys/firmware/efi/efivars" 2>/dev/null || true
+  umount -l "${MNT}/dev/pts" "${MNT}/dev" "${MNT}/proc" "${MNT}/sys" 2>/dev/null || true
+  umount -R "$MNT" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+chroot "$MNT" bash -c "
+  set -euo pipefail
+  export DEBIAN_FRONTEND=noninteractive
+  if [ '${TARGET_USER}' != 'vibe' ]; then
+    if ! id -u '${TARGET_USER}' >/dev/null 2>&1; then
+      useradd -m -s /bin/bash -G sudo,video,render,audio,input,plugdev '${TARGET_USER}'
+    fi
+    cp -a /home/vibe/. '/home/${TARGET_USER}/' 2>/dev/null || true
+    chown -R '${TARGET_USER}:${TARGET_USER}' '/home/${TARGET_USER}'
+    echo '${TARGET_USER} ALL=(ALL) NOPASSWD:ALL' > '/etc/sudoers.d/${TARGET_USER}'
+    chmod 0440 '/etc/sudoers.d/${TARGET_USER}'
+  fi
+  echo '${TARGET_USER}:${TARGET_PASS}' | chpasswd
+
+  mkdir -p /etc/systemd/system/getty@tty1.service.d
+  cat > /etc/systemd/system/getty@tty1.service.d/autologin.conf <<AUTOLOGIN
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin ${TARGET_USER} --noclear %I \$TERM
+AUTOLOGIN
+
+  echo '[5/7] Removing live-boot hooks & generating clean fast NVMe initramfs...'
+  apt-get purge -y live-boot live-boot-initramfs-tools live-tools 2>/dev/null || true
+  update-initramfs -u -k all
+"
+
+if [ "$IS_UEFI" -eq 0 ]; then
+  echo "[6/7] Installing Legacy BIOS (MBR) GRUB2 Dual-Boot Menu..."
+  BIOS_DISK="/dev/$(lsblk -no PKNAME "$ROOT_PART" | head -n1)"
+  chroot "$MNT" grub-install --target=i386-pc --recheck "$BIOS_DISK" || true
+  chroot "$MNT" bash -c 'grep -q "GRUB_DISABLE_OS_PROBER=false" /etc/default/grub 2>/dev/null || echo "GRUB_DISABLE_OS_PROBER=false" >> /etc/default/grub; update-grub' || true
+else
+echo "[6/7] Installing standalone UEFI GRUB2 Dual-Boot Menu (VetraOS 2.2 + Windows 11)..."
+KERNEL_FILE="$(basename "$(ls -1 "${MNT}"/boot/vmlinuz-* | sort -V | tail -n1)")"
+INITRD_FILE="$(basename "$(ls -1 "${MNT}"/boot/initrd.img-* | sort -V | tail -n1)")"
+ROOTFLAGS=""
+[ "$TARGET_FS" = "btrfs" ] && ROOTFLAGS="rootflags=subvol=@"
+
+mkdir -p "${MNT}/boot/efi/EFI/VetraOS"
+cp "${MNT}/boot/${KERNEL_FILE}" "${MNT}/boot/efi/EFI/VetraOS/vmlinuz"
+cp "${MNT}/boot/${INITRD_FILE}" "${MNT}/boot/efi/EFI/VetraOS/initrd.img"
+[ -f "${MNT}/usr/share/kodaos/assets/boot-splash.png" ] && cp "${MNT}/usr/share/kodaos/assets/boot-splash.png" "${MNT}/boot/efi/EFI/VetraOS/boot-splash.png"
+
+# Write self-contained Dual-Boot GRUB menu (never touches \EFI\Microsoft\Boot\bootmgfw.efi!)
+cat > "${MNT}/boot/efi/EFI/VetraOS/grub.cfg" <<EOF
+insmod part_gpt
+insmod fat
+insmod btrfs
+insmod ext2
+insmod search
+insmod search_fs_uuid
+insmod search_fs_file
+insmod normal
+insmod linux
+insmod chain
+insmod all_video
+insmod gfxterm
+insmod png
+
+set timeout=5
+set default=0
+set gfxmode=auto
+set gfxpayload=keep
+terminal_output gfxterm
+
+search --no-floppy --fs-uuid --set=efi_root ${EFI_UUID}
+if [ -f (\$efi_root)/EFI/VetraOS/boot-splash.png ]; then
+    background_image (\$efi_root)/EFI/VetraOS/boot-splash.png
+fi
+
+set color_normal=light-gray/black
+set color_highlight=black/light-cyan
+set menu_color_normal=light-gray/black
+set menu_color_highlight=black/light-cyan
+
+menuentry "  VetraOS 2.2 (Obsidian · Persistent NVMe)" {
+    search --no-floppy --fs-uuid --set=root ${EFI_UUID}
+    linux /EFI/VetraOS/vmlinuz root=UUID=${ROOT_UUID} ${ROOTFLAGS} rw quiet loglevel=3 rd.udev.log_level=3 systemd.show_status=error vt.global_cursor_default=0 amd_pstate=active acpi_backlight=native nvidia-drm.modeset=1 nvidia-drm.fbdev=1 pcie_aspm=off
+    initrd /EFI/VetraOS/initrd.img
+}
+
+menuentry "  VetraOS 2.2 — Safe Graphics Mode" {
+    search --no-floppy --fs-uuid --set=root ${EFI_UUID}
+    linux /EFI/VetraOS/vmlinuz root=UUID=${ROOT_UUID} ${ROOTFLAGS} rw nomodeset pcie_aspm=off
+    initrd /EFI/VetraOS/initrd.img
+}
+
+menuentry "  Windows 11" {
+    search --no-floppy --fs-uuid --set=root ${EFI_UUID}
+    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+}
+
+menuentry "  UEFI Firmware Settings (BIOS)" {
+    fwsetup
+}
+EOF
+
+# Build self-contained standalone grubx64.efi with grub.cfg embedded in (memdisk) so boot NEVER breaks!
+if chroot "$MNT" command -v grub-mkstandalone >/dev/null 2>&1; then
+  chroot "$MNT" grub-mkstandalone \
+    --format=x86_64-efi \
+    --output=/boot/efi/EFI/VetraOS/grubx64.efi \
+    --locales="" \
+    --fonts="unicode" \
+    "boot/grub/grub.cfg=/boot/efi/EFI/VetraOS/grub.cfg" || true
+elif chroot "$MNT" command -v grub-install >/dev/null 2>&1; then
+  chroot "$MNT" grub-install \
+    --target=x86_64-efi \
+    --efi-directory=/boot/efi \
+    --bootloader-id=VetraOS \
+    --no-nvram --recheck || true
+fi
+
+if [ ! -f "${MNT}/boot/efi/EFI/VetraOS/grubx64.efi" ] && [ -f "${MNT}/boot/efi/EFI/kodaos/grubx64.efi" ]; then
+  cp "${MNT}/boot/efi/EFI/kodaos/grubx64.efi" "${MNT}/boot/efi/EFI/VetraOS/grubx64.efi"
+fi
+
+mkdir -p "${MNT}/boot/grub"
+cp "${MNT}/boot/efi/EFI/VetraOS/grub.cfg" "${MNT}/boot/grub/grub.cfg"
+
+# Register persistent UEFI NVRAM entry 'VetraOS 2.0' cleanly at the top of BootOrder!
+if command -v efibootmgr >/dev/null 2>&1; then
+  EFI_DISK="/dev/$(lsblk -no PKNAME "$EFI_PART" | head -n1)"
+  EFI_PNUM="$(cat "/sys/class/block/$(basename "$EFI_PART")/partition" 2>/dev/null || echo 1)"
+  # Remove any stale 'VetraOS 2.0' entry first
+  for bnum in $(efibootmgr | awk '/VetraOS 2.0/ {gsub(/[^0-9A-Fa-f]/,"",$1); print substr($1,length($1)-3)}'); do
+    efibootmgr -b "$bnum" -B >/dev/null 2>&1 || true
+  done
+  efibootmgr -c -d "$EFI_DISK" -p "$EFI_PNUM" -L "VetraOS 2.0" -l '\EFI\VetraOS\grubx64.efi' || true
+fi
+fi # end IS_UEFI check
+
+if [ "$TARGET_FS" = "btrfs" ]; then
+  echo "[7/7] Creating read-only Btrfs @snapshots/clean-install Time-Machine checkpoint..."
+  btrfs subvolume snapshot -r "${MNT}" "${MNT}/.snapshots/clean-install" || true
+fi
+
+sync
+echo ""
+echo "╔═══════════════════════════════════════════════════════════════════╗"
+echo "║   ✓ VetraOS 2.0 BARE-METAL NVMe INSTALL COMPLETE!                ║"
+echo "║   Reboot now to pick [VetraOS 2.0] or [Windows 11] from GRUB.    ║"
+echo "╚═══════════════════════════════════════════════════════════════════╝"

@@ -1,0 +1,41 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+
+# Heavy OS image & EFI build outputs
+/build/
+*.iso
+*.squashfs
+*.img
+*.tar
+*.efi
+*.pf2
+
+# Compiled ELF binaries (rebuilt from Rust source via cargo)
+os/mkosi.extra/usr/local/bin/koda-bar
+os/mkosi.extra/usr/local/bin/koda-panel
+os/mkosi.extra/usr/local/bin/koda-rewind
+os/mkosi.extra/usr/local/bin/vibe-box
+os/mkosi.extra/usr/local/bin/vibe-stack
+os/mkosi.extra/usr/local/bin/vibe-wizard
+os/mkosi.extra/usr/local/bin/vibe-session
+os/mkosi.extra/usr/local/bin/vibe-shell
+os/mkosi.extra/usr/local/bin/vibe-skills
+os/mkosi.extra/usr/local/bin/vibe-exe
+os/mkosi.extra/usr/local/bin/vibe-tools
+os/mkosi.extra/usr/local/bin/vetra-ai-studio
+os/mkosi.extra/usr/local/bin/vetra-install-gui
+
+# Third-party & personal skills (fetched at build time via scripts/pull-curated-skills.ps1)
+os/mkosi.extra/usr/share/vibeos/skills/curated/
+os/mkosi.extra/usr/share/vibeos/skills/local/
+
+# Generated local caches & OS files
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env
+ai-harness.json

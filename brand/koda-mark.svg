@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="tl" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="tr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="bl" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="br" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <radialGradient id="core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Innovative 4-blade chamfered crystalline aperture (pure transparent background) -->
+  <!-- Top-Left Prism Blade -->
+  <path d="M 22 14 L 54 14 Q 60 14 60 20 L 60 44 Q 60 50 54 54 L 46 60 Q 40 64 34 60 L 14 48 Q 10 45 10 38 L 10 26 Q 10 14 22 14 Z"
+        fill="url(#tl)" stroke="#e0f2fe" stroke-opacity="0.45" stroke-width="1.5"/>
+
+  <!-- Top-Right Prism Blade -->
+  <path d="M 74 14 L 106 14 Q 118 14 118 26 L 118 38 Q 118 45 114 48 L 94 60 Q 88 64 82 60 L 74 54 Q 68 50 68 44 L 68 20 Q 68 14 74 14 Z"
+        fill="url(#tr)" stroke="#bae6fd" stroke-opacity="0.38" stroke-width="1.5"/>
+
+  <!-- Bottom-Left Prism Blade -->
+  <path d="M 14 80 L 34 68 Q 40 64 46 68 L 54 74 Q 60 78 60 84 L 60 108 Q 60 114 54 114 L 22 114 Q 10 114 10 102 L 10 90 Q 10 83 14 80 Z"
+        fill="url(#bl)" stroke="#c7d2fe" stroke-opacity="0.35" stroke-width="1.5"/>
+
+  <!-- Bottom-Right Prism Blade -->
+  <path d="M 74 74 L 82 68 Q 88 64 94 68 L 114 80 Q 118 83 118 90 L 118 102 Q 118 114 106 114 L 74 114 Q 68 114 68 108 L 68 84 Q 68 78 74 74 Z"
+        fill="url(#br)" stroke="#e9d5ff" stroke-opacity="0.40" stroke-width="1.5"/>
+
+  <!-- Radiant Koda Core Spark -->
+  <circle cx="64" cy="64" r="14" fill="url(#core)"/>
+  <path d="M 64 52 L 67.5 60.5 L 76 64 L 67.5 67.5 L 64 76 L 60.5 67.5 L 52 64 L 60.5 60.5 Z"
+        fill="#f8fafc"/>
+</svg>

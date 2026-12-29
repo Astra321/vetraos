@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# VetraOS 2.2 — Bulletproof Offline NTFS Shrink (relocates $Mft safely!) + 38 GB Btrfs Partition Creator
+# NEVER closes the terminal silently on error; always runs ntfsresize --no-action dry-run first!
+set -uo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo "$0" "$@"
+fi
+
+trap 'echo ""; read -r -p "Press Enter to close..."' EXIT
+
+SHRINK_GB="${1:-38}"
+
+echo "╔═══════════════════════════════════════════════════════════════════╗"
+echo "║   VetraOS 2.2 · Safe Offline NVMe Partition Prep (Moves \$Mft!)  ║"
+echo "╚═══════════════════════════════════════════════════════════════════╝"
+echo ""
+
+# 1. Detect largest Windows NTFS partition directly via blkid (never depends on udev/lsblk cache!)
+WIN_PART=""
+MAX_BYTES=0
+for dev in $(blkid -t TYPE=ntfs -o device 2>/dev/null || true); do
+  if [ -b "$dev" ]; then
+    sz="$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)"
+    if [ "$sz" -gt "$MAX_BYTES" ]; then
+      MAX_BYTES="$sz"
+      WIN_PART="$dev"
+    fi
+  fi
+done
+
+if [ -z "$WIN_PART" ] || [ ! -b "$WIN_PART" ]; then
+  echo "ERROR: Could not detect a Windows NTFS partition via blkid."
+  echo "Current block devices:"
+  blkid || true
+  lsblk -o PATH,SIZE,FSTYPE,LABEL || true
+  exit 1
+fi
+
+DISK="/dev/$(lsblk -no PKNAME "$WIN_PART" | head -n1)"
+PNUM="$(cat "/sys/class/block/$(basename "$WIN_PART")/partition")"
+
+# Ensure NTFS partition is unmounted before ntfsresize
+umount "$WIN_PART" 2>/dev/null || true
+
+CUR_BYTES="$MAX_BYTES"
+CUR_GB=$(( CUR_BYTES / 1073741824 ))
+SHRINK_BYTES=$(( SHRINK_GB * 1073741824 ))
+NEW_BYTES=$(( CUR_BYTES - SHRINK_BYTES ))
+NEW_GB=$(( NEW_BYTES / 1073741824 ))
+
+echo "Detected Windows NTFS partition : $WIN_PART (Disk: $DISK, Partition #$PNUM)"
+echo "Current size                    : ${CUR_GB} GB"
+echo "Planned new Windows size        : ${NEW_GB} GB (frees ${SHRINK_GB} GB for VetraOS 2.2)"
+echo ""
+
+# 2. Check ntfsresize info (detects hibernation/Fast Startup or filesystem errors cleanly)
+echo "[1/4] Analyzing NTFS volume & \$Mft relocation plan (read-only)..."
+INFO_OUT="$(ntfsresize --info -f "$WIN_PART" 2>&1 || true)"
+echo "$INFO_OUT" | grep -E "Current volume size|You might resize|Cluster size|Hibernated|ERROR|WARNING|dirty" || true
+
+if echo "$INFO_OUT" | grep -qi "hibernat"; then
+  echo ""
+  echo "SAFETY ABORT: Windows NTFS is hibernated / Fast Startup locked."
+  echo "Boot into Windows, run 'powercfg /h off', and do a full Restart."
+  exit 1
+fi
+
+# 3. Read-only dry-run BEFORE touching a single byte!
+echo ""
+echo "Running read-only ntfsresize --no-action dry run to ${NEW_GB} GB..."
+if ! ntfsresize --no-action -f -s "${NEW_BYTES}" "$WIN_PART"; then
+  echo ""
+  echo "SAFETY ABORT: ntfsresize dry-run could not shrink to ${NEW_GB} GB. Zero bytes were changed."
+  echo "Tip: Try a smaller size like:  sudo vetra-prep-disk 30"
+  exit 1
+fi
+
+echo ""
+echo "✓ Dry-run PASSED 100%! Ready to:"
+echo "  1. Safely relocate \$Mft & shrink $WIN_PART NTFS from ${CUR_GB} GB -> ${NEW_GB} GB"
+echo "  2. Create a brand-new ${SHRINK_GB} GB Btrfs partition right after it for VetraOS 2.2"
+echo ""
+read -r -p "Type YES to proceed safely: " CONFIRM
+if [ "$CONFIRM" != "YES" ]; then
+  echo "Cancelled. Zero changes were made."
+  exit 0
+fi
+
+echo ""
+echo "[2/4] Relocating \$Mft & shrinking NTFS filesystem safely (takes ~15-30s)..."
+if ! yes | ntfsresize -f -s "${NEW_BYTES}" "$WIN_PART"; then
+  echo "ERROR: ntfsresize failed. Inspect output above."
+  exit 1
+fi
+
+echo ""
+echo "[3/4] Updating GPT partition boundary and creating new ${SHRINK_GB} GB VetraOS partition..."
+START_SEC="$(parted -ms "$DISK" unit s print | awk -F: -v p="$PNUM" '$1==p {gsub(/s/,"",$2); print $2}')"
+OLD_END_SEC="$(parted -ms "$DISK" unit s print | awk -F: -v p="$PNUM" '$1==p {gsub(/s/,"",$3); print $3}')"
+SEC_SIZE="$(blockdev --getss "$DISK")"
+NEW_SECTORS=$(( (NEW_BYTES + 16777216) / SEC_SIZE ))
+NEW_END_SEC=$(( START_SEC + NEW_SECTORS ))
+NEW_PART_START=$(( ((NEW_END_SEC + 2048) / 2048) * 2048 ))
+
+printf "Yes\n" | parted ---pretend-input-tty "$DISK" unit s resizepart "$PNUM" "${NEW_END_SEC}s"
+parted -s "$DISK" unit s mkpart "VetraOS" btrfs "${NEW_PART_START}s" "${OLD_END_SEC}s"
+partprobe "$DISK" || true
+udevadm settle || true
+sleep 2
+
+NEW_PART="$(blkid -t PARTLABEL=VetraOS -o device 2>/dev/null | tail -n1 || true)"
+if [ -z "$NEW_PART" ]; then
+  NEW_PART="$(lsblk -plnlo PATH,PARTLABEL "$DISK" | awk '$2=="VetraOS" {print $1}' | tail -n1 || true)"
+fi
+
+if [ -n "$NEW_PART" ] && [ -b "$NEW_PART" ]; then
+  echo "[4/4] Formatting $NEW_PART as Btrfs (VetraOS)..."
+  mkfs.btrfs -f -L VetraOS "$NEW_PART"
+  echo ""
+  echo "✓ SUCCESS! Created ${SHRINK_GB} GB persistent NVMe partition: $NEW_PART"
+  echo "  Go back to 'VetraOS 2.0 Setup' and click 'Refresh' -> 'Install Here'!"
+else
+  echo "✓ Partition created! Go back to 'VetraOS 2.0 Setup' and click 'Refresh'."
+fi

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Instant, race-free toggle helper for KodaOS native Wayland layer-shell overlays
+# Used by labwc hotkeys (Win+Space, Win+K, Win+V) and synced with KodaBar via PID/mode files.
+set -u
+
+MODE="${1:-start}"
+PID_FILE="/tmp/koda-panel.pid"
+MODE_FILE="/tmp/koda-panel.mode"
+
+if [ -f "$PID_FILE" ]; then
+  OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+  PREV_MODE="$(cat "$MODE_FILE" 2>/dev/null || true)"
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    kill -TERM "$OLD_PID" 2>/dev/null || true
+    rm -f "$PID_FILE" "$MODE_FILE"
+    if [ "$PREV_MODE" = "$MODE" ]; then
+      exit 0
+    fi
+  else
+    rm -f "$PID_FILE" "$MODE_FILE"
+  fi
+fi
+
+# Clean up any stray instance just in case
+pkill -x koda-panel 2>/dev/null || true
+
+nohup /usr/local/bin/koda-panel "$MODE" </dev/null >/tmp/koda-panel.log 2>&1 &
+echo "$!" > "$PID_FILE"
+echo "$MODE" > "$MODE_FILE"

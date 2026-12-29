@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# VetraOS 2.2 — Wayland/XWayland-Safe GParted Launcher
+# Fixes the classic Wayland `sudo gparted` / `pkexec` "cannot open display" failure!
+set -u
+
+export DISPLAY="${DISPLAY:-:0}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+# Authorize root to open XWayland windows on the active user display
+if command -v xhost >/dev/null 2>&1; then
+  xhost +SI:localuser:root >/dev/null 2>&1 || true
+fi
+
+# Prefer calling gpartedbin directly under sudo -E (skips broken pkexec Wayland env stripping)
+BIN="/usr/sbin/gpartedbin"
+[ -x "$BIN" ] || BIN="/usr/sbin/gparted"
+[ -x "$BIN" ] || BIN="$(command -v gparted 2>/dev/null || true)"
+
+if [ -z "$BIN" ]; then
+  alacritty -e bash -c "echo 'GParted is not installed. Run: sudo apt install gparted'; read -r -p 'Press Enter...'"
+  exit 1
+fi
+
+exec sudo -E env \
+  DISPLAY="$DISPLAY" \
+  XAUTHORITY="${XAUTHORITY:-}" \
+  WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+  XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+  GDK_BACKEND=x11 \
+  "$BIN" "$@"

@@ -1,0 +1,1309 @@
+mod theme;
+
+use iced::widget::{
+    button, column, container, horizontal_space, row, scrollable, text, text_input, Space,
+};
+use iced::{window, Alignment, Background, Border, Color, Element, Length, Task, Theme};
+use std::process::{Command, Stdio};
+use std::thread;
+use theme::{
+    badge_chip_style, bento_card_style, danger_close_style, glass_input_style, pill_button_style,
+    segmented_item_style, segmented_tray_style, slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD,
+    ACCENT_SKY, ACCENT_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use vibe_core::agent::{
+    apply_staged_files, default_workspace, delete_session, discard_staged_files,
+    list_running_servers, list_staged_files, load_all_sessions, new_session, run_chat_turn,
+    save_session, stop_agent_server, AgentMode, ChatSession, RunningServer, StagedFile,
+};
+use vibe_core::ai_monitor::{sample_ai_radar, AiRadarSnapshot};
+use vibe_core::clipboard::copy_to_clipboard;
+use vibe_core::harness::{
+    list_harness_models, load_harness_config, save_harness_config, AiHarnessConfig,
+    HarnessModelOption,
+};
+
+fn main() -> iced::Result {
+    let settings = window::Settings {
+        size: iced::Size::new(1180.0, 740.0),
+        min_size: Some(iced::Size::new(880.0, 560.0)),
+        position: window::Position::Centered,
+        decorations: true,
+        resizable: true,
+        ..window::Settings::default()
+    };
+
+    iced::application(
+        "Vetra AI Studio · Multi-Model Harness & Agentic Swarm",
+        AiStudio::update,
+        AiStudio::view,
+    )
+    .theme(|_| Theme::Dark)
+    .window(settings)
+    .run_with(AiStudio::new)
+}
+
+fn spawn_bg<T, F>(f: F) -> Task<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx.await.expect("background task dropped")
+        },
+        |val| val,
+    )
+}
+
+fn slim_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scrollable<'a, Message> {
+    scrollable(content)
+        .style(slim_scroll_style)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(5)
+                .scroller_width(5)
+                .margin(2),
+        ))
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    LoadedEnv(AiRadarSnapshot, Vec<RunningServer>, Vec<StagedFile>),
+    RefreshEnv,
+    ToggleHarnessView,
+    NewSession,
+    SelectSession(String),
+    DeleteSession(String),
+    SetMode(AgentMode),
+    ToggleStaging,
+    ApplyStaging,
+    DiscardStaging,
+    SelectHarnessModel(String, String), // (provider_short, model_id)
+    WorkspaceChanged(String),
+    OpenWorkspace,
+    InputChanged(String),
+    SendPrompt,
+    QuickPrompt(String),
+    TurnFinished(ChatSession, Vec<RunningServer>, Vec<StagedFile>),
+    PullModel(String),
+    OpenUrl(String),
+    StopServer(u16),
+    CopyText(String),
+    // Harness account fields
+    AnthropicKeyChanged(String),
+    AnthropicModelChanged(String),
+    GeminiKeyChanged(String),
+    GeminiModelChanged(String),
+    OpenAiKeyChanged(String),
+    OpenAiModelChanged(String),
+    OpenRouterKeyChanged(String),
+    OpenRouterModelChanged(String),
+    CustomUrlChanged(String),
+    CustomKeyChanged(String),
+    CustomModelChanged(String),
+    SetAdvisorProvider(String),
+    SaveHarness,
+    CliLogin(String),
+}
+
+struct AiStudio {
+    sessions: Vec<ChatSession>,
+    active_id: String,
+    harness: AiHarnessConfig,
+    harness_models: Vec<HarnessModelOption>,
+    show_harness: bool,
+    ai_radar: AiRadarSnapshot,
+    servers: Vec<RunningServer>,
+    staged_files: Vec<StagedFile>,
+    input: String,
+    busy: bool,
+    status_note: String,
+}
+
+impl AiStudio {
+    fn new() -> (Self, Task<Message>) {
+        let harness = load_harness_config();
+        let mut sessions = load_all_sessions();
+        if sessions.is_empty() {
+            let s = new_session(
+                "qwen2.5-coder:3b".into(),
+                AgentMode::Agentic,
+                Some(default_workspace()),
+            );
+            sessions.push(s);
+        }
+        let active_id = sessions[0].id.clone();
+        let ws = sessions[0].workspace.clone();
+        let staged = list_staged_files(&ws);
+        let harness_models = list_harness_models(&harness, &[]);
+
+        let state = Self {
+            sessions,
+            active_id,
+            harness,
+            harness_models,
+            show_harness: false,
+            ai_radar: AiRadarSnapshot::default(),
+            servers: list_running_servers(),
+            staged_files: staged,
+            input: String::new(),
+            busy: false,
+            status_note: "Scanning Ollama & connected AI Harness accounts...".into(),
+        };
+
+        let init = spawn_bg(move || {
+            Message::LoadedEnv(sample_ai_radar(), list_running_servers(), list_staged_files(&ws))
+        });
+        (state, init)
+    }
+
+    fn active_session(&self) -> Option<&ChatSession> {
+        self.sessions.iter().find(|s| s.id == self.active_id)
+    }
+
+    fn active_session_mut(&mut self) -> Option<&mut ChatSession> {
+        self.sessions.iter_mut().find(|s| s.id == self.active_id)
+    }
+
+    fn rebuild_model_options(&mut self) {
+        let local_names: Vec<String> = self
+            .ai_radar
+            .ollama_models
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        self.harness_models = list_harness_models(&self.harness, &local_names);
+    }
+
+    fn best_local_model(&self) -> String {
+        self.ai_radar
+            .active_local_model
+            .clone()
+            .or_else(|| {
+                self.ai_radar
+                    .ollama_models
+                    .iter()
+                    .find(|m| m.name.to_ascii_lowercase().contains("qwen"))
+                    .map(|m| m.name.clone())
+            })
+            .or_else(|| self.ai_radar.ollama_models.first().map(|m| m.name.clone()))
+            .unwrap_or_else(|| "qwen2.5-coder:3b".into())
+    }
+
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::LoadedEnv(radar, servers, staged) => {
+                self.ai_radar = radar;
+                self.servers = servers;
+                self.staged_files = staged;
+                self.rebuild_model_options();
+                let best = self.best_local_model();
+                let installed: Vec<String> = self
+                    .ai_radar
+                    .ollama_models
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
+                if let Some(sess) = self.active_session_mut() {
+                    if sess.provider == "ollama"
+                        && !installed.is_empty()
+                        && !installed.iter().any(|m| m == &sess.model)
+                    {
+                        sess.model = best;
+                        let _ = save_session(sess);
+                    }
+                }
+                self.status_note = format!(
+                    "Harness ready · {} target(s) · Ollama {}",
+                    self.harness_models.len(),
+                    if self.ai_radar.ollama_online {
+                        "ONLINE"
+                    } else {
+                        "standby"
+                    }
+                );
+            }
+            Message::RefreshEnv => {
+                let ws = self
+                    .active_session()
+                    .map(|s| s.workspace.clone())
+                    .unwrap_or_else(default_workspace);
+                self.status_note = "Refreshing models, accounts & staged files...".into();
+                return spawn_bg(move || {
+                    Message::LoadedEnv(
+                        sample_ai_radar(),
+                        list_running_servers(),
+                        list_staged_files(&ws),
+                    )
+                });
+            }
+            Message::ToggleHarnessView => {
+                self.show_harness = !self.show_harness;
+            }
+            Message::NewSession => {
+                let (prov, model, mode, ws, stg) = self
+                    .active_session()
+                    .map(|s| {
+                        (
+                            s.provider.clone(),
+                            s.model.clone(),
+                            s.mode.clone(),
+                            s.workspace.clone(),
+                            s.staging_enabled,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "ollama".into(),
+                            self.best_local_model(),
+                            AgentMode::Agentic,
+                            default_workspace(),
+                            false,
+                        )
+                    });
+                let mut sess = new_session(model, mode, Some(ws));
+                sess.provider = prov;
+                sess.staging_enabled = stg;
+                let _ = save_session(&sess);
+                self.active_id = sess.id.clone();
+                self.sessions.insert(0, sess);
+                self.show_harness = false;
+                self.input.clear();
+            }
+            Message::SelectSession(id) => {
+                if !self.busy {
+                    self.active_id = id;
+                    self.show_harness = false;
+                    if let Some(s) = self.active_session() {
+                        self.staged_files = list_staged_files(&s.workspace);
+                    }
+                }
+            }
+            Message::DeleteSession(id) => {
+                if self.busy {
+                    return Task::none();
+                }
+                delete_session(&id);
+                self.sessions.retain(|s| s.id != id);
+                if self.sessions.is_empty() {
+                    let s = new_session(
+                        self.best_local_model(),
+                        AgentMode::Agentic,
+                        Some(default_workspace()),
+                    );
+                    self.active_id = s.id.clone();
+                    self.sessions.push(s);
+                } else if self.active_id == id {
+                    self.active_id = self.sessions[0].id.clone();
+                }
+            }
+            Message::SetMode(mode) => {
+                if let Some(sess) = self.active_session_mut() {
+                    sess.mode = mode;
+                    let _ = save_session(sess);
+                }
+                self.show_harness = false;
+            }
+            Message::ToggleStaging => {
+                if let Some(sess) = self.active_session_mut() {
+                    sess.staging_enabled = !sess.staging_enabled;
+                    let on = sess.staging_enabled;
+                    let _ = save_session(sess);
+                    self.status_note = if on {
+                        "Staging ON — agent writes go to .vetra-staging/ for review before live apply.".into()
+                    } else {
+                        "Staging OFF — agent writes directly to workspace.".into()
+                    };
+                }
+            }
+            Message::ApplyStaging => {
+                if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
+                    match apply_staged_files(&ws) {
+                        Ok(n) => {
+                            self.staged_files.clear();
+                            self.status_note = format!("Applied {n} staged file(s) to {ws}");
+                        }
+                        Err(e) => self.status_note = format!("Staging apply error: {e}"),
+                    }
+                }
+            }
+            Message::DiscardStaging => {
+                if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
+                    discard_staged_files(&ws);
+                    self.staged_files.clear();
+                    self.status_note = "Discarded .vetra-staging/ preview changes.".into();
+                }
+            }
+            Message::SelectHarnessModel(prov, model) => {
+                if let Some(sess) = self.active_session_mut() {
+                    sess.provider = prov.clone();
+                    sess.model = model.clone();
+                    let _ = save_session(sess);
+                    self.status_note = format!("Selected {prov} · {model}");
+                }
+            }
+            Message::WorkspaceChanged(ws) => {
+                if let Some(sess) = self.active_session_mut() {
+                    sess.workspace = ws.clone();
+                    let _ = save_session(sess);
+                }
+                self.staged_files = list_staged_files(&ws);
+            }
+            Message::OpenWorkspace => {
+                if let Some(sess) = self.active_session() {
+                    let _ = Command::new("cosmic-files")
+                        .arg(&sess.workspace)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+            }
+            Message::InputChanged(val) => self.input = val,
+            Message::QuickPrompt(prompt) => {
+                self.input = prompt;
+                self.show_harness = false;
+                return self.update(Message::SendPrompt);
+            }
+            Message::SendPrompt => {
+                let prompt = self.input.trim().to_string();
+                if prompt.is_empty() || self.busy {
+                    return Task::none();
+                }
+                let Some(sess) = self.active_session().cloned() else {
+                    return Task::none();
+                };
+                self.input.clear();
+                self.busy = true;
+                self.show_harness = false;
+                self.status_note = match sess.mode {
+                    AgentMode::Chat => format!("Thinking with {}...", sess.model),
+                    AgentMode::Agentic => format!("Agent ({}) executing tools...", sess.model),
+                    AgentMode::Advisor => "Stage 1: Advisor planning -> Stage 2: Executor building...".into(),
+                    AgentMode::MultiAgent => "Swarm active: Architect -> Builder -> Reviewer...".into(),
+                };
+                return spawn_bg(move || {
+                    let ws = sess.workspace.clone();
+                    let updated = run_chat_turn(sess, prompt);
+                    Message::TurnFinished(
+                        updated,
+                        list_running_servers(),
+                        list_staged_files(&ws),
+                    )
+                });
+            }
+            Message::TurnFinished(updated, servers, staged) => {
+                self.busy = false;
+                self.servers = servers;
+                self.staged_files = staged;
+                if let Some(slot) = self.sessions.iter_mut().find(|s| s.id == updated.id) {
+                    *slot = updated;
+                } else {
+                    self.active_id = updated.id.clone();
+                    self.sessions.insert(0, updated);
+                }
+                self.status_note = if !self.staged_files.is_empty() {
+                    format!(
+                        "{} file(s) staged in .vetra-staging/ — review & click Apply All.",
+                        self.staged_files.len()
+                    )
+                } else {
+                    "Session saved to ~/.vibeos/ai-sessions/".into()
+                };
+            }
+            Message::PullModel(model) => {
+                let _ = Command::new("alacritty")
+                    .args(["-e", "/usr/local/bin/vetra-ollama-chat", "pull", &model])
+                    .spawn();
+                self.status_note = format!("Pulling {model} — click Refresh when done.");
+            }
+            Message::OpenUrl(url) => {
+                let _ = Command::new("chromium")
+                    .args(["--ozone-platform-hint=auto", &url])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            Message::StopServer(port) => {
+                self.status_note = stop_agent_server(port);
+                self.servers = list_running_servers();
+            }
+            Message::CopyText(txt) => {
+                let _ = copy_to_clipboard(&txt);
+                self.status_note = "Copied to clipboard".into();
+            }
+            // Harness config mutations
+            Message::AnthropicKeyChanged(v) => self.harness.anthropic_key = v,
+            Message::AnthropicModelChanged(v) => self.harness.anthropic_model = v,
+            Message::GeminiKeyChanged(v) => self.harness.gemini_key = v,
+            Message::GeminiModelChanged(v) => self.harness.gemini_model = v,
+            Message::OpenAiKeyChanged(v) => self.harness.openai_key = v,
+            Message::OpenAiModelChanged(v) => self.harness.openai_model = v,
+            Message::OpenRouterKeyChanged(v) => self.harness.openrouter_key = v,
+            Message::OpenRouterModelChanged(v) => self.harness.openrouter_model = v,
+            Message::CustomUrlChanged(v) => self.harness.custom_base_url = v,
+            Message::CustomKeyChanged(v) => self.harness.custom_key = v,
+            Message::CustomModelChanged(v) => self.harness.custom_model = v,
+            Message::SetAdvisorProvider(v) => self.harness.advisor_provider = v,
+            Message::SaveHarness => match save_harness_config(&self.harness) {
+                Ok(_) => {
+                    self.rebuild_model_options();
+                    self.status_note = format!(
+                        "Saved & synced AI Harness across VetraOS ({} models active)!",
+                        self.harness_models.len()
+                    );
+                }
+                Err(e) => self.status_note = format!("Save failed: {e}"),
+            },
+            Message::CliLogin(cli) => {
+                let cmd_str = match cli.as_str() {
+                    "claude" => "claude /login || claude; read -r -p 'Done! Press Enter...'",
+                    "gemini" => "gemini; read -r -p 'Done! Press Enter...'",
+                    "codex" => "codex login || codex; read -r -p 'Done! Press Enter...'",
+                    _ => "opencode; read -r -p 'Done! Press Enter...'",
+                };
+                let _ = Command::new("alacritty")
+                    .args(["-e", "bash", "-c", cmd_str])
+                    .spawn();
+                self.status_note = format!("Opened {cli} account login terminal.");
+            }
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let Some(active) = self.active_session() else {
+            return container(text("Loading Vetra AI Studio...")).into();
+        };
+
+        // ─── LEFT SIDEBAR ───
+        let header = row![
+            column![
+                text("Vetra AI Studio").size(15).color(TEXT_PRIMARY),
+                text("Universal AI Harness").size(10).color(ACCENT_SKY),
+            ]
+            .spacing(1),
+            horizontal_space(),
+            button(text(if self.show_harness { "Chat" } else { "Accounts" }).size(10))
+                .padding([5, 8])
+                .style(|t, s| pill_button_style(t, s, self.show_harness))
+                .on_press(Message::ToggleHarnessView),
+            button(text("+ New").size(10))
+                .padding([5, 9])
+                .style(|t, s| pill_button_style(t, s, true))
+                .on_press(Message::NewSession),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        let mode_btn = |lbl: &'static str, m: AgentMode| {
+            let on = active.mode == m;
+            button(container(text(lbl).size(10)).center_x(Length::Fill))
+                .width(Length::FillPortion(1))
+                .padding([5, 4])
+                .style(move |t, s| segmented_item_style(t, s, on))
+                .on_press(Message::SetMode(m))
+        };
+
+        let mode_bar = container(
+            row![
+                mode_btn("Chat", AgentMode::Chat),
+                mode_btn("Agent", AgentMode::Agentic),
+                mode_btn("Advisor", AgentMode::Advisor),
+                mode_btn("Swarm", AgentMode::MultiAgent),
+            ]
+            .spacing(3),
+        )
+        .width(Length::Fill)
+        .padding(3)
+        .style(segmented_tray_style);
+
+        let stg_on = active.staging_enabled;
+        let staging_toggle = button(
+            row![
+                text(if stg_on {
+                    "Staging: ON (Safe Diff Review)"
+                } else {
+                    "Staging: OFF (Direct Write)"
+                })
+                .size(10)
+                .color(if stg_on { ACCENT_AMBER } else { TEXT_SECONDARY }),
+                horizontal_space(),
+                text(if stg_on { "SAFE" } else { "LIVE" })
+                    .size(9)
+                    .color(if stg_on { ACCENT_AMBER } else { ACCENT_EMERALD }),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 10])
+        .style(move |t, s| pill_button_style(t, s, stg_on))
+        .on_press(Message::ToggleStaging);
+
+        // Unified Harness Models card (Local Ollama + Cloud APIs + Subscription CLIs!)
+        let mut model_chips = column![].spacing(4);
+        if self.harness_models.is_empty() {
+            model_chips = model_chips.push(
+                text("Pull a local Qwen model below or click Accounts to connect Claude/Gemini/OpenAI.")
+                    .size(10)
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            for opt in &self.harness_models {
+                let pshort = opt.provider.short().to_string();
+                let selected = active.provider == pshort && active.model == opt.model_id;
+                let dot_col = if pshort == "ollama" {
+                    ACCENT_EMERALD
+                } else {
+                    ACCENT_VIOLET
+                };
+                model_chips = model_chips.push(
+                    button(
+                        row![
+                            container(Space::with_width(6))
+                                .width(Length::Fixed(6.0))
+                                .height(Length::Fixed(6.0))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(dot_col)),
+                                    border: Border {
+                                        radius: 999.0.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                            text(&opt.display).size(10).width(Length::Fill),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(move |t, s| pill_button_style(t, s, selected))
+                    .on_press(Message::SelectHarnessModel(pshort, opt.model_id.clone())),
+                );
+            }
+        }
+
+        let models_card = container(
+            column![
+                row![
+                    text("Harness Models").size(10).color(TEXT_SECONDARY),
+                    horizontal_space(),
+                    button(text("Refresh").size(9))
+                        .padding([2, 7])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::RefreshEnv),
+                ]
+                .align_y(Alignment::Center),
+                slim_scroll(model_chips).height(Length::Fixed(95.0)),
+                row![
+                    button(container(text("Qwen 1.5B").size(9)).center_x(Length::Fill))
+                        .width(Length::FillPortion(1))
+                        .padding([4, 3])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::PullModel("qwen2.5-coder:1.5b".into())),
+                    button(container(text("Qwen 3B").size(9)).center_x(Length::Fill))
+                        .width(Length::FillPortion(1))
+                        .padding([4, 3])
+                        .style(|t, s| pill_button_style(t, s, true))
+                        .on_press(Message::PullModel("qwen2.5-coder:3b".into())),
+                    button(container(text("Qwen 7B").size(9)).center_x(Length::Fill))
+                        .width(Length::FillPortion(1))
+                        .padding([4, 3])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::PullModel("qwen2.5-coder:7b".into())),
+                ]
+                .spacing(4),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding(8)
+        .style(bento_card_style);
+
+        let ws_card = container(
+            column![
+                row![
+                    text("Workspace").size(10).color(TEXT_SECONDARY),
+                    horizontal_space(),
+                    button(text("Open").size(9))
+                        .padding([2, 7])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::OpenWorkspace),
+                ]
+                .align_y(Alignment::Center),
+                text_input("/home/vibe/Projects", &active.workspace)
+                    .on_input(Message::WorkspaceChanged)
+                    .style(glass_input_style)
+                    .padding([5, 8])
+                    .size(10),
+            ]
+            .spacing(5),
+        )
+        .width(Length::Fill)
+        .padding(8)
+        .style(bento_card_style);
+
+        let mut sess_col = column![].spacing(4);
+        for s in &self.sessions {
+            let is_cur = s.id == self.active_id && !self.show_harness;
+            let (badge, bcol) = match s.mode {
+                AgentMode::Chat => ("CH", ACCENT_SKY),
+                AgentMode::Agentic => ("AG", ACCENT_EMERALD),
+                AgentMode::Advisor => ("AD", ACCENT_VIOLET),
+                AgentMode::MultiAgent => ("SW", ACCENT_AMBER),
+            };
+            sess_col = sess_col.push(
+                row![
+                    button(
+                        column![
+                            row![
+                                text(&s.title).size(11).width(Length::Fill),
+                                text(badge).size(9).color(bcol),
+                            ]
+                            .spacing(4),
+                            text(format!("{} · {} msgs", s.updated_at, s.messages.len()))
+                                .size(9)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(1),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(move |t, st| pill_button_style(t, st, is_cur))
+                    .on_press(Message::SelectSession(s.id.clone())),
+                    button(text("x").size(10))
+                        .padding([5, 7])
+                        .style(danger_close_style)
+                        .on_press(Message::DeleteSession(s.id.clone())),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        let mut srv_col = column![].spacing(4);
+        if self.servers.is_empty() {
+            srv_col = srv_col.push(text("No live servers.").size(10).color(TEXT_MUTED));
+        } else {
+            for srv in &self.servers {
+                srv_col = srv_col.push(
+                    row![
+                        text(format!(":{}", srv.port))
+                            .size(11)
+                            .color(ACCENT_EMERALD)
+                            .width(Length::Fill),
+                        button(text("Open").size(9))
+                            .padding([3, 7])
+                            .style(|t, s| pill_button_style(t, s, true))
+                            .on_press(Message::OpenUrl(srv.url.clone())),
+                        button(text("Stop").size(9))
+                            .padding([3, 7])
+                            .style(danger_close_style)
+                            .on_press(Message::StopServer(srv.port)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        let sidebar = container(
+            column![
+                header,
+                mode_bar,
+                staging_toggle,
+                models_card,
+                ws_card,
+                text("Saved Sessions").size(10).color(TEXT_SECONDARY),
+                slim_scroll(sess_col).height(Length::Fill),
+                container(
+                    column![text("Live Servers").size(10).color(TEXT_SECONDARY), srv_col].spacing(4)
+                )
+                .width(Length::Fill)
+                .padding(7)
+                .style(bento_card_style),
+            ]
+            .spacing(7),
+        )
+        .width(Length::Fixed(295.0))
+        .height(Length::Fill)
+        .padding(11)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.032, 0.044, 0.075))),
+            border: Border {
+                color: Color::from_rgba(0.65, 0.82, 1.0, 0.12),
+                width: 1.0,
+                radius: 16.0.into(),
+            },
+            ..Default::default()
+        });
+
+        let right_pane: Element<'_, Message> = if self.show_harness {
+            self.view_harness_accounts()
+        } else {
+            self.view_chat_pane(active)
+        };
+
+        container(row![sidebar, right_pane].spacing(12))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(12)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.022, 0.030, 0.052))),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_harness_accounts(&self) -> Element<'_, Message> {
+        let adv_pill = |lbl: &'static str, key: &'static str| {
+            let active = self.harness.advisor_provider == key
+                || (key == "auto" && self.harness.advisor_provider.is_empty());
+            button(text(lbl).size(10))
+                .padding([5, 10])
+                .style(move |t, s| pill_button_style(t, s, active))
+                .on_press(Message::SetAdvisorProvider(key.into()))
+        };
+
+        let content = column![
+            container(
+                column![
+                    text("Subscription CLI Accounts (Zero API Fees — Uses Your Existing Logins)")
+                        .size(12)
+                        .color(ACCENT_EMERALD),
+                    row![
+                        button(text("Login Claude Code").size(11))
+                            .padding([7, 12])
+                            .style(|t, s| pill_button_style(t, s, true))
+                            .on_press(Message::CliLogin("claude".into())),
+                        button(text("Login Gemini CLI").size(11))
+                            .padding([7, 12])
+                            .style(|t, s| pill_button_style(t, s, false))
+                            .on_press(Message::CliLogin("gemini".into())),
+                        button(text("Login Codex CLI").size(11))
+                            .padding([7, 12])
+                            .style(|t, s| pill_button_style(t, s, false))
+                            .on_press(Message::CliLogin("codex".into())),
+                        button(text("Setup OpenCode").size(11))
+                            .padding([7, 12])
+                            .style(|t, s| pill_button_style(t, s, false))
+                            .on_press(Message::CliLogin("opencode".into())),
+                    ]
+                    .spacing(7),
+                ]
+                .spacing(8),
+            )
+            .width(Length::Fill)
+            .padding(12)
+            .style(bento_card_style),
+            container(
+                column![
+                    text("Advisor / Architect / Reviewer Provider (Used in Advisor & Swarm Modes)")
+                        .size(12)
+                        .color(ACCENT_VIOLET),
+                    row![
+                        adv_pill("Auto Strongest", "auto"),
+                        adv_pill("Claude", "anthropic"),
+                        adv_pill("Gemini", "gemini"),
+                        adv_pill("OpenAI", "openai"),
+                        adv_pill("OpenRouter", "openrouter"),
+                        adv_pill("Claude CLI", "claude-cli"),
+                        adv_pill("Local Ollama", "ollama"),
+                    ]
+                    .spacing(5),
+                ]
+                .spacing(8),
+            )
+            .width(Length::Fill)
+            .padding(12)
+            .style(bento_card_style),
+            container(
+                column![
+                    text("API Keys (Saved chmod 600 & Synced Across VetraOS, Claude Code, Aider & VS Code)")
+                        .size(12)
+                        .color(ACCENT_SKY),
+                    row![
+                        column![
+                            text("Anthropic Claude API Key").size(10).color(TEXT_SECONDARY),
+                            text_input("sk-ant-...", &self.harness.anthropic_key)
+                                .on_input(Message::AnthropicKeyChanged)
+                                .secure(true)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(2)),
+                        column![
+                            text("Model").size(10).color(TEXT_SECONDARY),
+                            text_input("claude-sonnet-4-20250514", &self.harness.anthropic_model)
+                                .on_input(Message::AnthropicModelChanged)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(8),
+                    row![
+                        column![
+                            text("Google Gemini API Key").size(10).color(TEXT_SECONDARY),
+                            text_input("AIza...", &self.harness.gemini_key)
+                                .on_input(Message::GeminiKeyChanged)
+                                .secure(true)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(2)),
+                        column![
+                            text("Model").size(10).color(TEXT_SECONDARY),
+                            text_input("gemini-2.5-flash", &self.harness.gemini_model)
+                                .on_input(Message::GeminiModelChanged)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(8),
+                    row![
+                        column![
+                            text("OpenAI API Key").size(10).color(TEXT_SECONDARY),
+                            text_input("sk-...", &self.harness.openai_key)
+                                .on_input(Message::OpenAiKeyChanged)
+                                .secure(true)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(2)),
+                        column![
+                            text("Model").size(10).color(TEXT_SECONDARY),
+                            text_input("gpt-4.1-mini", &self.harness.openai_model)
+                                .on_input(Message::OpenAiModelChanged)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(8),
+                    row![
+                        column![
+                            text("OpenRouter API Key (200+ Models)").size(10).color(TEXT_SECONDARY),
+                            text_input("sk-or-...", &self.harness.openrouter_key)
+                                .on_input(Message::OpenRouterKeyChanged)
+                                .secure(true)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(2)),
+                        column![
+                            text("Model").size(10).color(TEXT_SECONDARY),
+                            text_input("anthropic/claude-sonnet-4", &self.harness.openrouter_model)
+                                .on_input(Message::OpenRouterModelChanged)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(8),
+                    row![
+                        column![
+                            text("Custom OpenAI Base URL (Groq / DeepSeek / vLLM)").size(10).color(TEXT_SECONDARY),
+                            text_input("https://api.groq.com/openai/v1", &self.harness.custom_base_url)
+                                .on_input(Message::CustomUrlChanged)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(2)),
+                        column![
+                            text("Key").size(10).color(TEXT_SECONDARY),
+                            text_input("gsk_...", &self.harness.custom_key)
+                                .on_input(Message::CustomKeyChanged)
+                                .secure(true)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(1)),
+                        column![
+                            text("Model").size(10).color(TEXT_SECONDARY),
+                            text_input("llama-3.3-70b-versatile", &self.harness.custom_model)
+                                .on_input(Message::CustomModelChanged)
+                                .style(glass_input_style)
+                                .padding([6, 9])
+                                .size(11),
+                        ]
+                        .spacing(3)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(9),
+            )
+            .width(Length::Fill)
+            .padding(12)
+            .style(bento_card_style),
+        ]
+        .spacing(10);
+
+        column![
+            container(
+                row![
+                    column![
+                        text("AI Accounts & Multi-Model Harness").size(15).color(TEXT_PRIMARY),
+                        text(&self.status_note).size(10).color(ACCENT_SKY),
+                    ]
+                    .spacing(2),
+                    horizontal_space(),
+                    button(text("Back to Chat").size(11))
+                        .padding([6, 12])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::ToggleHarnessView),
+                    button(text("Save & Sync Harness").size(11))
+                        .padding([6, 14])
+                        .style(|t, s| pill_button_style(t, s, true))
+                        .on_press(Message::SaveHarness),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(bento_card_style),
+            slim_scroll(content).height(Length::Fill),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_chat_pane<'a>(&'a self, active: &'a ChatSession) -> Element<'a, Message> {
+        let (mode_lbl, mode_col) = match active.mode {
+            AgentMode::Chat => ("CHAT MODE", ACCENT_SKY),
+            AgentMode::Agentic => ("AGENTIC · Files + Shell + Servers", ACCENT_EMERALD),
+            AgentMode::Advisor => ("ADVISOR · Frontier Plan -> Local Exec", ACCENT_VIOLET),
+            AgentMode::MultiAgent => ("SWARM · Architect -> Builder -> Reviewer", ACCENT_AMBER),
+        };
+
+        let top_bar = container(
+            row![
+                column![
+                    text(&active.title).size(14).color(TEXT_PRIMARY),
+                    text(&self.status_note).size(10).color(TEXT_SECONDARY),
+                ]
+                .spacing(2),
+                horizontal_space(),
+                container(text(mode_lbl).size(10).color(mode_col))
+                    .padding([4, 10])
+                    .style(badge_chip_style),
+                container(
+                    text(format!("{} · {}", active.provider, active.model))
+                        .size(10)
+                        .color(ACCENT_SKY),
+                )
+                .padding([4, 10])
+                .style(badge_chip_style),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([10, 14])
+        .style(bento_card_style);
+
+        let chat_feed: Element<'_, Message> = if active.messages.is_empty() {
+            let starters = column![
+                Space::with_height(Length::Fixed(18.0)),
+                text("Vetra Universal AI Harness").size(22).color(TEXT_PRIMARY),
+                text("Combine local GTX 1650 Qwen with Claude, Gemini, OpenAI, or OpenRouter in Agentic, Staging, Advisor, or 3-Agent Swarm mode.")
+                    .size(12)
+                    .color(TEXT_SECONDARY),
+                Space::with_height(Length::Fixed(12.0)),
+                row![
+                    button(text("Build a React Bits dark landing page & start server on :8080").size(11))
+                        .width(Length::FillPortion(1))
+                        .padding([10, 12])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::QuickPrompt(
+                            "Create a modern dark portfolio site in index.html inspired by React Bits SpotlightCard and ShinyText, start a server on port 8080, and open it in Chromium.".into(),
+                        )),
+                    button(text("Swarm: Architect + Build + Review a Python FastAPI server on :8000").size(11))
+                        .width(Length::FillPortion(1))
+                        .padding([10, 12])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::QuickPrompt(
+                            "Design, write, and review a clean Python JSON API server in api.py with /health and /tasks endpoints, then start it on port 8000.".into(),
+                        )),
+                ]
+                .spacing(8),
+                row![
+                    button(text("Inspect files in my workspace & suggest architecture improvements").size(11))
+                        .width(Length::FillPortion(1))
+                        .padding([10, 12])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::QuickPrompt(
+                            "List all files in my active workspace and summarize the architecture and next steps.".into(),
+                        )),
+                    button(text("Connect Claude / Gemini / OpenAI / OpenRouter accounts").size(11))
+                        .width(Length::FillPortion(1))
+                        .padding([10, 12])
+                        .style(|t, s| pill_button_style(t, s, true))
+                        .on_press(Message::ToggleHarnessView),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center)
+            .width(Length::Fill);
+
+            container(starters)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(22)
+                .center_y(Length::Fill)
+                .into()
+        } else {
+            let mut feed = column![].spacing(12).padding([6, 8]);
+            for msg in &active.messages {
+                if msg.role == "user" {
+                    let bubble = container(
+                        column![
+                            row![
+                                text("You").size(10).color(ACCENT_SKY),
+                                horizontal_space(),
+                                text(&msg.timestamp).size(9).color(TEXT_MUTED),
+                            ],
+                            text(&msg.content).size(12).color(TEXT_PRIMARY),
+                        ]
+                        .spacing(5),
+                    )
+                    .padding([10, 14])
+                    .width(Length::FillPortion(3))
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            0.14, 0.34, 0.68, 0.72,
+                        ))),
+                        border: Border {
+                            color: Color::from_rgba(0.45, 0.78, 1.0, 0.35),
+                            width: 1.0,
+                            radius: 14.0.into(),
+                        },
+                        ..Default::default()
+                    });
+                    feed = feed.push(
+                        row![Space::with_width(Length::FillPortion(1)), bubble].width(Length::Fill),
+                    );
+                } else {
+                    let mut left_col = column![].spacing(6);
+                    for t in &msg.tools_used {
+                        let pill_col = if t.ok {
+                            ACCENT_EMERALD
+                        } else {
+                            Color::from_rgb(0.96, 0.38, 0.40)
+                        };
+                        left_col = left_col.push(
+                            container(
+                                column![
+                                    row![
+                                        text(if t.ok { "OK" } else { "ERR" })
+                                            .size(9)
+                                            .color(pill_col),
+                                        text(&t.tool).size(10).color(ACCENT_AMBER),
+                                        text(&t.target).size(10).color(TEXT_SECONDARY),
+                                    ]
+                                    .spacing(7)
+                                    .align_y(Alignment::Center),
+                                    text(&t.output).size(10).color(TEXT_MUTED),
+                                ]
+                                .spacing(4),
+                            )
+                            .width(Length::Fill)
+                            .padding([7, 10])
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(Color::from_rgba(
+                                    0.04, 0.06, 0.11, 0.85,
+                                ))),
+                                border: Border {
+                                    color: Color::from_rgba(0.32, 0.85, 0.65, 0.25),
+                                    width: 1.0,
+                                    radius: 10.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        );
+                    }
+
+                    let (role_col, border_col) = match msg.role.as_str() {
+                        "advisor" | "architect" => (
+                            ACCENT_VIOLET,
+                            Color::from_rgba(0.68, 0.52, 0.99, 0.36),
+                        ),
+                        "reviewer" => (
+                            ACCENT_AMBER,
+                            Color::from_rgba(0.98, 0.76, 0.28, 0.36),
+                        ),
+                        _ => (
+                            ACCENT_EMERALD,
+                            Color::from_rgba(0.75, 0.88, 1.0, 0.10),
+                        ),
+                    };
+                    let model_lbl = msg.model.as_deref().unwrap_or("Vetra AI");
+                    left_col = left_col.push(
+                        container(
+                            column![
+                                row![
+                                    text(model_lbl).size(10).color(role_col),
+                                    text(&msg.timestamp).size(9).color(TEXT_MUTED),
+                                    horizontal_space(),
+                                    button(text("Copy").size(9))
+                                        .padding([2, 7])
+                                        .style(|t, s| pill_button_style(t, s, false))
+                                        .on_press(Message::CopyText(msg.content.clone())),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                text(&msg.content).size(12).color(TEXT_PRIMARY),
+                            ]
+                            .spacing(6),
+                        )
+                        .width(Length::Fill)
+                        .padding([10, 14])
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba(
+                                0.075, 0.100, 0.158, 0.62,
+                            ))),
+                            border: Border {
+                                color: border_col,
+                                width: 1.0,
+                                radius: 13.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    );
+
+                    feed = feed.push(
+                        row![
+                            left_col.width(Length::FillPortion(4)),
+                            Space::with_width(Length::FillPortion(1)),
+                        ]
+                        .width(Length::Fill),
+                    );
+                }
+            }
+
+            if self.busy {
+                feed = feed.push(
+                    container(text(&self.status_note).size(11).color(ACCENT_SKY))
+                        .padding([8, 12])
+                        .style(badge_chip_style),
+                );
+            }
+
+            slim_scroll(feed).height(Length::Fill).into()
+        };
+
+        let mut pane = column![top_bar, chat_feed].spacing(10);
+
+        // Staging approval tray (auto-appears when agent staged files in .vetra-staging/)
+        if !self.staged_files.is_empty() {
+            let names: String = self
+                .staged_files
+                .iter()
+                .take(4)
+                .map(|f| format!("{}{}", if f.is_new { "+" } else { "~" }, f.rel_path))
+                .collect::<Vec<_>>()
+                .join("  ");
+            pane = pane.push(
+                container(
+                    row![
+                        column![
+                            text(format!(
+                                "Staging Preview ({} file(s) pending in .vetra-staging/)",
+                                self.staged_files.len()
+                            ))
+                            .size(11)
+                            .color(ACCENT_AMBER),
+                            text(names).size(10).color(TEXT_SECONDARY),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("Apply All").size(11))
+                            .padding([6, 12])
+                            .style(|t, s| pill_button_style(t, s, true))
+                            .on_press(Message::ApplyStaging),
+                        button(text("Discard").size(11))
+                            .padding([6, 10])
+                            .style(danger_close_style)
+                            .on_press(Message::DiscardStaging),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.18, 0.13, 0.04, 0.75))),
+                    border: Border {
+                        color: Color::from_rgba(0.98, 0.76, 0.28, 0.45),
+                        width: 1.0,
+                        radius: 12.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let composer_placeholder = format!(
+            "Prompt {} ({:?}) in {}...",
+            active.model, active.mode, active.workspace
+        );
+
+        let composer = container(
+            row![
+                text_input(&composer_placeholder, &self.input)
+                    .on_input(Message::InputChanged)
+                    .on_submit(Message::SendPrompt)
+                    .style(glass_input_style)
+                    .padding([10, 12])
+                    .size(12),
+                button(text(if self.busy { "Working..." } else { "Send" }).size(12))
+                    .padding([10, 18])
+                    .style(|t, s| pill_button_style(t, s, !self.busy))
+                    .on_press(Message::SendPrompt),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(8)
+        .style(bento_card_style);
+
+        pane.push(composer)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+}

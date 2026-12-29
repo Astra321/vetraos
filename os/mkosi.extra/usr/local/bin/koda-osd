@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# VetraOS 2.0 Hardware Key Handler + Floating Glass On-Screen HUD
+set -u
+
+ACT="${1:-vol-up}"
+KIND="Volume"
+VAL="50"
+
+case "$ACT" in
+  vol-up)
+    wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+ 2>/dev/null || true
+    ;;
+  vol-down)
+    wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- 2>/dev/null || true
+    ;;
+  vol-mute)
+    wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle 2>/dev/null || true
+    ;;
+  bright-up)
+    /usr/local/bin/vetra-brightness up 10 >/dev/null 2>&1 || true
+    KIND="Brightness"
+    ;;
+  bright-down)
+    /usr/local/bin/vetra-brightness down 10 >/dev/null 2>&1 || true
+    KIND="Brightness"
+    ;;
+esac
+
+if [ "$KIND" = "Volume" ]; then
+  OUT="$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || echo 'Volume: 0.75')"
+  if echo "$OUT" | grep -q "MUTED"; then
+    KIND="Muted"
+    VAL="0"
+  else
+    VAL="$(echo "$OUT" | awk '{printf "%d", $2 * 100}')"
+  fi
+else
+  VAL="$(/usr/local/bin/vetra-brightness get 2>/dev/null || echo '80')"
+fi
+
+# Launch ultra-compact auto-dismissing OSD glass pill
+pkill -f "koda-panel osd:" 2>/dev/null || true
+nohup /usr/local/bin/koda-panel "osd:${KIND}:${VAL}" </dev/null >/dev/null 2>&1 &

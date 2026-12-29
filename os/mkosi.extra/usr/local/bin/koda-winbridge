@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# KodaOS 2.0 Safe Windows C:\ Bridge
+# Auto-detects Windows NTFS partition, mounts READ-ONLY if Windows Fast Startup/hibernation
+# is active so Windows 11 is NEVER corrupted, links ~/Windows-C, and opens Files.
+set -euo pipefail
+
+MOUNT_PT="/mnt/windows-c"
+LINK_PT="${HOME}/Windows-C"
+
+WIN_DEV="$(lsblk -rpno NAME,FSTYPE,SIZE | awk '$2=="ntfs" {print $1}' | head -n1 || true)"
+if [ -z "$WIN_DEV" ]; then
+  notify-send -a "Windows Bridge" "No Windows NTFS drive found" 2>/dev/null || echo "No Windows NTFS drive found."
+  exit 1
+fi
+
+if ! mountpoint -q "$MOUNT_PT" 2>/dev/null; then
+  sudo mkdir -p "$MOUNT_PT"
+  # Try read-only safe mount first if hibernated, or rw if clean
+  if ! sudo mount -t ntfs-3g -o "uid=$(id -u),gid=$(id -g),windows_names" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null; then
+    sudo mount -t ntfs-3g -o "ro,uid=$(id -u),gid=$(id -g)" "$WIN_DEV" "$MOUNT_PT"
+    notify-send -a "Windows Bridge" "Mounted Windows C: (Read-Only)" "Windows Fast Startup detected — safe read-only mode" 2>/dev/null || true
+  else
+    notify-send -a "Windows Bridge" "Mounted Windows C:" "Accessible at ~/Windows-C" 2>/dev/null || true
+  fi
+fi
+
+ln -sfn "$MOUNT_PT" "$LINK_PT"
+if [ "${1:-open}" = "open" ]; then
+  nohup cosmic-files "$LINK_PT" </dev/null >/dev/null 2>&1 &
+fi

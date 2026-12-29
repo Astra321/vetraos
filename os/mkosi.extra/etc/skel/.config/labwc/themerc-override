@@ -1,0 +1,40 @@
+# KodaOS 1.1 (Obsidian) — Ultra-sleek slim dark glass window chrome for labwc
+border.width: 1
+window.active.border.color: #38bdf844
+window.inactive.border.color: #1e293b66
+
+window.titlebar.padding.width: 10
+window.titlebar.padding.height: 4
+
+window.*.title.bg: Solid
+window.active.title.bg.color: #090d16
+window.inactive.title.bg.color: #060910
+
+window.active.label.text.color: #e2e8f0
+window.inactive.label.text.color: #475569
+window.label.text.justify: Center
+
+window.button.width: 22
+window.button.height: 22
+window.button.spacing: 5
+window.button.hover.bg.corner-radius: 7
+window.button.hover.bg.color: #1b2538
+
+window.active.button.unpressed.image.color: #94a3b8
+window.inactive.button.unpressed.image.color: #334155
+window.active.button.close.hover.bg.color: #ef4444
+window.active.button.close.hover.image.color: #ffffff
+
+window.active.shadow.size: 36
+window.inactive.shadow.size: 16
+window.active.shadow.color: #000000bb
+window.inactive.shadow.color: #00000050
+
+menu.width.min: 180
+menu.border.width: 1
+menu.border.color: #38bdf833
+menu.items.bg.color: #090d16f2
+menu.items.text.color: #e2e8f0
+menu.items.active.bg.color: #2563eb
+menu.items.active.text.color: #ffffff
+menu.separator.color: #1e293b

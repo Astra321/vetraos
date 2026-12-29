@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- VetraOS 2.0 (Obsidian) — Desktop Right-Click Context Menu -->
+<openbox_menu>
+  <menu id="root-menu" label="VetraOS 2.0">
+    <item label="Open Terminal">
+      <action name="Execute" command="alacritty"/>
+    </item>
+    <item label="Open Files">
+      <action name="Execute" command="cosmic-files"/>
+    </item>
+    <item label="Spotlight Search (Win+Space)">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel start"/>
+    </item>
+    <item label="Vetra Hub (Skills &amp; Blueprints)">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel hub"/>
+    </item>
+    <separator/>
+    <item label="Snip &amp; OCR (Win+Shift+S)">
+      <action name="Execute" command="/usr/local/bin/koda-snip"/>
+    </item>
+    <item label="Color Picker (Win+Shift+C)">
+      <action name="Execute" command="/usr/local/bin/koda-colorpick"/>
+    </item>
+    <item label="Mount Windows C:\ Bridge">
+      <action name="Execute" command="/usr/local/bin/koda-winbridge open"/>
+    </item>
+    <separator/>
+    <menu id="wallpaper-menu" label="Wallpaper">
+      <item label="Obsidian Flow">
+        <action name="Execute" command="/usr/local/bin/koda-wallpaper obsidian"/>
+      </item>
+      <item label="Aurora Prism">
+        <action name="Execute" command="/usr/local/bin/koda-wallpaper aurora"/>
+      </item>
+    </menu>
+    <item label="VetraOS Settings (Win+I)">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel settings"/>
+    </item>
+    <item label="Control Center (Win+A)">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel qs"/>
+    </item>
+    <item label="System Monitor">
+      <action name="Execute" command="alacritty -e btm"/>
+    </item>
+    <separator/>
+    <item label="Lock Screen (Win+L)">
+      <action name="Execute" command="/usr/local/bin/koda-lock"/>
+    </item>
+    <item label="Reload Compositor">
+      <action name="Reconfigure"/>
+    </item>
+    <item label="Reboot">
+      <action name="Execute" command="systemctl reboot"/>
+    </item>
+    <item label="Power Off">
+      <action name="Execute" command="systemctl poweroff"/>
+    </item>
+  </menu>
+</openbox_menu>

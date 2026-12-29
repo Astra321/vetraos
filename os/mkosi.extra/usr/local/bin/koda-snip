@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# KodaOS 2.0 Snip & Vision OCR (Win+Shift+S)
+# Drag-select any screen region -> copies PNG, saves screenshot, extracts OCR text,
+# and opens the Koda Snip floating action overlay (Copy / OCR / Annotate / Ask AI).
+set -euo pipefail
+
+DIR="${HOME}/Pictures/Screenshots"
+mkdir -p "$DIR"
+OUT="${DIR}/koda-snip-$(date +%Y%m%d-%H%M%S).png"
+OCR_FILE="/tmp/koda-snip-ocr.txt"
+
+GEOM="$(slurp -b '#080c1488' -c '#38bdf8ff' -w 2 2>/dev/null || true)"
+if [ -z "$GEOM" ]; then
+  exit 0
+fi
+
+grim -g "$GEOM" "$OUT"
+wl-copy < "$OUT" 2>/dev/null || true
+
+rm -f "$OCR_FILE"
+if command -v tesseract >/dev/null 2>&1; then
+  tesseract "$OUT" "${OCR_FILE%.txt}" --psm 6 >/dev/null 2>&1 || true
+fi
+
+if command -v notify-send >/dev/null 2>&1; then
+  notify-send -a "Vetra Snip" "Screenshot Copied" "Saved to Pictures/Screenshots (OCR ready)"
+fi
+
+/usr/local/bin/koda-toggle-panel "snip:${OUT}"

@@ -1,0 +1,70 @@
+/* KodaOS 1.1 Obsidian — Unified sleek GTK3 styling for Files (Thunar), Bluetooth & Audio */
+@define-color theme_bg_color #0b101b;
+@define-color theme_fg_color #e6edf7;
+@define-color theme_base_color #070b14;
+@define-color theme_text_color #eef4ff;
+@define-color theme_selected_bg_color #2563eb;
+@define-color theme_selected_fg_color #ffffff;
+@define-color borders #1b263b;
+
+window, dialog, .background {
+  background-color: #0b101b;
+  color: #e6edf7;
+}
+
+headerbar, toolbar, menubar {
+  background-color: #090d16;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.10);
+  box-shadow: none;
+}
+
+button {
+  border-radius: 9px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  background-image: none;
+  background-color: rgba(255, 255, 255, 0.04);
+  color: #e6edf7;
+  transition: background-color 140ms ease;
+}
+
+button:hover {
+  background-color: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+entry {
+  border-radius: 10px;
+  background-color: #060a12;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  color: #eef4ff;
+}
+
+entry:focus {
+  border-color: rgba(56, 189, 248, 0.60);
+}
+
+scrollbar slider {
+  min-width: 5px;
+  min-height: 5px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+scrollbar slider:hover {
+  background-color: rgba(56, 189, 248, 0.45);
+}
+
+treeview, iconview, .view {
+  background-color: #070b14;
+  color: #e6edf7;
+}
+
+treeview:selected, iconview:selected, .view:selected {
+  background-color: rgba(37, 99, 235, 0.72);
+  border-radius: 8px;
+}
+
+placessidebar, .sidebar {
+  background-color: #090e18;
+  border-right: 1px solid rgba(148, 163, 184, 0.09);
+}

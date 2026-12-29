@@ -1,0 +1,18 @@
+[core]
+    pager = delta
+    editor = zed --wait
+
+[interactive]
+    diffFilter = delta --color-only
+
+[delta]
+    navigate = true
+    dark = true
+    side-by-side = true
+    line-numbers = true
+
+[init]
+    defaultBranch = main
+
+[pull]
+    rebase = true

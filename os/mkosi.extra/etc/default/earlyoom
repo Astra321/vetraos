@@ -1,0 +1,3 @@
+# Default settings for earlyoom (VetraOS 2.0 Obsidian)
+# Protect Wayland compositor, taskbar, audio, and Ollama local LLM runners from premature OOM kills.
+EARLYOOM_ARGS="-r 3600 -m 3 -s 3 --avoid '(^|/)(init|systemd|labwc|koda-bar|koda-panel|ollama|ollama-runner|pipewire)$'"

@@ -1,0 +1,1424 @@
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::harness::{call_harness_text, load_harness_config, pick_best_advisor, ProviderKind};
+use crate::vibe_home;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AgentMode {
+    Chat,
+    Agentic,
+    Advisor,
+    MultiAgent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExecution {
+    pub tool: String,
+    pub target: String,
+    pub ok: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String, // "user" | "assistant" | "advisor" | "architect" | "reviewer"
+    pub content: String,
+    pub timestamp: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub tools_used: Vec<ToolExecution>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSession {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default = "default_provider_str")]
+    pub provider: String, // "ollama" | "anthropic" | "gemini" | "openai" | "openrouter" | "custom" | "claude-cli" | "gemini-cli" | "codex-cli"
+    pub model: String,
+    pub mode: AgentMode,
+    #[serde(default)]
+    pub staging_enabled: bool,
+    pub workspace: String,
+    pub messages: Vec<ChatMessage>,
+}
+
+fn default_provider_str() -> String {
+    "ollama".into()
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedFile {
+    pub rel_path: String,
+    pub bytes: usize,
+    pub is_new: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningServer {
+    pub port: u16,
+    pub pid: u32,
+    pub command: String,
+    pub workspace: String,
+    pub url: String,
+    pub log_path: String,
+}
+
+pub fn sessions_dir() -> PathBuf {
+    let dir = vibe_home().join("ai-sessions");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn servers_state_path() -> PathBuf {
+    PathBuf::from("/tmp/vetra-agent-servers.json")
+}
+
+pub fn default_workspace() -> String {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/vibe"));
+    let proj = home.join("Projects");
+    let _ = fs::create_dir_all(&proj);
+    proj.to_string_lossy().to_string()
+}
+
+pub fn new_session(model: String, mode: AgentMode, workspace: Option<String>) -> ChatSession {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let now = Local::now().format("%b %d · %H:%M").to_string();
+    let sess = ChatSession {
+        id: format!("sess-{ts}"),
+        title: "New Chat".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        provider: "ollama".into(),
+        model,
+        mode,
+        staging_enabled: false,
+        workspace: workspace.unwrap_or_else(default_workspace),
+        messages: Vec::new(),
+    };
+    let _ = save_session(&sess);
+    sess
+}
+
+pub fn save_session(session: &ChatSession) -> Result<(), String> {
+    let path = sessions_dir().join(format!("{}.json", session.id));
+    let raw = serde_json::to_string_pretty(session).map_err(|e| e.to_string())?;
+    fs::write(path, raw).map_err(|e| e.to_string())
+}
+
+pub fn delete_session(id: &str) {
+    let path = sessions_dir().join(format!("{id}.json"));
+    let _ = fs::remove_file(path);
+}
+
+pub fn load_all_sessions() -> Vec<ChatSession> {
+    let dir = sessions_dir();
+    let mut items: Vec<(u128, ChatSession)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(sess) = serde_json::from_str::<ChatSession>(&raw) {
+                    let mtime = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    items.push((mtime, sess));
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().map(|(_, s)| s).collect()
+}
+
+pub fn list_running_servers() -> Vec<RunningServer> {
+    let Ok(raw) = fs::read_to_string(servers_state_path()) else {
+        return Vec::new();
+    };
+    let Ok(mut list) = serde_json::from_str::<Vec<RunningServer>>(&raw) else {
+        return Vec::new();
+    };
+    // Filter out dead PIDs so UI always reflects live processes
+    list.retain(|s| Path::new(&format!("/proc/{}", s.pid)).exists());
+    let _ = fs::write(
+        servers_state_path(),
+        serde_json::to_string_pretty(&list).unwrap_or_default(),
+    );
+    list
+}
+
+fn save_running_servers(list: &[RunningServer]) {
+    let _ = fs::write(
+        servers_state_path(),
+        serde_json::to_string_pretty(list).unwrap_or_default(),
+    );
+}
+
+pub fn stop_agent_server(port: u16) -> String {
+    let mut list = list_running_servers();
+    let mut stopped = false;
+    list.retain(|s| {
+        if s.port == port {
+            let _ = Command::new("kill")
+                .args(["-TERM", &s.pid.to_string()])
+                .status();
+            let _ = Command::new("fuser")
+                .args(["-k", &format!("{port}/tcp")])
+                .status();
+            stopped = true;
+            false
+        } else {
+            true
+        }
+    });
+    save_running_servers(&list);
+    if stopped {
+        format!("Stopped server on port :{port}")
+    } else {
+        let _ = Command::new("fuser")
+            .args(["-k", &format!("{port}/tcp")])
+            .status();
+        format!("Sent stop signal to port :{port}")
+    }
+}
+
+fn decode_http_body(raw: &str) -> Option<String> {
+    let (headers, body) = raw.split_once("\r\n\r\n")?;
+    let is_chunked = headers.lines().any(|l| {
+        let lo = l.to_ascii_lowercase();
+        lo.contains("transfer-encoding:") && lo.contains("chunked")
+    });
+    if !is_chunked {
+        return Some(body.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
+            break;
+        };
+        let hex_str = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_str, 16) else {
+            break;
+        };
+        if chunk_len == 0 {
+            break;
+        }
+        if after_size.len() < chunk_len {
+            out.push_str(after_size);
+            break;
+        }
+        out.push_str(&after_size[..chunk_len]);
+        rest = after_size[chunk_len..]
+            .strip_prefix("\r\n")
+            .unwrap_or(&after_size[chunk_len..]);
+    }
+    if out.is_empty() {
+        Some(body.to_string())
+    } else {
+        Some(out)
+    }
+}
+
+fn ensure_ollama_ready() -> bool {
+    let addr: SocketAddr = "127.0.0.1:11434".parse().unwrap();
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
+        return true;
+    }
+    let _ = Command::new("systemctl").args(["start", "ollama"]).status();
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
+        return true;
+    }
+    let _ = Command::new("ollama")
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(300));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn ollama_post_chat(payload: &Value) -> Result<Value, String> {
+    let addr: SocketAddr = "127.0.0.1:11434".parse().unwrap();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|_| "Could not connect to Ollama on 127.0.0.1:11434".to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let body = payload.to_string();
+    let req = format!(
+        "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Failed sending chat request: {e}"))?;
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    let decoded = decode_http_body(&raw)
+        .ok_or_else(|| "Empty response from Ollama (timed out or runner stopped).".to_string())?;
+    let start = decoded
+        .find('{')
+        .ok_or_else(|| "Invalid JSON returned from Ollama.".to_string())?;
+    let end = decoded
+        .rfind('}')
+        .ok_or_else(|| "Incomplete JSON returned from Ollama.".to_string())?;
+    serde_json::from_str::<Value>(&decoded[start..=end])
+        .map_err(|e| format!("JSON parse error: {e}"))
+}
+
+fn resolve_workspace_path(workspace: &str, raw_path: &str) -> Result<PathBuf, String> {
+    let ws = PathBuf::from(workspace);
+    let _ = fs::create_dir_all(&ws);
+    let candidate = if Path::new(raw_path).is_absolute() {
+        PathBuf::from(raw_path)
+    } else {
+        ws.join(raw_path)
+    };
+    let s = candidate.to_string_lossy();
+    // Guardrail: never allow writing outside /home or /tmp
+    let allowed = s.starts_with("/home/") || s.starts_with("/tmp/") || s.starts_with(workspace);
+    if !allowed {
+        return Err(format!(
+            "Blocked path outside user workspace: {s} (use paths inside {workspace})"
+        ));
+    }
+    Ok(candidate)
+}
+
+fn is_dangerous_command(cmd: &str) -> bool {
+    let lo = cmd.to_ascii_lowercase();
+    let blocked = [
+        "rm -rf /",
+        "rm -rf /*",
+        "mkfs.",
+        "dd if=",
+        ":(){",
+        "shutdown",
+        "poweroff",
+        "reboot",
+        "> /dev/sd",
+        "> /dev/nvme",
+    ];
+    blocked.iter().any(|b| lo.contains(b))
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("\n...[truncated]");
+        out
+    }
+}
+
+pub fn staging_dir(workspace: &str) -> PathBuf {
+    PathBuf::from(workspace).join(".vetra-staging")
+}
+
+pub fn list_staged_files(workspace: &str) -> Vec<StagedFile> {
+    let root = staging_dir(workspace);
+    if !root.exists() {
+        return Vec::new();
+    }
+    let ws = PathBuf::from(workspace);
+    let mut out = Vec::new();
+    for entry in walkdir::WalkDir::new(&root).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(&root) {
+            let rel_s = rel.to_string_lossy().to_string();
+            let bytes = entry.metadata().map(|m| m.len() as usize).unwrap_or(0);
+            let is_new = !ws.join(rel).exists();
+            out.push(StagedFile {
+                rel_path: rel_s,
+                bytes,
+                is_new,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    out
+}
+
+pub fn apply_staged_files(workspace: &str) -> Result<usize, String> {
+    let root = staging_dir(workspace);
+    if !root.exists() {
+        return Ok(0);
+    }
+    let ws = PathBuf::from(workspace);
+    let mut count = 0usize;
+    for entry in walkdir::WalkDir::new(&root).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(&root) {
+            let dest = ws.join(rel);
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::copy(entry.path(), &dest).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+    Ok(count)
+}
+
+pub fn discard_staged_files(workspace: &str) {
+    let _ = fs::remove_dir_all(staging_dir(workspace));
+}
+
+fn resolve_write_target(workspace: &str, raw_path: &str, staging: bool) -> Result<PathBuf, String> {
+    let live_path = resolve_workspace_path(workspace, raw_path)?;
+    if !staging {
+        return Ok(live_path);
+    }
+    let ws = PathBuf::from(workspace);
+    let rel = live_path
+        .strip_prefix(&ws)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(
+                live_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("staged.txt"),
+            )
+        });
+    Ok(staging_dir(workspace).join(rel))
+}
+
+fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) -> ToolExecution {
+    match name {
+        "list_files" => {
+            let sub = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            match resolve_workspace_path(workspace, sub) {
+                Ok(dir) => match fs::read_dir(&dir) {
+                    Ok(rd) => {
+                        let mut names: Vec<String> = rd
+                            .flatten()
+                            .map(|e| {
+                                let suffix = if e.path().is_dir() { "/" } else { "" };
+                                format!("{}{}", e.file_name().to_string_lossy(), suffix)
+                            })
+                            .collect();
+                        names.sort();
+                        let out = if names.is_empty() {
+                            "(empty directory)".into()
+                        } else {
+                            names.join("\n")
+                        };
+                        ToolExecution {
+                            tool: "list_files".into(),
+                            target: dir.to_string_lossy().to_string(),
+                            ok: true,
+                            output: truncate_str(&out, 1500),
+                        }
+                    }
+                    Err(e) => ToolExecution {
+                        tool: "list_files".into(),
+                        target: dir.to_string_lossy().to_string(),
+                        ok: false,
+                        output: e.to_string(),
+                    },
+                },
+                Err(e) => ToolExecution {
+                    tool: "list_files".into(),
+                    target: sub.into(),
+                    ok: false,
+                    output: e,
+                },
+            }
+        }
+        "read_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match resolve_workspace_path(workspace, rel) {
+                Ok(p) => match fs::read_to_string(&p) {
+                    Ok(content) => ToolExecution {
+                        tool: "read_file".into(),
+                        target: p.to_string_lossy().to_string(),
+                        ok: true,
+                        output: truncate_str(&content, 2400),
+                    },
+                    Err(e) => ToolExecution {
+                        tool: "read_file".into(),
+                        target: p.to_string_lossy().to_string(),
+                        ok: false,
+                        output: e.to_string(),
+                    },
+                },
+                Err(e) => ToolExecution {
+                    tool: "read_file".into(),
+                    target: rel.into(),
+                    ok: false,
+                    output: e,
+                },
+            }
+        }
+        "write_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            match resolve_write_target(workspace, rel, staging) {
+                Ok(p) => {
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match fs::write(&p, content) {
+                        Ok(_) => ToolExecution {
+                            tool: if staging { "stage_write" } else { "write_file" }.into(),
+                            target: p.to_string_lossy().to_string(),
+                            ok: true,
+                            output: format!(
+                                "{} {} bytes to {}",
+                                if staging { "Staged" } else { "Wrote" },
+                                content.len(),
+                                p.display()
+                            ),
+                        },
+                        Err(e) => ToolExecution {
+                            tool: "write_file".into(),
+                            target: p.to_string_lossy().to_string(),
+                            ok: false,
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                Err(e) => ToolExecution {
+                    tool: "write_file".into(),
+                    target: rel.into(),
+                    ok: false,
+                    output: e,
+                },
+            }
+        }
+        "edit_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let find = args.get("find").and_then(|v| v.as_str()).unwrap_or("");
+            let replace = args.get("replace").and_then(|v| v.as_str()).unwrap_or("");
+            match resolve_workspace_path(workspace, rel) {
+                Ok(live_p) => {
+                    let write_p = resolve_write_target(workspace, rel, staging).unwrap_or_else(|_| live_p.clone());
+                    let read_p = if staging && write_p.exists() {
+                        write_p.clone()
+                    } else {
+                        live_p.clone()
+                    };
+                    match fs::read_to_string(&read_p) {
+                        Ok(orig) => {
+                            if !orig.contains(find) {
+                                ToolExecution {
+                                    tool: "edit_file".into(),
+                                    target: read_p.to_string_lossy().to_string(),
+                                    ok: false,
+                                    output: "Target snippet not found in file.".into(),
+                                }
+                            } else {
+                                if let Some(parent) = write_p.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                let updated = orig.replacen(find, replace, 1);
+                                match fs::write(&write_p, updated) {
+                                    Ok(_) => ToolExecution {
+                                        tool: if staging { "stage_edit" } else { "edit_file" }.into(),
+                                        target: write_p.to_string_lossy().to_string(),
+                                        ok: true,
+                                        output: format!(
+                                            "{} {}",
+                                            if staging { "Staged edit to" } else { "Updated" },
+                                            write_p.display()
+                                        ),
+                                    },
+                                    Err(e) => ToolExecution {
+                                        tool: "edit_file".into(),
+                                        target: write_p.to_string_lossy().to_string(),
+                                        ok: false,
+                                        output: e.to_string(),
+                                    },
+                                }
+                            }
+                        }
+                        Err(e) => ToolExecution {
+                            tool: "edit_file".into(),
+                            target: read_p.to_string_lossy().to_string(),
+                            ok: false,
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                Err(e) => ToolExecution {
+                    tool: "edit_file".into(),
+                    target: rel.into(),
+                    ok: false,
+                    output: e,
+                },
+            }
+        }
+        "delete_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match resolve_workspace_path(workspace, rel) {
+                Ok(p) => {
+                    let res = if p.is_dir() {
+                        fs::remove_dir_all(&p)
+                    } else {
+                        fs::remove_file(&p)
+                    };
+                    match res {
+                        Ok(_) => ToolExecution {
+                            tool: "delete_file".into(),
+                            target: p.to_string_lossy().to_string(),
+                            ok: true,
+                            output: format!("Deleted {}", p.display()),
+                        },
+                        Err(e) => ToolExecution {
+                            tool: "delete_file".into(),
+                            target: p.to_string_lossy().to_string(),
+                            ok: false,
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                Err(e) => ToolExecution {
+                    tool: "delete_file".into(),
+                    target: rel.into(),
+                    ok: false,
+                    output: e,
+                },
+            }
+        }
+        "run_command" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if cmd.trim().is_empty() {
+                return ToolExecution {
+                    tool: "run_command".into(),
+                    target: "".into(),
+                    ok: false,
+                    output: "Empty command.".into(),
+                };
+            }
+            if is_dangerous_command(cmd) {
+                return ToolExecution {
+                    tool: "run_command".into(),
+                    target: cmd.into(),
+                    ok: false,
+                    output: "Blocked potentially destructive system command.".into(),
+                };
+            }
+            let _ = fs::create_dir_all(workspace);
+            let res = Command::new("timeout")
+                .args(["45s", "bash", "-c", cmd])
+                .current_dir(workspace)
+                .output();
+            match res {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let combined = format!(
+                        "{}{}{}",
+                        stdout,
+                        if !stdout.is_empty() && !stderr.is_empty() {
+                            "\n"
+                        } else {
+                            ""
+                        },
+                        stderr
+                    );
+                    let trimmed = combined.trim();
+                    ToolExecution {
+                        tool: "run_command".into(),
+                        target: cmd.into(),
+                        ok: out.status.success(),
+                        output: if trimmed.is_empty() {
+                            format!("Exited with status {}", out.status)
+                        } else {
+                            truncate_str(trimmed, 1800)
+                        },
+                    }
+                }
+                Err(e) => ToolExecution {
+                    tool: "run_command".into(),
+                    target: cmd.into(),
+                    ok: false,
+                    output: e.to_string(),
+                },
+            }
+        }
+        "start_server" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(8080) as u16;
+            if cmd.trim().is_empty() || is_dangerous_command(cmd) {
+                return ToolExecution {
+                    tool: "start_server".into(),
+                    target: format!(":{port}"),
+                    ok: false,
+                    output: "Invalid or blocked server command.".into(),
+                };
+            }
+            let _ = fs::create_dir_all(workspace);
+            let log_path = format!("/tmp/vetra-agent-srv-{port}.log");
+            let log_file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+                .ok();
+            let err_file = log_file.as_ref().and_then(|f| f.try_clone().ok());
+
+            let mut proc_cmd = Command::new("bash");
+            proc_cmd
+                .args(["-c", cmd])
+                .current_dir(workspace)
+                .stdin(Stdio::null());
+            if let Some(f) = log_file {
+                proc_cmd.stdout(Stdio::from(f));
+            } else {
+                proc_cmd.stdout(Stdio::null());
+            }
+            if let Some(f) = err_file {
+                proc_cmd.stderr(Stdio::from(f));
+            } else {
+                proc_cmd.stderr(Stdio::null());
+            }
+
+            match proc_cmd.spawn() {
+                Ok(child) => {
+                    let pid = child.id();
+                    let url = format!("http://localhost:{port}");
+                    // Wait briefly for server port to open
+                    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                    let mut ready = false;
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_millis(300));
+                        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+                            ready = true;
+                            break;
+                        }
+                    }
+                    let mut list = list_running_servers();
+                    list.retain(|s| s.port != port);
+                    list.push(RunningServer {
+                        port,
+                        pid,
+                        command: cmd.into(),
+                        workspace: workspace.into(),
+                        url: url.clone(),
+                        log_path: log_path.clone(),
+                    });
+                    save_running_servers(&list);
+                    ToolExecution {
+                        tool: "start_server".into(),
+                        target: format!("{url} (PID {pid})"),
+                        ok: true,
+                        output: if ready {
+                            format!("Server is LIVE at {url} (PID {pid}, log: {log_path})")
+                        } else {
+                            format!("Server started in background (PID {pid}) targeting {url} — check {log_path} if still warming up.")
+                        },
+                    }
+                }
+                Err(e) => ToolExecution {
+                    tool: "start_server".into(),
+                    target: format!(":{port}"),
+                    ok: false,
+                    output: e.to_string(),
+                },
+            }
+        }
+        "stop_server" => {
+            let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(8080) as u16;
+            let msg = stop_agent_server(port);
+            ToolExecution {
+                tool: "stop_server".into(),
+                target: format!(":{port}"),
+                ok: true,
+                output: msg,
+            }
+        }
+        "open_url" => {
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("http://localhost:8080");
+            let ok = Command::new("chromium")
+                .args(["--ozone-platform-hint=auto", url])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok();
+            ToolExecution {
+                tool: "open_url".into(),
+                target: url.into(),
+                ok,
+                output: if ok {
+                    format!("Opened {url} in Chromium")
+                } else {
+                    format!("Failed to open {url}")
+                },
+            }
+        }
+        other => ToolExecution {
+            tool: other.into(),
+            target: "".into(),
+            ok: false,
+            output: format!("Unknown tool: {other}"),
+        },
+    }
+}
+
+fn ollama_tools_schema() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files and folders inside the workspace or a subdirectory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute directory path (default '.')" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read the contents of a file inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path to file" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create or overwrite a file with the given content (auto-creates parent folders).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute file path" },
+                        "content": { "type": "string", "description": "Full file content to write" }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Replace a specific snippet inside an existing file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "find": { "type": "string" },
+                        "replace": { "type": "string" }
+                    },
+                    "required": ["path", "find", "replace"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "delete_file",
+                "description": "Delete a file or directory inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Run a shell command in the workspace (install packages, git, build, run scripts). Use start_server for long-running servers.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Bash command to run" }
+                    },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "start_server",
+                "description": "Start a long-running background dev server (e.g. python3 -m http.server 8080, npm run dev) and return its localhost URL.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Server start command" },
+                        "port": { "type": "integer", "description": "Port number the server listens on" }
+                    },
+                    "required": ["command", "port"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "stop_server",
+                "description": "Stop a running background server by port number.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "port": { "type": "integer" }
+                    },
+                    "required": ["port"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "open_url",
+                "description": "Open a localhost or web URL in Chromium.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }
+    ])
+}
+
+/// Fallback parser when small local models emit `<tool_call>{"name":...,"arguments":...}</tool_call>` in plain text.
+fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
+    let mut found = Vec::new();
+    let mut cursor = content;
+    while let Some(s) = cursor.find("<tool_call>") {
+        let after = &cursor[s + "<tool_call>".len()..];
+        let Some(e) = after.find("</tool_call>") else {
+            break;
+        };
+        let block = after[..e].trim();
+        if let Ok(v) = serde_json::from_str::<Value>(block) {
+            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                let args = v
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                found.push((name.to_string(), args));
+            }
+        }
+        cursor = &after[e + "</tool_call>".len()..];
+    }
+    found
+}
+
+fn parse_provider(s: &str) -> ProviderKind {
+    match s {
+        "anthropic" => ProviderKind::Anthropic,
+        "gemini" => ProviderKind::Gemini,
+        "openai" => ProviderKind::OpenAi,
+        "openrouter" => ProviderKind::OpenRouter,
+        "custom" => ProviderKind::CustomOpenAi,
+        "claude-cli" => ProviderKind::ClaudeCli,
+        "gemini-cli" => ProviderKind::GeminiCli,
+        "codex-cli" => ProviderKind::CodexCli,
+        _ => ProviderKind::Ollama,
+    }
+}
+
+fn call_any_text_provider(
+    provider: &ProviderKind,
+    model: &str,
+    sys: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    if *provider == ProviderKind::Ollama {
+        if !ensure_ollama_ready() {
+            return Err("Local Ollama is offline.".into());
+        }
+        let payload = json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": sys },
+                { "role": "user", "content": prompt }
+            ],
+            "stream": false,
+            "options": { "num_ctx": 4096 }
+        });
+        let resp = ollama_post_chat(&payload)?;
+        if let Some(err) = resp.get("error").and_then(|e| e.as_str()) {
+            return Err(format!("Ollama ({model}): {err}"));
+        }
+        let msg = resp.get("message").cloned().unwrap_or_else(|| json!({}));
+        let txt = msg
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !txt.is_empty() {
+            return Ok(txt);
+        }
+        let think = msg
+            .get("thinking")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !think.is_empty() {
+            return Ok(think);
+        }
+        return Err(format!("Empty response from {model}."));
+    }
+    let cfg = load_harness_config();
+    call_harness_text(&cfg, provider, model, sys, prompt)
+}
+
+/// Runs a multi-step local Ollama tool loop and returns `(reply_text, tools_used)`.
+fn run_ollama_agentic_loop(
+    model: &str,
+    workspace: &str,
+    staging: bool,
+    sys_prompt: &str,
+    mut api_msgs: Vec<Value>,
+    enable_tools: bool,
+) -> (String, Vec<ToolExecution>) {
+    if !ensure_ollama_ready() {
+        return (
+            "Ollama service is offline — start it via 'ollama serve' or pull a model first.".into(),
+            Vec::new(),
+        );
+    }
+
+    let mut all_tools_used: Vec<ToolExecution> = Vec::new();
+    let max_steps = if enable_tools { 8 } else { 1 };
+    let mut final_reply = String::new();
+
+    if api_msgs.is_empty() || api_msgs[0].get("role").and_then(|r| r.as_str()) != Some("system") {
+        api_msgs.insert(0, json!({ "role": "system", "content": sys_prompt }));
+    }
+
+    for _step in 0..max_steps {
+        let mut payload = json!({
+            "model": model,
+            "messages": api_msgs,
+            "stream": false,
+            "options": { "num_ctx": 4096 }
+        });
+        if enable_tools {
+            payload["tools"] = ollama_tools_schema();
+        }
+
+        let resp = match ollama_post_chat(&payload) {
+            Ok(v) => v,
+            Err(e) => {
+                final_reply = format!("Error contacting {model}: {e}");
+                break;
+            }
+        };
+
+        if let Some(err) = resp.get("error").and_then(|e| e.as_str()) {
+            if enable_tools && err.to_ascii_lowercase().contains("does not support tools") {
+                let fallback_payload = json!({
+                    "model": model,
+                    "messages": api_msgs,
+                    "stream": false,
+                    "options": { "num_ctx": 4096 }
+                });
+                if let Ok(fb) = ollama_post_chat(&fallback_payload) {
+                    if let Some(txt) = fb
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                    {
+                        final_reply = txt.trim().to_string();
+                        break;
+                    }
+                }
+            }
+            final_reply = format!("Ollama ({model}): {err}");
+            break;
+        }
+
+        let msg_obj = resp.get("message").cloned().unwrap_or_else(|| json!({}));
+        let content_str = msg_obj
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let thinking_str = msg_obj
+            .get("thinking")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let mut calls: Vec<(String, Value)> = Vec::new();
+        if enable_tools {
+            if let Some(tc_arr) = msg_obj.get("tool_calls").and_then(|t| t.as_array()) {
+                for tc in tc_arr {
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
+                            let args = match func.get("arguments") {
+                                Some(Value::String(s)) => {
+                                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                                }
+                                Some(v) => v.clone(),
+                                None => json!({}),
+                            };
+                            calls.push((name.to_string(), args));
+                        }
+                    }
+                }
+            }
+            if calls.is_empty() && content_str.contains("<tool_call>") {
+                calls = extract_inline_tool_calls(&content_str);
+            }
+        }
+
+        if calls.is_empty() {
+            final_reply = if !content_str.is_empty() {
+                content_str
+            } else if !thinking_str.is_empty() {
+                thinking_str
+            } else if !all_tools_used.is_empty() {
+                "Completed all requested actions.".into()
+            } else {
+                format!("No reply returned from {model}.")
+            };
+            break;
+        }
+
+        api_msgs.push(msg_obj);
+        for (tool_name, tool_args) in calls {
+            let exec = execute_agent_tool(workspace, staging, &tool_name, &tool_args);
+            api_msgs.push(json!({
+                "role": "tool",
+                "name": exec.tool,
+                "content": exec.output
+            }));
+            all_tools_used.push(exec);
+        }
+    }
+
+    if final_reply.is_empty() && !all_tools_used.is_empty() {
+        final_reply = "Finished executing tool steps.".into();
+    }
+    (final_reply, all_tools_used)
+}
+
+/// Execute one complete user turn across Chat, Agentic, Advisor, or Multi-Agent Swarm modes.
+pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSession {
+    let now = Local::now().format("%H:%M").to_string();
+    if session.messages.is_empty() {
+        let title_clean: String = user_prompt.trim().chars().take(34).collect();
+        if !title_clean.is_empty() {
+            session.title = title_clean;
+        }
+    }
+    session.messages.push(ChatMessage {
+        role: "user".into(),
+        content: user_prompt.clone(),
+        timestamp: now,
+        model: None,
+        tools_used: Vec::new(),
+    });
+    session.updated_at = Local::now().format("%b %d · %H:%M").to_string();
+    let _ = save_session(&session);
+
+    let active_provider = parse_provider(&session.provider);
+    let model = if session.model.trim().is_empty() {
+        "qwen2.5-coder:3b".to_string()
+    } else {
+        session.model.clone()
+    };
+    let staging = session.staging_enabled;
+    let staging_note = if staging {
+        "STAGING MODE IS ON: write_file and edit_file will write safely into .vetra-staging/ for user diff approval before touching live files."
+    } else {
+        "Direct workspace mode: write_file and edit_file modify workspace files directly."
+    };
+    let ui_vault_hint = "Offline React Bits / Shadcn UI components are baked into /usr/share/vibeos/ui-vault/components.json if the user asks for UI components.";
+
+    let cfg = load_harness_config();
+
+    match session.mode {
+        AgentMode::Chat => {
+            let sys = format!(
+                "You are Vetra AI on VetraOS 2.0 (workspace: {}). {ui_vault_hint} Answer concisely and accurately.",
+                session.workspace
+            );
+            if active_provider == ProviderKind::Ollama {
+                let mut api_msgs: Vec<Value> = vec![json!({ "role": "system", "content": sys })];
+                let start_idx = session.messages.len().saturating_sub(14);
+                for m in &session.messages[start_idx..] {
+                    if m.role == "user" || m.role == "assistant" {
+                        api_msgs.push(json!({ "role": m.role, "content": m.content }));
+                    }
+                }
+                let (reply, _) = run_ollama_agentic_loop(
+                    &model,
+                    &session.workspace,
+                    false,
+                    &sys,
+                    api_msgs,
+                    false,
+                );
+                session.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: reply,
+                    timestamp: Local::now().format("%H:%M").to_string(),
+                    model: Some(model),
+                    tools_used: Vec::new(),
+                });
+            } else {
+                let reply = match call_any_text_provider(&active_provider, &model, &sys, &user_prompt) {
+                    Ok(txt) => txt,
+                    Err(e) => format!("Harness error ({}): {e}", active_provider.label()),
+                };
+                session.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: reply,
+                    timestamp: Local::now().format("%H:%M").to_string(),
+                    model: Some(format!("{} · {}", active_provider.short(), model)),
+                    tools_used: Vec::new(),
+                });
+            }
+        }
+        AgentMode::Agentic => {
+            let sys = format!(
+                "You are Vetra AI Agent running on VetraOS 2.0 with real filesystem and shell tools. Active workspace: {}. {staging_note} {ui_vault_hint} \
+                 ACTUALLY CALL THE TOOLS (write_file, edit_file, list_files, read_file, run_command, start_server, stop_server, open_url) instead of just printing code blocks.",
+                session.workspace
+            );
+            if active_provider == ProviderKind::Ollama {
+                let mut api_msgs: Vec<Value> = vec![json!({ "role": "system", "content": sys })];
+                let start_idx = session.messages.len().saturating_sub(12);
+                for m in &session.messages[start_idx..] {
+                    if m.role == "user" || m.role == "assistant" {
+                        api_msgs.push(json!({ "role": m.role, "content": m.content }));
+                    }
+                }
+                let (reply, tools) = run_ollama_agentic_loop(
+                    &model,
+                    &session.workspace,
+                    staging,
+                    &sys,
+                    api_msgs,
+                    true,
+                );
+                session.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: reply,
+                    timestamp: Local::now().format("%H:%M").to_string(),
+                    model: Some(model),
+                    tools_used: tools,
+                });
+            } else {
+                // Cloud/CLI model emits <tool_call> JSON instructions -> executed locally by Vetra Harness!
+                let cloud_sys = format!(
+                    "{sys}\nTo execute tools, emit one or more blocks like:\n<tool_call>{{\"name\":\"write_file\",\"arguments\":{{\"path\":\"index.html\",\"content\":\"...\"}}}}</tool_call>\n\
+                     Available tools: list_files, read_file, write_file, edit_file, delete_file, run_command, start_server, stop_server, open_url."
+                );
+                let raw_reply = match call_any_text_provider(&active_provider, &model, &cloud_sys, &user_prompt) {
+                    Ok(txt) => txt,
+                    Err(e) => format!("Harness error ({}): {e}", active_provider.label()),
+                };
+                let calls = extract_inline_tool_calls(&raw_reply);
+                let mut tools = Vec::new();
+                for (tname, targs) in calls {
+                    tools.push(execute_agent_tool(&session.workspace, staging, &tname, &targs));
+                }
+                session.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: raw_reply,
+                    timestamp: Local::now().format("%H:%M").to_string(),
+                    model: Some(format!("{} · {}", active_provider.short(), model)),
+                    tools_used: tools,
+                });
+            }
+        }
+        AgentMode::Advisor => {
+            // Stage 1: Heavy Frontier Advisor crafts crisp architectural blueprint
+            let (adv_prov, adv_model) = pick_best_advisor(&cfg, &model);
+            let ws_listing = execute_agent_tool(&session.workspace, false, "list_files", &json!({"path": "."})).output;
+            let advisor_sys = format!(
+                "You are the Senior Architect Advisor in Vetra AI Harness (workspace: {}). {ui_vault_hint}\n\
+                 Give a concise, concrete numbered implementation plan (exact filenames, key code structure, commands, and ports) for a fast local coding executor to implement cleanly.",
+                session.workspace
+            );
+            let advisor_input = format!("Workspace files:\n{ws_listing}\n\nTask:\n{user_prompt}");
+            let plan = match call_any_text_provider(&adv_prov, &adv_model, &advisor_sys, &advisor_input) {
+                Ok(p) => p,
+                Err(e) => format!("Advisor ({}) note: {e}. Proceeding with executor directly.", adv_prov.label()),
+            };
+            session.messages.push(ChatMessage {
+                role: "advisor".into(),
+                content: plan.clone(),
+                timestamp: Local::now().format("%H:%M").to_string(),
+                model: Some(format!("ADVISOR · {} ({})", adv_prov.short(), adv_model)),
+                tools_used: Vec::new(),
+            });
+            let _ = save_session(&session);
+
+            // Stage 2: Executor implements the Advisor's plan using real tools!
+            let exec_sys = format!(
+                "You are Vetra Executor implementing the Senior Advisor's blueprint in {}. {staging_note}\n\
+                 Execute the plan using tools (write_file, edit_file, run_command, start_server, open_url) and summarize what you built.",
+                session.workspace
+            );
+            let exec_msgs = vec![
+                json!({ "role": "system", "content": exec_sys }),
+                json!({ "role": "user", "content": format!("Original request: {user_prompt}\n\nAdvisor Plan:\n{plan}\n\nNow execute this plan with your tools.") }),
+            ];
+            let local_exec = if active_provider == ProviderKind::Ollama {
+                model.clone()
+            } else {
+                "qwen2.5-coder:3b".to_string()
+            };
+            let (reply, tools) = run_ollama_agentic_loop(
+                &local_exec,
+                &session.workspace,
+                staging,
+                &exec_sys,
+                exec_msgs,
+                true,
+            );
+            session.messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: reply,
+                timestamp: Local::now().format("%H:%M").to_string(),
+                model: Some(format!("EXECUTOR · {local_exec}")),
+                tools_used: tools,
+            });
+        }
+        AgentMode::MultiAgent => {
+            // 3-Agent Swarm: ARCHITECT -> BUILDER -> REVIEWER
+            let (adv_prov, adv_model) = pick_best_advisor(&cfg, &model);
+            let local_builder = if active_provider == ProviderKind::Ollama {
+                model.clone()
+            } else {
+                "qwen2.5-coder:3b".to_string()
+            };
+            let ws_listing = execute_agent_tool(&session.workspace, false, "list_files", &json!({"path": "."})).output;
+
+            // Agent 1: Architect
+            let arch_sys = format!(
+                "You are Agent 1 (ARCHITECT) in a 3-agent coding swarm on VetraOS 2.0 (workspace: {}). {ui_vault_hint}\n\
+                 Produce a tight file-by-file spec (max 10 bullet points) with exact file names, logic, and verification command.",
+                session.workspace
+            );
+            let arch_out = call_any_text_provider(
+                &adv_prov,
+                &adv_model,
+                &arch_sys,
+                &format!("Workspace:\n{ws_listing}\n\nGoal:\n{user_prompt}"),
+            )
+            .unwrap_or_else(|e| format!("Architect fallback: {e}"));
+            session.messages.push(ChatMessage {
+                role: "architect".into(),
+                content: arch_out.clone(),
+                timestamp: Local::now().format("%H:%M").to_string(),
+                model: Some(format!("ARCHITECT · {} ({})", adv_prov.short(), adv_model)),
+                tools_used: Vec::new(),
+            });
+            let _ = save_session(&session);
+
+            // Agent 2: Builder (with real file/command/server tools!)
+            let build_sys = format!(
+                "You are Agent 2 (BUILDER) in VetraOS 2.0 (workspace: {}). {staging_note}\n\
+                 Implement the Architect's spec immediately using write_file, edit_file, run_command, and start_server.",
+                session.workspace
+            );
+            let build_msgs = vec![
+                json!({ "role": "system", "content": build_sys }),
+                json!({ "role": "user", "content": format!("Goal: {user_prompt}\n\nArchitect Spec:\n{arch_out}\n\nBuild it now using tools.") }),
+            ];
+            let (build_reply, build_tools) = run_ollama_agentic_loop(
+                &local_builder,
+                &session.workspace,
+                staging,
+                &build_sys,
+                build_msgs,
+                true,
+            );
+            session.messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: build_reply.clone(),
+                timestamp: Local::now().format("%H:%M").to_string(),
+                model: Some(format!("BUILDER · {local_builder}")),
+                tools_used: build_tools.clone(),
+            });
+            let _ = save_session(&session);
+
+            // Agent 3: Reviewer (audits tool outputs & checks for bugs/security/UX)
+            let tool_summary: String = build_tools
+                .iter()
+                .map(|t| format!("[{}] {} ({}): {}", if t.ok { "OK" } else { "ERR" }, t.tool, t.target, truncate_str(&t.output, 240)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let rev_sys = "You are Agent 3 (REVIEWER) in VetraOS 2.0. Review the Builder's actions and output. Give a crisp VERDICT (PASS or NEEDS FIX), list any bugs/missing edge cases in 3 short bullets, and confirm if ready to ship.";
+            let rev_out = call_any_text_provider(
+                &adv_prov,
+                &adv_model,
+                rev_sys,
+                &format!("Goal: {user_prompt}\n\nBuilder summary:\n{build_reply}\n\nTool log:\n{tool_summary}"),
+            )
+            .unwrap_or_else(|e| format!("Reviewer note: {e}"));
+            session.messages.push(ChatMessage {
+                role: "reviewer".into(),
+                content: rev_out,
+                timestamp: Local::now().format("%H:%M").to_string(),
+                model: Some(format!("REVIEWER · {} ({})", adv_prov.short(), adv_model)),
+                tools_used: Vec::new(),
+            });
+        }
+    }
+
+    session.updated_at = Local::now().format("%b %d · %H:%M").to_string();
+    let _ = save_session(&session);
+    session
+}

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# VetraOS 2.0 — Reliable Local Ollama Chat & Pull Wrapper (GTX 1650 CUDA-tuned)
+set -u
+
+ACTION="${1:-chat}"
+MODEL="${2:-}"
+
+if [ "$ACTION" != "pull" ] && [ "$ACTION" != "chat" ]; then
+  MODEL="$ACTION"
+  ACTION="chat"
+fi
+
+echo "═══════════════════════════════════════════════════════════"
+echo "  VetraOS 2.0 · Local AI (Ollama + GTX 1650 CUDA)"
+echo "═══════════════════════════════════════════════════════════"
+
+# 1. Ensure NVIDIA UVM device & Ollama daemon are alive
+if [ ! -e /dev/nvidia-uvm ] && command -v nvidia-modprobe >/dev/null 2>&1; then
+  nvidia-modprobe -u -c=0 2>/dev/null || true
+fi
+
+if ! curl -sf --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+  echo "→ Starting Ollama daemon..."
+  sudo -n systemctl start ollama 2>/dev/null || systemctl start ollama 2>/dev/null || true
+  sleep 1
+  if ! curl -sf --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+    nohup env OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_CONTEXT_LENGTH=4096 ollama serve >/tmp/vetra-ollama.log 2>&1 &
+    for _ in 1 2 3 4 5 6; do
+      sleep 0.5
+      curl -sf --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1 && break
+    done
+  fi
+fi
+
+if ! curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+  echo "✗ Could not start Ollama service. Log:"
+  tail -n 15 /tmp/vetra-ollama.log 2>/dev/null || journalctl -u ollama -n 15 --no-pager 2>/dev/null || true
+  read -r -p "Press Enter to close..."
+  exit 1
+fi
+
+if command -v nvidia-smi >/dev/null 2>&1; then
+  GPU_INFO="$(nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null | head -n1 || true)"
+  [ -n "$GPU_INFO" ] && echo "  GPU: ${GPU_INFO}"
+fi
+
+if [ "$ACTION" = "pull" ]; then
+  TARGET="${MODEL:-qwen2.5-coder:3b}"
+  echo "→ Pulling ${TARGET}..."
+  echo ""
+  if ollama pull "$TARGET"; then
+    echo ""
+    echo "✓ ${TARGET} is ready! Starting chat now (Ctrl+D or /bye to exit)..."
+    echo ""
+    ollama run "$TARGET" || {
+      echo ""
+      echo "✗ Model runner exited with an error. Recent Ollama logs:"
+      journalctl -u ollama -n 15 --no-pager 2>/dev/null || tail -n 15 /tmp/vetra-ollama.log 2>/dev/null || true
+    }
+  else
+    echo ""
+    echo "✗ Pull failed (check Wi-Fi or free RAM/disk space)."
+  fi
+  echo ""
+  read -r -p "Press Enter to close..."
+  exit 0
+fi
+
+# Auto-pick best installed model if none specified
+if [ -z "$MODEL" ]; then
+  MODEL="$(ollama list 2>/dev/null | awk 'NR>1 && tolower($1) ~ /qwen/ {print $1; exit}')"
+  [ -z "$MODEL" ] && MODEL="$(ollama list 2>/dev/null | awk 'NR==2 {print $1}')"
+fi
+
+if [ -z "$MODEL" ]; then
+  echo "No local models installed yet."
+  echo "Pulling qwen2.5-coder:3b (1.9 GB — ideal for GTX 1650 4 GB VRAM)..."
+  MODEL="qwen2.5-coder:3b"
+  ollama pull "$MODEL" || { read -r -p "Pull failed. Press Enter..."; exit 1; }
+fi
+
+echo "  Model: ${MODEL}  (type /bye to exit)"
+echo "  Tip: First message warms up CUDA on GTX 1650 (3–10s)."
+echo "───────────────────────────────────────────────────────────"
+echo ""
+
+if ! ollama run "$MODEL"; then
+  echo ""
+  echo "✗ Ollama exited with an error. Recent daemon logs:"
+  journalctl -u ollama -n 15 --no-pager 2>/dev/null || tail -n 15 /tmp/vetra-ollama.log 2>/dev/null || true
+  echo ""
+  read -r -p "Press Enter to close..."
+fi

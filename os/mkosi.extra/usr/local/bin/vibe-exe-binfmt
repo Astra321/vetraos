@@ -1,0 +1,3 @@
+#!/bin/sh
+# binfmt_misc trampoline so running ./AnyApp.exe directly in terminal invokes vibe-exe run
+exec /usr/local/bin/vibe-exe run "$@"

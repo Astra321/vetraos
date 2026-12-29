@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# VetraOS 2.2 — Instant Local HTTPS Reverse Proxy (test OAuth, WebAuthn, Camera/Mic on https://localhost:8443)
+set -euo pipefail
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+  echo "Usage: vetra-https <target_port> [https_port]"
+  echo "Example: vetra-https 5173 8443   -> proxies https://localhost:8443 -> http://127.0.0.1:5173"
+  exit 0
+fi
+
+TARGET_PORT="${1:-3000}"
+HTTPS_PORT="${2:-8443}"
+CERT_DIR="$HOME/.vibeos/certs"
+mkdir -p "$CERT_DIR"
+
+if [ ! -f "$CERT_DIR/localhost.crt" ] || [ ! -f "$CERT_DIR/localhost.key" ]; then
+  echo "→ Generating local self-signed TLS cert for localhost..."
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$CERT_DIR/localhost.key" \
+    -out "$CERT_DIR/localhost.crt" \
+    -days 365 -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+fi
+
+echo "✓ Vetra HTTPS Proxy LIVE: https://localhost:${HTTPS_PORT}  ->  http://127.0.0.1:${TARGET_PORT}"
+echo "  (Ctrl+C to stop)"
+
+python3 - "$TARGET_PORT" "$HTTPS_PORT" "$CERT_DIR/localhost.crt" "$CERT_DIR/localhost.key" <<'PYEOF'
+import http.server, ssl, sys, urllib.request, urllib.error
+
+target_port, https_port, crt, key = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def _proxy(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length) if length > 0 else None
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{target_port}{self.path}",
+            data=body,
+            method=self.command,
+            headers={k: v for k, v in self.headers.items() if k.lower() != "host"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection"):
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(resp.read())
+        except urllib.error.HTTPError as e:
+            self.send_response(e.code)
+            self.end_headers()
+            self.wfile.write(e.read())
+        except Exception as e:
+            self.send_response(502)
+            self.end_headers()
+            self.wfile.write(f"Vetra HTTPS Proxy: upstream :{target_port} unreachable ({e})".encode())
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _proxy
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", https_port), Proxy)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=crt, keyfile=key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+PYEOF
