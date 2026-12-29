@@ -1,40 +1,40 @@
-# KodaOS 1.1 (Obsidian) — Ultra-sleek slim dark glass window chrome for labwc
+# VetraOS 2.3 (Obsidian) — Pure Neutral OLED Obsidian Window Chrome (Linear / macOS Sequoia inspired)
 border.width: 1
-window.active.border.color: #38bdf844
-window.inactive.border.color: #1e293b66
+window.active.border.color: #ffffff1f
+window.inactive.border.color: #ffffff0d
 
-window.titlebar.padding.width: 10
-window.titlebar.padding.height: 4
+window.titlebar.padding.width: 12
+window.titlebar.padding.height: 5
 
 window.*.title.bg: Solid
-window.active.title.bg.color: #090d16
-window.inactive.title.bg.color: #060910
+window.active.title.bg.color: #0a0a0c
+window.inactive.title.bg.color: #08080a
 
-window.active.label.text.color: #e2e8f0
-window.inactive.label.text.color: #475569
+window.active.label.text.color: #f4f4f7
+window.inactive.label.text.color: #52525b
 window.label.text.justify: Center
 
 window.button.width: 22
 window.button.height: 22
-window.button.spacing: 5
+window.button.spacing: 6
 window.button.hover.bg.corner-radius: 7
-window.button.hover.bg.color: #1b2538
+window.button.hover.bg.color: #27272e
 
-window.active.button.unpressed.image.color: #94a3b8
-window.inactive.button.unpressed.image.color: #334155
+window.active.button.unpressed.image.color: #a1a1aa
+window.inactive.button.unpressed.image.color: #3f3f46
 window.active.button.close.hover.bg.color: #ef4444
 window.active.button.close.hover.image.color: #ffffff
 
-window.active.shadow.size: 36
-window.inactive.shadow.size: 16
-window.active.shadow.color: #000000bb
-window.inactive.shadow.color: #00000050
+window.active.shadow.size: 40
+window.inactive.shadow.size: 18
+window.active.shadow.color: #000000cc
+window.inactive.shadow.color: #00000055
 
-menu.width.min: 180
+menu.width.min: 184
 menu.border.width: 1
-menu.border.color: #38bdf833
-menu.items.bg.color: #090d16f2
-menu.items.text.color: #e2e8f0
-menu.items.active.bg.color: #2563eb
+menu.border.color: #ffffff1a
+menu.items.bg.color: #101013f5
+menu.items.text.color: #f4f4f7
+menu.items.active.bg.color: #27272e
 menu.items.active.text.color: #ffffff
-menu.separator.color: #1e293b
+menu.separator.color: #27272e

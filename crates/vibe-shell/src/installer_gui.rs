@@ -10,8 +10,8 @@ use std::process::Command;
 use std::thread;
 use theme::{
     badge_chip_style, bento_card_style, glass_input_style, pill_button_style,
-    segmented_item_style, segmented_tray_style, slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD,
-    ACCENT_SKY, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    segmented_item_style, segmented_tray_style, sidebar_row_style, slim_scroll_style, ACCENT_AMBER,
+    ACCENT_EMERALD, ACCENT_SKY, BG_CANVAS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 fn main() -> iced::Result {
@@ -291,14 +291,14 @@ impl InstallerApp {
             button(text(label).size(12))
                 .width(Length::Fill)
                 .padding([9, 12])
-                .style(move |t, st| segmented_item_style(t, st, active))
+                .style(move |t, st| sidebar_row_style(t, st, active))
                 .on_press(Message::GoStep(s))
         };
 
         let sidebar = container(
             column![
-                text("VetraOS 2.0").size(16).color(TEXT_PRIMARY),
-                text("Bare-Metal NVMe Setup").size(10).color(ACCENT_SKY),
+                text("VetraOS 2.3").size(16).color(TEXT_PRIMARY),
+                text("Universal NVMe & BIOS Setup").size(10).color(TEXT_MUTED),
                 Space::with_height(Length::Fixed(10.0)),
                 nav_item("1. Welcome", Step::Welcome),
                 nav_item("2. Disk & Partition", Step::Disk),
@@ -347,7 +347,7 @@ impl InstallerApp {
             .height(Length::Fill)
             .padding(16)
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.022, 0.030, 0.052))),
+                background: Some(Background::Color(BG_CANVAS)),
                 ..Default::default()
             })
             .into()

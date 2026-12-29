@@ -11,8 +11,8 @@ use std::thread;
 use std::time::Duration;
 use theme::{
     badge_chip_style, bento_card_style, danger_close_style, glass_input_style, pill_button_style,
-    slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD, ACCENT_SKY, ACCENT_VIOLET, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD, ACCENT_SKY, ACCENT_VIOLET, BG_CANVAS,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use vibe_core::agent::{
     default_workspace, load_all_sessions, new_session, run_chat_turn, AgentMode, ChatSession,
@@ -380,19 +380,18 @@ impl JarvisHud {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        // 60 FPS GPU Holographic Arc-Reactor Orb
+        // Frameless 60 FPS GPU Holographic Arc-Reactor Orb floating directly on OLED Obsidian
         let orb_stage = container(
             column![
-                JarvisOrb::view(self.phase, self.audio_level, self.orb_mode, 210.0),
-                text(&self.status_line).size(10).color(TEXT_SECONDARY),
+                JarvisOrb::view(self.phase, self.audio_level, self.orb_mode, 215.0),
+                text(&self.status_line).size(11).color(TEXT_SECONDARY),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_x(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([8, 10])
-        .center_x(Length::Fill)
-        .style(bento_card_style);
+        .padding([6, 10])
+        .center_x(Length::Fill);
 
         // Action Controls Row
         let controls = row![
@@ -546,11 +545,11 @@ impl JarvisHud {
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(12)
+        .padding(14)
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.020, 0.028, 0.050))),
+            background: Some(Background::Color(BG_CANVAS)),
             border: Border {
-                color: Color::from_rgba(0.45, 0.78, 1.0, 0.16),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
                 width: 1.0,
                 radius: 14.0.into(),
             },

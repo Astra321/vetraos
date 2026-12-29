@@ -20,9 +20,9 @@ use std::time::Duration;
 use theme::{
     app_tile_style, badge_chip_style, bento_card_style, danger_close_style, glass_input_style,
     glass_island_style, glass_panel_inner_style, glass_panel_outer_style, glass_slider_style,
-    pill_button_style, segmented_item_style, segmented_tray_style, slim_scroll_style,
-    transparent_app_style, ACCENT_AMBER, ACCENT_EMERALD, ACCENT_SKY, ACCENT_VIOLET, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    pill_button_style, segmented_item_style, segmented_tray_style, sidebar_row_style,
+    slim_scroll_style, transparent_app_style, ACCENT_AMBER, ACCENT_EMERALD, ACCENT_SKY,
+    ACCENT_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use vibe_core::ai_monitor::{sample_ai_radar, AiRadarSnapshot};
 use vibe_core::apps::{default_apps, discover_windows_exes, AppEntry, AppKind};
@@ -1787,8 +1787,8 @@ impl KodaPanel {
             let active = self.settings_tab == tab;
             button(text(label).size(12))
                 .width(Length::Fill)
-                .padding([8, 12])
-                .style(move |t, s| segmented_item_style(t, s, active))
+                .padding([9, 12])
+                .style(move |t, s| sidebar_row_style(t, s, active))
                 .on_press(Message::SwitchSettingsTab(tab))
         };
 

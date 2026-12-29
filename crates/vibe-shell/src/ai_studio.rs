@@ -10,9 +10,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 use theme::{
-    badge_chip_style, bento_card_style, danger_close_style, glass_input_style, pill_button_style,
-    segmented_item_style, segmented_tray_style, slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD,
-    ACCENT_SKY, ACCENT_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    badge_chip_style, bento_card_style, composer_card_style, danger_close_style, ghost_pill_style,
+    glass_input_style, pill_button_style, primary_cta_style, segmented_item_style,
+    segmented_tray_style, sidebar_row_style, slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD,
+    ACCENT_SKY, ACCENT_VIOLET, BG_CANVAS, BG_SIDEBAR, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use vibe_core::agent::{
     apply_staged_files, default_workspace, delete_session, discard_staged_files,
@@ -755,39 +756,42 @@ impl AiStudio {
             return container(text("Loading Vetra AI Studio...")).into();
         };
 
-        // ─── LEFT SIDEBAR ───
+        // ─── LEFT SIDEBAR (Mobbin v0 / Claude clean recessed rail) ───
         let header = row![
             column![
-                text("Vetra AI").size(14).color(TEXT_PRIMARY),
-                text("Harness · Jarvis").size(9).color(ACCENT_SKY),
+                text("Vetra AI").size(15).color(TEXT_PRIMARY),
+                text("Universal Harness").size(10).color(TEXT_MUTED),
             ]
             .spacing(1),
             horizontal_space(),
-            button(text(if self.show_jarvis { "Chat" } else { "Jarvis" }).size(9))
-                .padding([5, 6])
-                .style(|t, s| pill_button_style(t, s, self.show_jarvis))
-                .on_press(Message::ToggleJarvisView),
-            button(text(if self.show_memory { "Chat" } else { "Vault" }).size(9))
-                .padding([5, 6])
-                .style(|t, s| pill_button_style(t, s, self.show_memory))
-                .on_press(Message::ToggleMemoryView),
-            button(text(if self.show_harness { "Chat" } else { "Keys" }).size(9))
-                .padding([5, 6])
-                .style(|t, s| pill_button_style(t, s, self.show_harness))
-                .on_press(Message::ToggleHarnessView),
-            button(text("+").size(11))
-                .padding([4, 7])
-                .style(|t, s| pill_button_style(t, s, true))
+            button(text("+ New").size(11))
+                .padding([6, 11])
+                .style(primary_cta_style)
                 .on_press(Message::NewSession),
         ]
-        .spacing(3)
+        .spacing(6)
         .align_y(Alignment::Center);
+
+        let nav_link = |lbl: &'static str, active_nav: bool, msg: Message| {
+            button(text(lbl).size(12))
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(move |t, s| sidebar_row_style(t, s, active_nav))
+                .on_press(msg)
+        };
+
+        let primary_nav = column![
+            nav_link("J.A.R.V.I.S. Voice", self.show_jarvis, Message::ToggleJarvisView),
+            nav_link("Memory Vault", self.show_memory, Message::ToggleMemoryView),
+            nav_link("AI Accounts & Keys", self.show_harness, Message::ToggleHarnessView),
+        ]
+        .spacing(2);
 
         let mode_btn = |lbl: &'static str, m: AgentMode| {
             let on = active.mode == m;
             button(container(text(lbl).size(10)).center_x(Length::Fill))
                 .width(Length::FillPortion(1))
-                .padding([5, 4])
+                .padding([6, 4])
                 .style(move |t, s| segmented_item_style(t, s, on))
                 .on_press(Message::SetMode(m))
         };
@@ -799,39 +803,17 @@ impl AiStudio {
                 mode_btn("Advisor", AgentMode::Advisor),
                 mode_btn("Swarm", AgentMode::MultiAgent),
             ]
-            .spacing(3),
+            .spacing(2),
         )
         .width(Length::Fill)
         .padding(3)
         .style(segmented_tray_style);
 
-        let stg_on = active.staging_enabled;
-        let staging_toggle = button(
-            row![
-                text(if stg_on {
-                    "Staging: ON (Safe Diff Review)"
-                } else {
-                    "Staging: OFF (Direct Write)"
-                })
-                .size(10)
-                .color(if stg_on { ACCENT_AMBER } else { TEXT_SECONDARY }),
-                horizontal_space(),
-                text(if stg_on { "SAFE" } else { "LIVE" })
-                    .size(9)
-                    .color(if stg_on { ACCENT_AMBER } else { ACCENT_EMERALD }),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(move |t, s| pill_button_style(t, s, stg_on))
-        .on_press(Message::ToggleStaging);
-
-        // Unified Harness Models card (Local Ollama + Cloud APIs + Subscription CLIs!)
-        let mut model_chips = column![].spacing(4);
+        // Borderless Harness Models list (Mobbin Claude / Twenty flat row style)
+        let mut model_chips = column![].spacing(2);
         if self.harness_models.is_empty() {
             model_chips = model_chips.push(
-                text("Pull a local Qwen model below or click Accounts to connect Claude/Gemini/OpenAI.")
+                text("Pull a local Qwen model below or connect Claude/Gemini/OpenAI.")
                     .size(10)
                     .color(TEXT_MUTED),
             );
@@ -858,82 +840,72 @@ impl AiStudio {
                                     },
                                     ..Default::default()
                                 }),
-                            text(&opt.display).size(10).width(Length::Fill),
+                            text(&opt.display).size(11).width(Length::Fill),
                         ]
-                        .spacing(6)
+                        .spacing(8)
                         .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .padding([5, 8])
-                    .style(move |t, s| pill_button_style(t, s, selected))
+                    .padding([6, 9])
+                    .style(move |t, s| sidebar_row_style(t, s, selected))
                     .on_press(Message::SelectHarnessModel(pshort, opt.model_id.clone())),
                 );
             }
         }
 
-        let models_card = container(
-            column![
-                row![
-                    text("Harness Models").size(10).color(TEXT_SECONDARY),
-                    horizontal_space(),
-                    button(text("Refresh").size(9))
-                        .padding([2, 7])
-                        .style(|t, s| pill_button_style(t, s, false))
-                        .on_press(Message::RefreshEnv),
-                ]
-                .align_y(Alignment::Center),
-                slim_scroll(model_chips).height(Length::Fixed(95.0)),
-                row![
-                    button(container(text("Qwen 1.5B").size(9)).center_x(Length::Fill))
-                        .width(Length::FillPortion(1))
-                        .padding([4, 3])
-                        .style(|t, s| pill_button_style(t, s, false))
-                        .on_press(Message::PullModel("qwen2.5-coder:1.5b".into())),
-                    button(container(text("Qwen 3B").size(9)).center_x(Length::Fill))
-                        .width(Length::FillPortion(1))
-                        .padding([4, 3])
-                        .style(|t, s| pill_button_style(t, s, true))
-                        .on_press(Message::PullModel("qwen2.5-coder:3b".into())),
-                    button(container(text("Qwen 7B").size(9)).center_x(Length::Fill))
-                        .width(Length::FillPortion(1))
-                        .padding([4, 3])
-                        .style(|t, s| pill_button_style(t, s, false))
-                        .on_press(Message::PullModel("qwen2.5-coder:7b".into())),
-                ]
-                .spacing(4),
+        let models_section = column![
+            row![
+                text("MODELS").size(9).color(TEXT_MUTED),
+                horizontal_space(),
+                button(text("Refresh").size(9))
+                    .padding([2, 6])
+                    .style(|t, s| ghost_pill_style(t, s, false))
+                    .on_press(Message::RefreshEnv),
             ]
-            .spacing(6),
-        )
-        .width(Length::Fill)
-        .padding(8)
-        .style(bento_card_style);
-
-        let ws_card = container(
-            column![
-                row![
-                    text("Workspace").size(10).color(TEXT_SECONDARY),
-                    horizontal_space(),
-                    button(text("Open").size(9))
-                        .padding([2, 7])
-                        .style(|t, s| pill_button_style(t, s, false))
-                        .on_press(Message::OpenWorkspace),
-                ]
-                .align_y(Alignment::Center),
-                text_input("/home/vibe/Projects", &active.workspace)
-                    .on_input(Message::WorkspaceChanged)
-                    .style(glass_input_style)
-                    .padding([5, 8])
-                    .size(10),
+            .align_y(Alignment::Center),
+            slim_scroll(model_chips).height(Length::Fixed(92.0)),
+            row![
+                button(container(text("Qwen 1.5B").size(9)).center_x(Length::Fill))
+                    .width(Length::FillPortion(1))
+                    .padding([4, 3])
+                    .style(|t, s| pill_button_style(t, s, false))
+                    .on_press(Message::PullModel("qwen2.5-coder:1.5b".into())),
+                button(container(text("Qwen 3B").size(9)).center_x(Length::Fill))
+                    .width(Length::FillPortion(1))
+                    .padding([4, 3])
+                    .style(|t, s| pill_button_style(t, s, false))
+                    .on_press(Message::PullModel("qwen2.5-coder:3b".into())),
+                button(container(text("Qwen 7B").size(9)).center_x(Length::Fill))
+                    .width(Length::FillPortion(1))
+                    .padding([4, 3])
+                    .style(|t, s| pill_button_style(t, s, false))
+                    .on_press(Message::PullModel("qwen2.5-coder:7b".into())),
             ]
-            .spacing(5),
-        )
-        .width(Length::Fill)
-        .padding(8)
-        .style(bento_card_style);
+            .spacing(4),
+        ]
+        .spacing(5);
 
-        let mut sess_col = column![].spacing(4);
+        let ws_section = column![
+            row![
+                text("WORKSPACE").size(9).color(TEXT_MUTED),
+                horizontal_space(),
+                button(text("Open").size(9))
+                    .padding([2, 6])
+                    .style(|t, s| ghost_pill_style(t, s, false))
+                    .on_press(Message::OpenWorkspace),
+            ]
+            .align_y(Alignment::Center),
+            text_input("/home/vibe/Projects", &active.workspace)
+                .on_input(Message::WorkspaceChanged)
+                .style(glass_input_style)
+                .padding([6, 9])
+                .size(11),
+        ]
+        .spacing(4);
+
+        let mut sess_col = column![].spacing(2);
         for s in &self.sessions {
-            let is_cur = s.id == self.active_id && !self.show_harness;
+            let is_cur = s.id == self.active_id && !self.show_harness && !self.show_jarvis && !self.show_memory;
             let (badge, bcol) = match s.mode {
                 AgentMode::Chat => ("CH", ACCENT_SKY),
                 AgentMode::Agentic => ("AG", ACCENT_EMERALD),
@@ -956,22 +928,22 @@ impl AiStudio {
                         .spacing(1),
                     )
                     .width(Length::Fill)
-                    .padding([5, 8])
-                    .style(move |t, st| pill_button_style(t, st, is_cur))
+                    .padding([6, 9])
+                    .style(move |t, st| sidebar_row_style(t, st, is_cur))
                     .on_press(Message::SelectSession(s.id.clone())),
-                    button(text("x").size(10))
-                        .padding([5, 7])
-                        .style(danger_close_style)
+                    button(text("×").size(11))
+                        .padding([4, 6])
+                        .style(|t, s| ghost_pill_style(t, s, false))
                         .on_press(Message::DeleteSession(s.id.clone())),
                 ]
-                .spacing(4)
+                .spacing(2)
                 .align_y(Alignment::Center),
             );
         }
 
         let mut srv_col = column![].spacing(4);
         if self.servers.is_empty() {
-            srv_col = srv_col.push(text("No live servers.").size(10).color(TEXT_MUTED));
+            srv_col = srv_col.push(text("No live servers").size(10).color(TEXT_MUTED));
         } else {
             for srv in &self.servers {
                 srv_col = srv_col.push(
@@ -981,8 +953,8 @@ impl AiStudio {
                             .color(ACCENT_EMERALD)
                             .width(Length::Fill),
                         button(text("Open").size(9))
-                            .padding([3, 7])
-                            .style(|t, s| pill_button_style(t, s, true))
+                            .padding([3, 8])
+                            .style(|t, s| pill_button_style(t, s, false))
                             .on_press(Message::OpenUrl(srv.url.clone())),
                         button(text("Stop").size(9))
                             .padding([3, 7])
@@ -998,30 +970,25 @@ impl AiStudio {
         let sidebar = container(
             column![
                 header,
+                primary_nav,
                 mode_bar,
-                staging_toggle,
-                models_card,
-                ws_card,
-                text("Saved Sessions").size(10).color(TEXT_SECONDARY),
+                models_section,
+                ws_section,
+                text("RECENT CHATS").size(9).color(TEXT_MUTED),
                 slim_scroll(sess_col).height(Length::Fill),
-                container(
-                    column![text("Live Servers").size(10).color(TEXT_SECONDARY), srv_col].spacing(4)
-                )
-                .width(Length::Fill)
-                .padding(7)
-                .style(bento_card_style),
+                column![text("LIVE SERVERS").size(9).color(TEXT_MUTED), srv_col].spacing(4),
             ]
-            .spacing(7),
+            .spacing(10),
         )
-        .width(Length::Fixed(295.0))
+        .width(Length::Fixed(272.0))
         .height(Length::Fill)
-        .padding(11)
+        .padding([14, 12])
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.032, 0.044, 0.075))),
+            background: Some(Background::Color(BG_SIDEBAR)),
             border: Border {
-                color: Color::from_rgba(0.65, 0.82, 1.0, 0.12),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                 width: 1.0,
-                radius: 16.0.into(),
+                radius: 14.0.into(),
             },
             ..Default::default()
         });
@@ -1036,12 +1003,12 @@ impl AiStudio {
             self.view_chat_pane(active)
         };
 
-        container(row![sidebar, right_pane].spacing(12))
+        container(row![sidebar, right_pane].spacing(14))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(12)
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.022, 0.030, 0.052))),
+                background: Some(Background::Color(BG_CANVAS)),
                 ..Default::default()
             })
             .into()
@@ -1700,80 +1667,79 @@ impl AiStudio {
 
         let chat_feed: Element<'_, Message> = if active.messages.is_empty() {
             let starters = column![
-                Space::with_height(Length::Fixed(18.0)),
-                text("Vetra Universal AI Harness").size(22).color(TEXT_PRIMARY),
-                text("Combine local GTX 1650 Qwen with Claude, Gemini, OpenAI, or OpenRouter in Agentic, Staging, Advisor, or 3-Agent Swarm mode.")
+                Space::with_height(Length::Fixed(24.0)),
+                text("What do you want to build?").size(26).color(TEXT_PRIMARY),
+                text("Local GPU Ollama + Claude, Gemini, OpenAI & Obsidian Memory Vault — ready to write files, run servers, and ship.")
                     .size(12)
                     .color(TEXT_SECONDARY),
-                Space::with_height(Length::Fixed(12.0)),
+                Space::with_height(Length::Fixed(18.0)),
                 row![
-                    button(text("Build a React Bits dark landing page & start server on :8080").size(11))
+                    button(text("Build a dark landing page & preview on :8080").size(11))
                         .width(Length::FillPortion(1))
-                        .padding([10, 12])
+                        .padding([12, 14])
                         .style(|t, s| pill_button_style(t, s, false))
                         .on_press(Message::QuickPrompt(
                             "Create a modern dark portfolio site in index.html inspired by React Bits SpotlightCard and ShinyText, start a server on port 8080, and open it in Chromium.".into(),
                         )),
-                    button(text("Swarm: Architect + Build + Review a Python FastAPI server on :8000").size(11))
+                    button(text("Swarm: Architect + Build + Review a FastAPI server").size(11))
                         .width(Length::FillPortion(1))
-                        .padding([10, 12])
+                        .padding([12, 14])
                         .style(|t, s| pill_button_style(t, s, false))
                         .on_press(Message::QuickPrompt(
                             "Design, write, and review a clean Python JSON API server in api.py with /health and /tasks endpoints, then start it on port 8000.".into(),
                         )),
                 ]
-                .spacing(8),
+                .spacing(10),
                 row![
-                    button(text("Inspect files in my workspace & suggest architecture improvements").size(11))
+                    button(text("Audit my workspace files & suggest improvements").size(11))
                         .width(Length::FillPortion(1))
-                        .padding([10, 12])
+                        .padding([12, 14])
                         .style(|t, s| pill_button_style(t, s, false))
                         .on_press(Message::QuickPrompt(
                             "List all files in my active workspace and summarize the architecture and next steps.".into(),
                         )),
-                    button(text("Connect Claude / Gemini / OpenAI / OpenRouter accounts").size(11))
+                    button(text("Open J.A.R.V.I.S. Voice Mode & Memory Vault").size(11))
                         .width(Length::FillPortion(1))
-                        .padding([10, 12])
-                        .style(|t, s| pill_button_style(t, s, true))
-                        .on_press(Message::ToggleHarnessView),
+                        .padding([12, 14])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::ToggleJarvisView),
                 ]
-                .spacing(8),
+                .spacing(10),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_x(Alignment::Center)
-            .width(Length::Fill);
+            .max_width(680.0);
 
             container(starters)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .padding(22)
+                .padding(24)
+                .center_x(Length::Fill)
                 .center_y(Length::Fill)
                 .into()
         } else {
-            let mut feed = column![].spacing(12).padding([6, 8]);
+            let mut feed = column![].spacing(14).padding([8, 12]);
             for msg in &active.messages {
                 if msg.role == "user" {
                     let bubble = container(
                         column![
                             row![
-                                text("You").size(10).color(ACCENT_SKY),
+                                text("You").size(10).color(TEXT_MUTED),
                                 horizontal_space(),
                                 text(&msg.timestamp).size(9).color(TEXT_MUTED),
                             ],
-                            text(&msg.content).size(12).color(TEXT_PRIMARY),
+                            text(&msg.content).size(13).color(TEXT_PRIMARY),
                         ]
                         .spacing(5),
                     )
-                    .padding([10, 14])
+                    .padding([11, 15])
                     .width(Length::FillPortion(3))
                     .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(
-                            0.14, 0.34, 0.68, 0.72,
-                        ))),
+                        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.085))),
                         border: Border {
-                            color: Color::from_rgba(0.45, 0.78, 1.0, 0.35),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.11),
                             width: 1.0,
-                            radius: 14.0.into(),
+                            radius: 15.0.into(),
                         },
                         ..Default::default()
                     });
@@ -1805,13 +1771,13 @@ impl AiStudio {
                                 .spacing(4),
                             )
                             .width(Length::Fill)
-                            .padding([7, 10])
+                            .padding([8, 11])
                             .style(|_| container::Style {
                                 background: Some(Background::Color(Color::from_rgba(
-                                    0.04, 0.06, 0.11, 0.85,
+                                    0.055, 0.055, 0.068, 0.94,
                                 ))),
                                 border: Border {
-                                    color: Color::from_rgba(0.32, 0.85, 0.65, 0.25),
+                                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
                                     width: 1.0,
                                     radius: 10.0.into(),
                                 },
@@ -1823,15 +1789,15 @@ impl AiStudio {
                     let (role_col, border_col) = match msg.role.as_str() {
                         "advisor" | "architect" => (
                             ACCENT_VIOLET,
-                            Color::from_rgba(0.68, 0.52, 0.99, 0.36),
+                            Color::from_rgba(0.68, 0.55, 0.98, 0.28),
                         ),
                         "reviewer" => (
                             ACCENT_AMBER,
-                            Color::from_rgba(0.98, 0.76, 0.28, 0.36),
+                            Color::from_rgba(0.96, 0.74, 0.28, 0.28),
                         ),
                         _ => (
-                            ACCENT_EMERALD,
-                            Color::from_rgba(0.75, 0.88, 1.0, 0.10),
+                            TEXT_SECONDARY,
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.075),
                         ),
                     };
                     let model_lbl = msg.model.as_deref().unwrap_or("Vetra AI");
@@ -1844,29 +1810,29 @@ impl AiStudio {
                                     horizontal_space(),
                                     button(text("Speak").size(9))
                                         .padding([2, 7])
-                                        .style(|t, s| pill_button_style(t, s, false))
+                                        .style(|t, s| ghost_pill_style(t, s, false))
                                         .on_press(Message::SpeakText(msg.content.clone())),
                                     button(text("Copy").size(9))
                                         .padding([2, 7])
-                                        .style(|t, s| pill_button_style(t, s, false))
+                                        .style(|t, s| ghost_pill_style(t, s, false))
                                         .on_press(Message::CopyText(msg.content.clone())),
                                 ]
-                                .spacing(8)
+                                .spacing(6)
                                 .align_y(Alignment::Center),
-                                text(&msg.content).size(12).color(TEXT_PRIMARY),
+                                text(&msg.content).size(13).color(TEXT_PRIMARY),
                             ]
-                            .spacing(6),
+                            .spacing(7),
                         )
                         .width(Length::Fill)
-                        .padding([10, 14])
+                        .padding([12, 16])
                         .style(move |_| container::Style {
                             background: Some(Background::Color(Color::from_rgba(
-                                0.075, 0.100, 0.158, 0.62,
+                                0.078, 0.078, 0.092, 0.88,
                             ))),
                             border: Border {
                                 color: border_col,
                                 width: 1.0,
-                                radius: 13.0.into(),
+                                radius: 14.0.into(),
                             },
                             ..Default::default()
                         }),
@@ -1949,57 +1915,71 @@ impl AiStudio {
             active.model, active.mode, active.workspace
         );
 
+        // v0 / Claude Mobbin-inspired 2-row elevated composer card
+        let stg_on = active.staging_enabled;
         let composer = container(
-            row![
-                button(
-                    text(if self.listening {
-                        "Listening..."
-                    } else {
-                        "Mic"
-                    })
-                    .size(11)
-                    .color(if self.listening {
-                        ACCENT_AMBER
-                    } else {
-                        ACCENT_SKY
-                    })
-                )
-                .padding([10, 12])
-                .style(|t, s| pill_button_style(t, s, self.listening))
-                .on_press(Message::StartVoiceListen),
+            column![
                 text_input(&composer_placeholder, &self.input)
                     .on_input(Message::InputChanged)
                     .on_submit(Message::SendPrompt)
                     .style(glass_input_style)
-                    .padding([10, 12])
-                    .size(12),
-                button(
-                    text(if self.jarvis.auto_speak { "TTS:ON" } else { "TTS" })
-                        .size(10)
-                        .color(if self.jarvis.auto_speak {
+                    .padding([11, 13])
+                    .size(13),
+                row![
+                    button(
+                        text(if self.listening {
+                            "● Listening..."
+                        } else {
+                            "Mic"
+                        })
+                        .size(11)
+                        .color(if self.listening {
                             ACCENT_EMERALD
                         } else {
-                            TEXT_MUTED
+                            TEXT_SECONDARY
                         })
-                )
-                .padding([10, 10])
-                .style(|t, s| pill_button_style(t, s, self.jarvis.auto_speak))
-                .on_press(Message::ToggleAutoSpeak),
-                button(text("Mute").size(10))
-                    .padding([10, 9])
-                    .style(danger_close_style)
-                    .on_press(Message::StopVoice),
-                button(text(if self.busy { "Working..." } else { "Send" }).size(12))
-                    .padding([10, 18])
-                    .style(|t, s| pill_button_style(t, s, !self.busy))
-                    .on_press(Message::SendPrompt),
+                    )
+                    .padding([6, 11])
+                    .style(|t, s| ghost_pill_style(t, s, self.listening))
+                    .on_press(Message::StartVoiceListen),
+                    button(
+                        text(if self.jarvis.auto_speak { "Voice: ON" } else { "Voice: OFF" })
+                            .size(10)
+                            .color(if self.jarvis.auto_speak {
+                                ACCENT_EMERALD
+                            } else {
+                                TEXT_MUTED
+                            })
+                    )
+                    .padding([6, 10])
+                    .style(|t, s| ghost_pill_style(t, s, self.jarvis.auto_speak))
+                    .on_press(Message::ToggleAutoSpeak),
+                    button(
+                        text(if stg_on { "Staging: SAFE" } else { "Staging: OFF" })
+                            .size(10)
+                            .color(if stg_on { ACCENT_AMBER } else { TEXT_MUTED })
+                    )
+                    .padding([6, 10])
+                    .style(|t, s| ghost_pill_style(t, s, stg_on))
+                    .on_press(Message::ToggleStaging),
+                    button(text("Mute").size(10).color(TEXT_MUTED))
+                        .padding([6, 9])
+                        .style(|t, s| ghost_pill_style(t, s, false))
+                        .on_press(Message::StopVoice),
+                    horizontal_space(),
+                    button(text(if self.busy { "Working..." } else { "Send ↑" }).size(12))
+                        .padding([7, 16])
+                        .style(primary_cta_style)
+                        .on_press(Message::SendPrompt),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
             ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            .spacing(8),
         )
         .width(Length::Fill)
-        .padding(8)
-        .style(bento_card_style);
+        .padding([10, 12])
+        .style(composer_card_style);
 
         pane.push(composer)
             .width(Length::Fill)

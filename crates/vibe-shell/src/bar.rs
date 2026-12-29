@@ -254,7 +254,7 @@ impl Application for KodaBar {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let ticks = iced::time::every(Duration::from_millis(150)).map(|_| Message::Tick);
+        let ticks = iced::time::every(Duration::from_millis(200)).map(|_| Message::Tick);
         let pointer = event::listen_with(|ev, _status, _id| match ev {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 Some(Message::CursorMoved(position.x))

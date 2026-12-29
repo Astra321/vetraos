@@ -254,6 +254,10 @@ run_full_update() {
     sudo mkdir -p /etc/NetworkManager/conf.d
     sudo cp "$OTA_REPO/os/mkosi.extra/etc/NetworkManager/conf.d/"*.conf /etc/NetworkManager/conf.d/ 2>/dev/null || true
   fi
+  if [ -f "$OTA_REPO/os/mkosi.extra/etc/skel/.config/labwc/themerc-override" ]; then
+    mkdir -p "$HOME/.config/labwc"
+    cp "$OTA_REPO/os/mkosi.extra/etc/skel/.config/labwc/themerc-override" "$HOME/.config/labwc/themerc-override" 2>/dev/null || true
+  fi
 
   # Wire Win+J Jarvis HUD shortcut into active user's labwc rc.xml if missing
   LABWC_RC="$HOME/.config/labwc/rc.xml"

@@ -2,13 +2,14 @@
 
 <img src="brand/koda-mark.svg" width="96" alt="VetraOS Obsidian Emblem" />
 
-# VetraOS 2.2 (Obsidian)
+# VetraOS 2.3 (Obsidian)
 
-**An ultra-lightweight (~800 MB idle RAM) Rust-powered Linux OS for AI-native developers — with a Universal Multi-Model AI Harness, 24 baked-in offline React UI components, 200+ synced AI skills, Wine 12 `.exe` support, and Legacy BIOS + UEFI hardware auto-detection.**
+**An ultra-lightweight (~800 MB idle RAM) Rust-powered Linux OS for AI-native developers — with a Neutral Obsidian desktop UI, 60 FPS J.A.R.V.I.S. Voice HUD + EdgeTTS, Obsidian Long-Term Memory Vault (`~/VetraMemory`), Universal Multi-Model AI Harness, 24 offline React UI components, Wine 12 `.exe` support, 1-Click OTA Updates, and Legacy BIOS + UEFI hardware auto-detection.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Shell-Pure%20Rust%20%2B%20Wayland-orange.svg)](crates/vibe-shell)
-[![Boot](https://img.shields.io/badge/Boot-UEFI%20%2B%20Legacy%20BIOS-34d399.svg)](os/make-iso.sh)
+[![Rust CI](https://github.com/Astra321/vetraos/actions/workflows/ci.yml/badge.svg)](https://github.com/Astra321/vetraos/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Astra321/vetraos?color=34d399)](https://github.com/Astra321/vetraos/releases/latest)
+[![Boot](https://img.shields.io/badge/Boot-UEFI%20%2B%20Legacy%20BIOS-a78bfa.svg)](os/make-iso.sh)
 
 </div>
 
