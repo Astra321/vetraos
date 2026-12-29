@@ -45,6 +45,10 @@ use vibe_core::system_controls::{
 };
 use vibe_core::telemetry::{SystemSnapshot, TelemetryMonitor};
 use vibe_core::ui_vault::{drop_component_to_projects, load_ui_vault, UiComponentRef};
+use vibe_core::updater::{
+    check_for_updates, load_cached_update_status, load_updater_config, read_update_progress,
+    save_updater_config, start_system_update, UpdateProgress, UpdateStatus, UpdaterConfig,
+};
 use vibe_core::vibe_home;
 
 const PANEL_PID_FILE: &str = "/tmp/koda-panel.pid";
@@ -127,7 +131,7 @@ fn main() -> Result<(), iced_layershell::Error> {
                     )
                 }
             }
-            "settings" => (
+            "settings" | "update" => (
                 Anchor::Bottom,
                 (860, 520),
                 (0, 0, 24, 0),
@@ -346,6 +350,7 @@ enum SettingsTab {
     Shortcuts,
     WinBox,
     System,
+    Update,
 }
 
 #[to_layer_message]
@@ -429,6 +434,15 @@ enum Message {
     UiDropComponent(String),
     DevInputChanged(String),
     DevRunTool(String),
+    // Software Update (OTA)
+    CheckUpdatesNow,
+    UpdateStatusLoaded(UpdateStatus),
+    ApplyUpdatesNow,
+    UpdatePollTick,
+    ToggleUpdaterAutoCheck,
+    ToggleUpdaterSnapshot,
+    ToggleUpdaterApt,
+    ToggleUpdaterFlatpak,
 }
 
 struct KodaPanel {
@@ -472,6 +486,10 @@ struct KodaPanel {
     skill_category: String,
     new_project_name: String,
     toast: String,
+    updater_cfg: UpdaterConfig,
+    update_status: UpdateStatus,
+    update_checking: bool,
+    update_progress: UpdateProgress,
 }
 
 impl Application for KodaPanel {
@@ -503,7 +521,7 @@ impl Application for KodaPanel {
         } else {
             match mode_str.to_lowercase().as_str() {
                 "winx" => PanelMode::WinX,
-                "settings" => PanelMode::Settings,
+                "settings" | "update" => PanelMode::Settings,
                 "hub" => PanelMode::Hub,
                 "ports" => PanelMode::Ports,
                 "ai" => PanelMode::Ai,
@@ -511,6 +529,11 @@ impl Application for KodaPanel {
                 "qs" => PanelMode::QuickSettings,
                 _ => PanelMode::Start,
             }
+        };
+        let initial_settings_tab = if mode_str.eq_ignore_ascii_case("update") {
+            SettingsTab::Update
+        } else {
+            SettingsTab::Display
         };
 
         let open_windows = if matches!(mode, PanelMode::Start) {
@@ -527,6 +550,10 @@ impl Application for KodaPanel {
             String::new()
         };
 
+        let cached_update = load_cached_update_status().unwrap_or_default();
+        let update_prog = read_update_progress();
+        let auto_check_on_open = initial_settings_tab == SettingsTab::Update && !update_prog.running;
+
         let init_task = match &mode {
             PanelMode::Osd { .. } => spawn_bg(|| {
                 thread::sleep(Duration::from_millis(1250));
@@ -534,13 +561,20 @@ impl Application for KodaPanel {
             }),
             PanelMode::Start => spawn_bg(|| Message::LoadedExes(discover_windows_exes())),
             PanelMode::WinX | PanelMode::AppContext { .. } | PanelMode::Snip { .. } => Task::none(),
-            PanelMode::Settings => spawn_bg(|| {
-                let controls = read_system_controls();
-                let mut tel = TelemetryMonitor::new();
-                let snap = tel.sample();
-                let displays = list_displays();
-                Message::LoadedSettings(controls, snap, displays)
-            }),
+            PanelMode::Settings => {
+                let t1 = spawn_bg(|| {
+                    let controls = read_system_controls();
+                    let mut tel = TelemetryMonitor::new();
+                    let snap = tel.sample();
+                    let displays = list_displays();
+                    Message::LoadedSettings(controls, snap, displays)
+                });
+                if auto_check_on_open {
+                    Task::batch([t1, spawn_bg(|| Message::UpdateStatusLoaded(check_for_updates()))])
+                } else {
+                    t1
+                }
+            }
             PanelMode::Hub => spawn_bg(|| Message::LoadedHubData {
                 skills: discover_skills(),
                 curated: load_curated_manifest().repos,
@@ -572,7 +606,7 @@ impl Application for KodaPanel {
             Self {
                 mode,
                 hub_tab: HubTab::Skills,
-                settings_tab: SettingsTab::Display,
+                settings_tab: initial_settings_tab,
                 icons: IconBank::load(),
                 loading: !starts_ready,
                 active_wallpaper: "obsidian".into(),
@@ -610,6 +644,10 @@ impl Application for KodaPanel {
                 skill_category: "All".into(),
                 new_project_name: "my-vetra-app".into(),
                 toast: String::new(),
+                updater_cfg: load_updater_config(),
+                update_status: cached_update,
+                update_checking: auto_check_on_open,
+                update_progress: update_prog,
             },
             init_task,
         )
@@ -628,10 +666,16 @@ impl Application for KodaPanel {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        keyboard::on_key_press(|key, _modifiers| match key {
+        let esc = keyboard::on_key_press(|key, _modifiers| match key {
             Key::Named(Named::Escape) => Some(Message::Dismiss),
             _ => None,
-        })
+        });
+        if self.update_progress.running {
+            let poll = iced::time::every(Duration::from_millis(650)).map(|_| Message::UpdatePollTick);
+            Subscription::batch([esc, poll])
+        } else {
+            esc
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1137,6 +1181,65 @@ impl Application for KodaPanel {
                 if !self.dev_output.is_empty() {
                     self.toast = format!("Ran {tool}");
                 }
+            }
+            Message::CheckUpdatesNow => {
+                if !self.update_checking && !self.update_progress.running {
+                    self.update_checking = true;
+                    self.toast = "Checking GitHub, APT & Flatpak for VetraOS updates...".into();
+                    return spawn_bg(|| Message::UpdateStatusLoaded(check_for_updates()));
+                }
+            }
+            Message::UpdateStatusLoaded(st) => {
+                self.update_checking = false;
+                self.toast = if let Some(err) = &st.error {
+                    format!("Update check: {err}")
+                } else if st.has_any_update() {
+                    format!(
+                        "Update available! {} OS commit(s), {} APT, {} Flatpak",
+                        st.commits_behind, st.apt_updates, st.flatpak_updates
+                    )
+                } else {
+                    format!("VetraOS {} is completely up to date!", st.current_version)
+                };
+                self.update_status = st;
+            }
+            Message::ApplyUpdatesNow => {
+                if !self.update_progress.running {
+                    match start_system_update(&self.updater_cfg) {
+                        Ok(_) => {
+                            self.update_progress = read_update_progress();
+                            self.toast = "Installing VetraOS updates in background — safe Btrfs snapshot first...".into();
+                        }
+                        Err(e) => self.toast = e,
+                    }
+                }
+            }
+            Message::UpdatePollTick => {
+                let prog = read_update_progress();
+                let just_finished = self.update_progress.running && !prog.running;
+                self.update_progress = prog;
+                if just_finished {
+                    if let Some(st) = load_cached_update_status() {
+                        self.update_status = st;
+                    }
+                    self.toast = self.update_progress.label.clone();
+                }
+            }
+            Message::ToggleUpdaterAutoCheck => {
+                self.updater_cfg.auto_check = !self.updater_cfg.auto_check;
+                let _ = save_updater_config(&self.updater_cfg);
+            }
+            Message::ToggleUpdaterSnapshot => {
+                self.updater_cfg.btrfs_snapshot = !self.updater_cfg.btrfs_snapshot;
+                let _ = save_updater_config(&self.updater_cfg);
+            }
+            Message::ToggleUpdaterApt => {
+                self.updater_cfg.include_apt = !self.updater_cfg.include_apt;
+                let _ = save_updater_config(&self.updater_cfg);
+            }
+            Message::ToggleUpdaterFlatpak => {
+                self.updater_cfg.include_flatpak = !self.updater_cfg.include_flatpak;
+                let _ = save_updater_config(&self.updater_cfg);
             }
             _ => {}
         }
@@ -1689,6 +1792,12 @@ impl KodaPanel {
                 .on_press(Message::SwitchSettingsTab(tab))
         };
 
+        let upd_label = if self.update_status.has_any_update() {
+            "Software Update  ●"
+        } else {
+            "Software Update"
+        };
+
         let sidebar = container(
             column![
                 nav_btn("Display & Theme", SettingsTab::Display),
@@ -1697,10 +1806,11 @@ impl KodaPanel {
                 nav_btn("Keyboard & Shortcuts", SettingsTab::Shortcuts),
                 nav_btn("WinBox & Windows C:", SettingsTab::WinBox),
                 nav_btn("System & Install", SettingsTab::System),
+                nav_btn(upd_label, SettingsTab::Update),
                 Space::with_height(Length::Fill),
                 container(
                     column![
-                        text("VetraOS 2.0").size(11).color(ACCENT_SKY),
+                        text("VetraOS 2.2").size(11).color(ACCENT_SKY),
                         text("Obsidian · Rust + Wine 12")
                             .size(9)
                             .color(TEXT_MUTED),
@@ -1725,6 +1835,7 @@ impl KodaPanel {
             SettingsTab::Shortcuts => self.view_settings_shortcuts(),
             SettingsTab::WinBox => self.view_settings_winbox(),
             SettingsTab::System => self.view_settings_system(),
+            SettingsTab::Update => self.view_settings_update(),
         };
 
         column![
@@ -2161,13 +2272,10 @@ impl KodaPanel {
             .padding(12)
             .style(bento_card_style),
             row![
-                button(text("System Update").size(11))
+                button(text("Software Update").size(11))
                     .padding([6, 12])
                     .style(|t, s| pill_button_style(t, s, true))
-                    .on_press(Message::LaunchApp(
-                        "alacritty".into(),
-                        vec!["-e".into(), "/usr/local/bin/vetra-update".into()],
-                    )),
+                    .on_press(Message::SwitchSettingsTab(SettingsTab::Update)),
                 button(text("Run vetra-doctor").size(11))
                     .padding([6, 12])
                     .style(|t, s| pill_button_style(t, s, false))
@@ -2192,6 +2300,188 @@ impl KodaPanel {
         ]
         .spacing(10)
         .into()
+    }
+
+    fn view_settings_update(&self) -> Element<'_, Message> {
+        let st = &self.update_status;
+        let prog = &self.update_progress;
+
+        let (headline, subline, accent) = if prog.running {
+            (
+                format!("Installing Update (Step {}/{})", prog.step, prog.total_steps.max(7)),
+                prog.label.clone(),
+                ACCENT_SKY,
+            )
+        } else if self.update_checking {
+            (
+                "Checking for VetraOS updates...".into(),
+                "Querying GitHub (Astra321/vetraos), APT & Flatpak...".into(),
+                ACCENT_SKY,
+            )
+        } else if st.has_any_update() {
+            (
+                "VetraOS Software Update Available".into(),
+                format!(
+                    "Installed: {}  ->  Latest: {} ({}) · {} OS commit(s), {} APT, {} Flatpak",
+                    st.current_commit,
+                    st.latest_commit,
+                    if st.latest_date.is_empty() { "main" } else { &st.latest_date },
+                    st.commits_behind,
+                    st.apt_updates,
+                    st.flatpak_updates
+                ),
+                ACCENT_AMBER,
+            )
+        } else if st.checked {
+            (
+                "VetraOS is Up to Date".into(),
+                format!(
+                    "Version {} ({}) · Last checked {}",
+                    if st.current_version.is_empty() { "2.2 Obsidian" } else { &st.current_version },
+                    if st.current_commit.is_empty() { "latest" } else { &st.current_commit },
+                    st.checked_at
+                ),
+                ACCENT_EMERALD,
+            )
+        } else {
+            (
+                "VetraOS Over-The-Air Software Update".into(),
+                "Check for OS shell, Jarvis, AI Studio, driver, APT & Flatpak updates in 1 click.".into(),
+                ACCENT_SKY,
+            )
+        };
+
+        let mut hero = column![
+            row![
+                column![
+                    text(headline).size(15).color(accent),
+                    text(subline).size(11).color(TEXT_SECONDARY),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                button(text(if self.update_checking { "Checking..." } else { "Check Now" }).size(11))
+                    .padding([7, 12])
+                    .style(|t, s| pill_button_style(t, s, false))
+                    .on_press(Message::CheckUpdatesNow),
+                button(
+                    text(if prog.running {
+                        "Updating..."
+                    } else if st.has_any_update() {
+                        "Update & Install Now"
+                    } else {
+                        "Re-Sync & Update All"
+                    })
+                    .size(11)
+                )
+                .padding([7, 14])
+                .style(|t, s| pill_button_style(t, s, !prog.running))
+                .on_press(Message::ApplyUpdatesNow),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if prog.running || prog.done {
+            hero = hero.push(progress_bar(0.0..=100.0, prog.percent).height(Length::Fixed(7.0)));
+            if !prog.log_tail.is_empty() {
+                hero = hero.push(
+                    container(
+                        text(&prog.log_tail)
+                            .size(10)
+                            .color(TEXT_SECONDARY),
+                    )
+                    .width(Length::Fill)
+                    .padding(9)
+                    .style(segmented_tray_style),
+                );
+            }
+        }
+
+        if let Some(err) = &st.error {
+            hero = hero.push(text(format!("Note: {err}")).size(10).color(ACCENT_AMBER));
+        }
+
+        let mut col = column![
+            container(hero)
+                .width(Length::Fill)
+                .padding(14)
+                .style(bento_card_style),
+        ]
+        .spacing(10);
+
+        // Live Changelog Card from GitHub
+        if !st.changelog.is_empty() {
+            let mut changes = column![
+                text("What's New in This Update (github.com/Astra321/vetraos)")
+                    .size(12)
+                    .color(ACCENT_SKY),
+            ]
+            .spacing(5);
+            for line in &st.changelog {
+                changes = changes.push(text(format!("• {line}")).size(11).color(TEXT_PRIMARY));
+            }
+            col = col.push(
+                container(changes)
+                    .width(Length::Fill)
+                    .padding(12)
+                    .style(bento_card_style),
+            );
+        }
+
+        // Update Preferences Card
+        let pref_btn = |label: &'static str, on: bool, msg: Message| {
+            button(
+                row![
+                    text(label).size(11).width(Length::Fill),
+                    text(if on { "ON" } else { "OFF" })
+                        .size(10)
+                        .color(if on { ACCENT_EMERALD } else { TEXT_MUTED }),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::FillPortion(1))
+            .padding([8, 10])
+            .style(move |t, s| pill_button_style(t, s, on))
+            .on_press(msg)
+        };
+
+        let prefs_card = container(
+            column![
+                text("Automatic Update Settings").size(12).color(TEXT_SECONDARY),
+                row![
+                    pref_btn("Auto-Check Every 6 Hours", self.updater_cfg.auto_check, Message::ToggleUpdaterAutoCheck),
+                    pref_btn("Btrfs Safety Snapshot", self.updater_cfg.btrfs_snapshot, Message::ToggleUpdaterSnapshot),
+                ]
+                .spacing(8),
+                row![
+                    pref_btn("Include APT System Packages", self.updater_cfg.include_apt, Message::ToggleUpdaterApt),
+                    pref_btn("Include Flatpak Apps", self.updater_cfg.include_flatpak, Message::ToggleUpdaterFlatpak),
+                ]
+                .spacing(8),
+                row![
+                    text("Every OS update takes a Btrfs Time-Machine snapshot first so you can roll back anytime.")
+                        .size(10)
+                        .color(TEXT_MUTED)
+                        .width(Length::Fill),
+                    button(text("Open Terminal Log").size(10))
+                        .padding([5, 10])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::LaunchApp(
+                            "alacritty".into(),
+                            vec!["-e".into(), "/usr/local/bin/vetra-update".into()],
+                        )),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(12)
+        .style(bento_card_style);
+
+        col.push(prefs_card).into()
     }
 
     fn view_hub(&self) -> Element<'_, Message> {
@@ -3576,19 +3866,25 @@ impl KodaPanel {
         );
 
         // 8. Footer
+        let upd_txt = if self.update_status.has_any_update() {
+            "Update ●"
+        } else {
+            "Updates"
+        };
         main_col = main_col.push(
             row![
                 button(text("Settings").size(10))
                     .padding([5, 10])
                     .style(|t, s| pill_button_style(t, s, true))
                     .on_press(Message::SwitchPanelMode("settings".into())),
-                button(text("Wizard").size(10))
-                    .padding([5, 8])
-                    .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::LaunchApp(
-                        "alacritty".into(),
-                        vec!["-e".into(), "vibe-wizard".into()],
-                    )),
+                button(text(upd_txt).size(10).color(if self.update_status.has_any_update() {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_SKY
+                }))
+                .padding([5, 9])
+                .style(|t, s| pill_button_style(t, s, self.update_status.has_any_update()))
+                .on_press(Message::SwitchPanelMode("update".into())),
                 horizontal_space(),
                 button(text("Reboot").size(10))
                     .padding([5, 8])

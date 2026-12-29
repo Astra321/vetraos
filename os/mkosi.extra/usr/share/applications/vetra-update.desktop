@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=VetraOS Software Update
+Comment=Check for and automatically install VetraOS, Jarvis, AI Studio, APT & Flatpak updates
+Exec=/usr/local/bin/koda-toggle-panel update
+Icon=system-software-update
+Terminal=false
+Type=Application
+Categories=System;Settings;
+Keywords=update;upgrade;ota;software;version;vetraos;

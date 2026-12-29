@@ -12,6 +12,7 @@ pub mod skills;
 pub mod system_controls;
 pub mod telemetry;
 pub mod ui_vault;
+pub mod updater;
 
 use std::path::PathBuf;
 

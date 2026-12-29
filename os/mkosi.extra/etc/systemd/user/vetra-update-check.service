@@ -1,0 +1,9 @@
+[Unit]
+Description=VetraOS Background Software Update Checker
+After=network-online.target graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vetra-update --check --notify
+Nice=15
+IOSchedulingClass=idle
