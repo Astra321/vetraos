@@ -334,17 +334,25 @@ impl Application for KodaBar {
             Message::LaunchJarvis => {
                 kill_existing_panel();
                 self.active_panel = None;
-                let _ = Command::new("alacritty")
-                    .args([
-                        "--title",
-                        "Vetra J.A.R.V.I.S. · Voice Assistant",
-                        "-e",
-                        "/usr/local/bin/vetra-jarvis",
-                    ])
+                let launched_hud = Command::new("/usr/local/bin/vetra-jarvis-hud")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    .spawn()
+                    .is_ok();
+                if !launched_hud {
+                    let _ = Command::new("alacritty")
+                        .args([
+                            "--title",
+                            "Vetra J.A.R.V.I.S. · Voice Assistant",
+                            "-e",
+                            "/usr/local/bin/vetra-jarvis",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
             }
             Message::ClickPinnedApp(app_id) => {
                 self.windows = self.tracker.snapshot();

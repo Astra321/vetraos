@@ -26,6 +26,7 @@ os/mkosi.extra/usr/local/bin/vibe-exe
 os/mkosi.extra/usr/local/bin/vibe-tools
 os/mkosi.extra/usr/local/bin/vetra-ai-studio
 os/mkosi.extra/usr/local/bin/vetra-install-gui
+os/mkosi.extra/usr/local/bin/vetra-jarvis-hud
 
 # Third-party & personal skills (fetched at build time via scripts/pull-curated-skills.ps1)
 os/mkosi.extra/usr/share/vibeos/skills/curated/

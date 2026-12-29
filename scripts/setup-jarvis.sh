@@ -40,10 +40,10 @@ s = open(p, encoding="utf-8").read()
 anchor = 'command="/usr/local/bin/vetra-ai-studio"/>\n    </keybind>'
 inject = anchor + '''
     <keybind key="W-j">
-      <action name="Execute" command="alacritty --title 'Vetra J.A.R.V.I.S.' -e /usr/local/bin/vetra-jarvis"/>
+      <action name="Execute" command="bash -c '/usr/local/bin/vetra-jarvis-hud || alacritty --title Vetra-JARVIS -e /usr/local/bin/vetra-jarvis'"/>
     </keybind>
     <keybind key="W-S-j">
-      <action name="Execute" command="alacritty --title 'Vetra J.A.R.V.I.S. (Hands-Free)' -e /usr/local/bin/vetra-jarvis --hands-free"/>
+      <action name="Execute" command="bash -c '/usr/local/bin/vetra-jarvis-hud --hands-free || alacritty --title Vetra-JARVIS -e /usr/local/bin/vetra-jarvis --hands-free'"/>
     </keybind>'''
 if anchor in s:
     open(p, "w", encoding="utf-8").write(s.replace(anchor, inject, 1))
@@ -51,30 +51,33 @@ PY
   labwc --reconfigure 2>/dev/null || true
 fi
 
-echo "[4/5] Testing & auto-fixing PipeWire microphone + pre-warming Whisper base model..."
+echo "[4/5] Initializing Obsidian Memory Vault (~/VetraMemory), fixing PipeWire mic & pre-warming Whisper..."
+/opt/vetra-jarvis/venv/bin/python3 -c "import sys; sys.path.insert(0, '/usr/share/vibeos/jarvis'); import jarvis_engine; v = jarvis_engine.ensure_memory_vault(); print(f'✓ Obsidian Memory Vault ready at {v}')" || true
 /usr/local/bin/vetra-jarvis --fix-mic || true
 /opt/vetra-jarvis/venv/bin/python3 -c "from faster_whisper import WhisperModel; WhisperModel('base', device='cpu', compute_type='int8'); print('✓ Whisper base (int8) cached!')" || true
 
-echo "[5/5] Rebuilding Vetra AI Studio & Taskbar with native Jarvis controls (if cargo is installed)..."
+echo "[5/5] Rebuilding Vetra Jarvis HUD (60 FPS Arc-Reactor), AI Studio & Taskbar..."
 if command -v cargo >/dev/null 2>&1 && [ -f "$REPO_DIR/Cargo.toml" ]; then
   (
     cd "$REPO_DIR"
     cargo build --release -p vibe-shell --bins
+    sudo cp target/release/vetra-jarvis-hud /usr/local/bin/vetra-jarvis-hud
     sudo cp target/release/vetra-ai-studio /usr/local/bin/vetra-ai-studio
     sudo cp target/release/koda-bar /usr/local/bin/koda-bar
-    sudo chmod +x /usr/local/bin/vetra-ai-studio /usr/local/bin/koda-bar
-  ) && echo "✓ Rebuilt & installed native Rust vetra-ai-studio + koda-bar!" || echo "[warn] Rust rebuild skipped (run 'cargo build --release -p vibe-shell' anytime)."
+    sudo cp target/release/koda-panel /usr/local/bin/koda-panel
+    sudo chmod +x /usr/local/bin/vetra-jarvis-hud /usr/local/bin/vetra-ai-studio /usr/local/bin/koda-bar /usr/local/bin/koda-panel
+  ) && echo "✓ Installed vetra-jarvis-hud + vetra-ai-studio + koda-bar + koda-panel!" || echo "[warn] Rust rebuild skipped (run 'cargo build --release -p vibe-shell' anytime)."
 else
-  echo "[info] cargo not found yet — standalone 'vetra-jarvis' is already 100% ready!"
+  echo "[info] cargo not found yet — standalone 'vetra-jarvis' & ~/VetraMemory vault are already 100% ready!"
 fi
 
 echo ""
 echo "═══════════════════════════════════════════════════════════════"
-echo "  ✓ Vetra J.A.R.V.I.S. is ONLINE!"
+echo "  ✓ Vetra J.A.R.V.I.S. + Holographic HUD + Obsidian Vault ONLINE!"
 echo "═══════════════════════════════════════════════════════════════"
-echo "  • Press Win + J            -> Push-to-Talk Jarvis (Enter to speak)"
-echo "  • Press Win + Shift + J    -> Hands-Free Mode (say 'Jarvis ...')"
-echo "  • Open Vetra AI Studio     -> Click 'Jarvis' or 'Mic' next to prompt"
-echo "  • Test voice right now     -> vetra-jarvis --speak 'Jarvis online and ready to build.'"
+echo "  • Press Win + J            -> Floating 60 FPS Jarvis Arc-Reactor HUD"
+echo "  • Press Win + Shift + J    -> Hands-Free Jarvis HUD"
+echo "  • Memory Vault (Obsidian)  -> ~/VetraMemory (open in Obsidian for Graph View!)"
+echo "  • Open Vetra AI Studio     -> 'Jarvis' (Orb + Voice) & 'Vault' (Obsidian Memory)"
 echo ""
-/usr/local/bin/vetra-jarvis --speak "Vetra Jarvis online. Microphone and neural voice are ready." || true
+/usr/local/bin/vetra-jarvis --speak "Vetra Jarvis online. Holographic interface and Obsidian memory vault are ready." || true

@@ -2663,7 +2663,7 @@ impl KodaPanel {
             ("Spotify", "Music & coding focus playlists", "flatpak", "com.spotify.Client"),
             ("OBS Studio", "Screen recording & streaming", "flatpak", "com.obsproject.Studio"),
             ("Postman", "API testing & collections", "flatpak", "com.getpostman.Postman"),
-            ("Obsidian", "Local Markdown second brain", "flatpak", "md.obsidian.Obsidian"),
+            ("Obsidian", "Jarvis Memory Vault (~/VetraMemory) + Graph View", "flatpak", "md.obsidian.Obsidian"),
             ("Blender", "3D modeling & rendering (GTX 1650)", "flatpak", "org.blender.Blender"),
             ("Telegram", "Fast desktop messaging", "flatpak", "org.telegram.desktop"),
             ("VLC Media", "Play any video or audio format", "flatpak", "org.videolan.VLC"),

@@ -30,7 +30,116 @@ JARVIS_CFG_PATH = VIBE_HOME / "jarvis.json"
 SESSIONS_DIR = VIBE_HOME / "ai-sessions"
 SERVERS_PATH = Path("/tmp/vetra-agent-servers.json")
 SPEAK_PID_FILE = Path("/tmp/vetra-jarvis-speak.pid")
+LIVE_STATE_FILE = Path("/tmp/vetra-jarvis-state.json")
+MEMORY_VAULT = Path(os.environ.get("VETRA_MEMORY_VAULT") or (Path.home() / "VetraMemory"))
 OLLAMA_URL = "http://127.0.0.1:11434"
+
+
+def publish_live_state(mode: str, level: float = 0.0, **extra) -> None:
+    """Publishes real-time mic amplitude & AI status for the 60 FPS Rust Jarvis Arc-Reactor HUD."""
+    try:
+        payload = {"mode": mode, "level": round(max(0.0, min(1.0, float(level))), 3)}
+        payload.update(extra)
+        LIVE_STATE_FILE.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ─── Obsidian-Compatible Long-Term Memory Vault (~/VetraMemory) ──────────────
+
+def ensure_memory_vault() -> Path:
+    for sub in ("", ".obsidian", "Projects", "People", "Knowledge", "Daily"):
+        (MEMORY_VAULT / sub).mkdir(parents=True, exist_ok=True)
+    today = datetime.now().strftime("%Y-%m-%d")
+    prof = MEMORY_VAULT / "00-Profile.md"
+    if not prof.exists():
+        prof.write_text(
+            f"---\ntitle: User Profile\ncategory: Profile\ntags: [profile, core]\nupdated: {today}\n---\n\n# User Profile\n\n- **OS:** [[VetraOS]] 2.2 (Obsidian)\n- **Assistant:** [[J.A.R.V.I.S.]]\n",
+            encoding="utf-8",
+        )
+    prefs = MEMORY_VAULT / "01-Preferences.md"
+    if not prefs.exists():
+        prefs.write_text(
+            f"---\ntitle: Preferences & Rules\ncategory: Preferences\ntags: [preference, core]\nupdated: {today}\n---\n\n# Preferences & Coding Rules\n\n- Prefer clean Obsidian dark UI/UX and concise natural voice summaries.\n",
+            encoding="utf-8",
+        )
+    return MEMORY_VAULT
+
+
+def remember_fact(category: str, title: str, fact: str, tags: list[str] | None = None) -> str:
+    vault = ensure_memory_vault()
+    today = datetime.now().strftime("%Y-%m-%d")
+    now_t = datetime.now().strftime("%H:%M")
+    slug = re.sub(r"[^A-Za-z0-9_]+", "-", title.strip()).strip("-")[:64] or f"Note-{int(time.time())}"
+    cat_low = (category or "knowledge").lower()
+    if cat_low == "profile":
+        rel, cat_norm, dtag = "00-Profile.md", "Profile", "profile"
+    elif cat_low in ("preference", "preferences", "rule"):
+        rel, cat_norm, dtag = "01-Preferences.md", "Preferences", "preference"
+    elif cat_low in ("project", "projects"):
+        rel, cat_norm, dtag = f"Projects/{slug}.md", "Projects", "project"
+    elif cat_low in ("person", "people", "client"):
+        rel, cat_norm, dtag = f"People/{slug}.md", "People", "person"
+    else:
+        rel, cat_norm, dtag = f"Knowledge/{slug}.md", "Knowledge", "knowledge"
+    full = vault / rel
+    full.parent.mkdir(parents=True, exist_ok=True)
+    if full.exists():
+        full.write_text(full.read_text(encoding="utf-8") + f"\n- **[{today} {now_t}]** {fact.strip()}\n", encoding="utf-8")
+    else:
+        tlist = [dtag] + [t.strip().lstrip("#").lower() for t in (tags or []) if t.strip()]
+        full.write_text(
+            f"---\ntitle: \"{title.replace(chr(34), chr(39))}\"\ncategory: {cat_norm}\ntags: [{', '.join(dict.fromkeys(tlist))}]\nupdated: {today}\n---\n\n# {title.strip()}\n\n- **[{today} {now_t}]** {fact.strip()}\n\n---\nRelated: [[MEMORY_INDEX]] · [[00-Profile]]\n",
+            encoding="utf-8",
+        )
+    return rel
+
+
+def recall_memory_context(query: str, limit: int = 5) -> tuple[str, list[str]]:
+    vault = ensure_memory_vault()
+    stop = {"the", "and", "for", "with", "that", "this", "from", "have", "what", "when", "your", "about", "jarvis", "make", "build"}
+    tokens = [w for w in re.findall(r"[a-zA-Z0-9\u0600-\u06FF]{3,}", query.lower()) if w not in stop]
+    scored = []
+    for p in vault.rglob("*.md"):
+        if ".obsidian" in p.parts or p.name == "MEMORY_INDEX.md":
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        score = 40 if p.name == "00-Profile.md" else (35 if p.name == "01-Preferences.md" else 0)
+        low_name, low_body = p.stem.lower(), raw.lower()
+        for tok in tokens:
+            if tok in low_name:
+                score += 25
+            if tok in low_body:
+                score += 10
+        if score > 0:
+            scored.append((score, p.stem.replace("-", " "), raw[:520]))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top = scored[:limit]
+    if not top:
+        return "", []
+    titles = [t[1] for t in top]
+    block = "\n--- LONG-TERM OBSIDIAN MEMORY VAULT (~/VetraMemory) ---\n" + "\n".join(
+        f"### [[{title}]]\n{body}\n" for _, title, body in top
+    ) + "--- END MEMORY VAULT ---\n"
+    return block, titles
+
+
+def log_daily_memory(user_text: str, reply: str, model_tag: str) -> None:
+    vault = ensure_memory_vault()
+    today = datetime.now().strftime("%Y-%m-%d")
+    now_t = datetime.now().strftime("%H:%M")
+    dp = vault / "Daily" / f"{today}.md"
+    if not dp.exists():
+        dp.write_text(
+            f"---\ntitle: \"Daily Log {today}\"\ncategory: Daily\ntags: [daily, jarvis]\nupdated: {today}\n---\n\n# Daily Engineering Log · {today}\n\n",
+            encoding="utf-8",
+        )
+    q = user_text.replace("\n", " ")[:140]
+    s = reply.replace("\n", " ")[:220]
+    dp.write_text(dp.read_text(encoding="utf-8") + f"- **{now_t}** `[Jarvis · {model_tag}]` **Q:** {q} → {s}\n", encoding="utf-8")
 
 VOICES = {
     "ryan": ("en-GB-RyanNeural", "Jarvis British (Ryan · Crisp & Warm)"),
@@ -364,8 +473,10 @@ async def speak_streaming(
                 pass
 
     try:
+        publish_live_state("speaking", 0.55)
         await asyncio.gather(producer(), consumer())
     finally:
+        publish_live_state("idle", 0.0)
         shutil.rmtree(tmp_dir, ignore_errors=True)
         try:
             SPEAK_PID_FILE.unlink(missing_ok=True)
@@ -575,6 +686,8 @@ def record_voice_vad(
                 break
             frames.append(chunk)
             rms = _pcm_rms(chunk)
+            # Stream live normalized mic level (0.0..1.0) to the 60 FPS Jarvis Arc-Reactor HUD!
+            publish_live_state("listening", min(1.0, rms / 3200.0))
 
             # Calibrate ambient noise floor over the first 0.3s
             if len(ambient_samples) < 3:
@@ -941,6 +1054,19 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
             )
             return {"tool": tool, "target": f"{prov}:{mod}", "ok": True, "output": ans[:3000]}
 
+        if tool == "remember":
+            cat = str(args.get("category", "Knowledge"))
+            title = str(args.get("title", "Saved Note"))
+            fact = str(args.get("fact", args.get("content", "")))
+            tags = args.get("tags") if isinstance(args.get("tags"), list) else []
+            rel = remember_fact(cat, title, fact, tags)
+            return {"tool": tool, "target": f"[[{title}]] ({cat})", "ok": True, "output": f"Saved to Obsidian Vault ~/VetraMemory/{rel}"}
+
+        if tool == "recall_memory":
+            q = str(args.get("query", ""))
+            block, titles = recall_memory_context(q, limit=5)
+            return {"tool": tool, "target": f"{len(titles)} note(s)", "ok": True, "output": block or "No matching memories found."}
+
         return {"tool": tool, "target": "", "ok": False, "output": f"Unknown tool: {tool}"}
     except Exception as e:
         return {"tool": tool, "target": str(args), "ok": False, "output": str(e)}
@@ -989,10 +1115,14 @@ Available tools:
 - open_app: {{"app": "vscode|antigravity|chromium|terminal|files|ai studio|claude|zed"}}
 - system_control: {{"action": "brightness|volume|focus", "value": "70"}}
 - delegate_model: {{"provider": "anthropic|gemini|openai|openrouter|claude-cli|gemini-cli|codex-cli|ollama|auto", "prompt": "..."}}
+- remember: {{"category": "Profile|Preferences|Projects|People|Knowledge", "title": "Short Title", "fact": "Permanent fact to save in Obsidian ~/VetraMemory"}}
+- recall_memory: {{"query": "search keywords"}}
 
 Rules:
 1. When asked to build something, ACTUALLY create the files, start the dev server if it's a web app, and open it in Chromium — don't just explain how.
-2. When you are finished with tool calls, give a crisp, natural 1-3 sentence spoken summary (no markdown clutter) so EdgeTTS reads it smoothly.
+2. When the user tells you something personal, a preference, or a project detail to remember, ALWAYS call the `remember` tool so it persists in their Obsidian Memory Vault (`~/VetraMemory`).
+3. When you are finished with tool calls, give a crisp, natural 1-3 sentence spoken summary (no markdown clutter) so EdgeTTS reads it smoothly.
+{memory_block}
 """
 
 
@@ -1036,10 +1166,13 @@ def run_jarvis_turn(
         except Exception:
             swarm_plan = ""
 
+    memory_block, recalled_titles = recall_memory_context(user_text, limit=5)
     sys_prompt = JARVIS_SYSTEM_PROMPT.format(
         workspace=workspace,
         providers=", ".join(available_list) or "ollama(local)",
+        memory_block=memory_block,
     )
+    publish_live_state("thinking", 0.45, model=f"{prov}:{model}", memories=recalled_titles)
 
     recent_ctx = "\n".join(
         f"{m['role'].upper()}: {m['content'][:400]}" for m in history[-6:]
@@ -1093,6 +1226,7 @@ def run_jarvis_turn(
         ok_n = sum(1 for t in tools_ran if t["ok"])
         final_reply = f"Done. Executed {ok_n} of {len(tools_ran)} actions in your workspace."
 
+    log_daily_memory(user_text, final_reply, f"{prov}:{model}")
     return final_reply, tools_ran, f"{prov}:{model}"
 
 

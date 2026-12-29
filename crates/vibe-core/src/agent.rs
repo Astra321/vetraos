@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::harness::{call_harness_text, load_harness_config, pick_best_advisor, ProviderKind};
+use crate::memory::{build_memory_context, log_daily_interaction, recall_for_prompt, remember};
 use crate::vibe_home;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -874,6 +875,68 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
                 }
             }
         }
+        "remember" => {
+            let category = args
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Knowledge");
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Saved Note");
+            let fact = args
+                .get("fact")
+                .or_else(|| args.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match remember(category, title, fact, &tags) {
+                Ok(note) => ToolExecution {
+                    tool: "remember".into(),
+                    target: format!("[[{}]] ({})", note.title, note.category),
+                    ok: true,
+                    output: format!("Saved to Obsidian Memory Vault: {}", note.rel_path),
+                },
+                Err(e) => ToolExecution {
+                    tool: "remember".into(),
+                    target: title.into(),
+                    ok: false,
+                    output: e,
+                },
+            }
+        }
+        "recall_memory" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let notes = recall_for_prompt(query, 5);
+            if notes.is_empty() {
+                ToolExecution {
+                    tool: "recall_memory".into(),
+                    target: query.into(),
+                    ok: true,
+                    output: "No matching memories found in ~/VetraMemory.".into(),
+                }
+            } else {
+                let text = notes
+                    .iter()
+                    .map(|n| format!("[[{}]] ({}): {}", n.title, n.category, truncate_str(&n.content, 300)))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                ToolExecution {
+                    tool: "recall_memory".into(),
+                    target: format!("{} note(s)", notes.len()),
+                    ok: true,
+                    output: text,
+                }
+            }
+        }
         other => ToolExecution {
             tool: other.into(),
             target: "".into(),
@@ -1040,6 +1103,36 @@ fn ollama_tools_schema() -> Value {
                         "prompt": { "type": "string", "description": "Clear engineering prompt for the specialist model" }
                     },
                     "required": ["prompt"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "remember",
+                "description": "Save a permanent long-term memory note into the user's Obsidian Memory Vault (~/VetraMemory/) with wikilinks and tags.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "category": { "type": "string", "description": "Profile | Preferences | Projects | People | Knowledge" },
+                        "title": { "type": "string", "description": "Short note title (becomes an Obsidian [[wikilink]])" },
+                        "fact": { "type": "string", "description": "The fact, preference, decision, or technical detail to remember permanently" }
+                    },
+                    "required": ["category", "title", "fact"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "recall_memory",
+                "description": "Search the user's Obsidian long-term Memory Vault (~/VetraMemory/) for past facts, preferences, or project notes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" }
+                    },
+                    "required": ["query"]
                 }
             }
         }
@@ -1298,13 +1391,14 @@ pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSessi
         "Direct workspace mode: write_file and edit_file modify workspace files directly."
     };
     let ui_vault_hint = "Offline React Bits / Shadcn UI components are baked into /usr/share/vibeos/ui-vault/components.json if the user asks for UI components.";
+    let (memory_ctx, _recalled_titles) = build_memory_context(&user_prompt);
 
     let cfg = load_harness_config();
 
     match session.mode {
         AgentMode::Chat => {
             let sys = format!(
-                "You are Vetra AI on VetraOS 2.0 (workspace: {}). {ui_vault_hint} Answer concisely and accurately.",
+                "You are Vetra AI on VetraOS 2.2 (workspace: {}). {ui_vault_hint} Answer concisely and accurately.{memory_ctx}",
                 session.workspace
             );
             if active_provider == ProviderKind::Ollama {
@@ -1346,8 +1440,8 @@ pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSessi
         }
         AgentMode::Agentic => {
             let sys = format!(
-                "You are Vetra AI Agent running on VetraOS 2.0 with real filesystem and shell tools. Active workspace: {}. {staging_note} {ui_vault_hint} \
-                 ACTUALLY CALL THE TOOLS (write_file, edit_file, list_files, read_file, run_command, start_server, stop_server, open_url) instead of just printing code blocks.",
+                "You are Vetra AI Agent running on VetraOS 2.2 with real filesystem, shell, multi-model, and Obsidian Memory Vault tools. Active workspace: {}. {staging_note} {ui_vault_hint} \
+                 ACTUALLY CALL THE TOOLS (write_file, edit_file, list_files, read_file, run_command, start_server, stop_server, open_url, open_app, delegate_model, remember, recall_memory) instead of just printing code blocks.{memory_ctx}",
                 session.workspace
             );
             if active_provider == ProviderKind::Ollama {
@@ -1402,7 +1496,7 @@ pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSessi
             let (adv_prov, adv_model) = pick_best_advisor(&cfg, &model);
             let ws_listing = execute_agent_tool(&session.workspace, false, "list_files", &json!({"path": "."})).output;
             let advisor_sys = format!(
-                "You are the Senior Architect Advisor in Vetra AI Harness (workspace: {}). {ui_vault_hint}\n\
+                "You are the Senior Architect Advisor in Vetra AI Harness (workspace: {}). {ui_vault_hint}{memory_ctx}\n\
                  Give a concise, concrete numbered implementation plan (exact filenames, key code structure, commands, and ports) for a fast local coding executor to implement cleanly.",
                 session.workspace
             );
@@ -1463,7 +1557,7 @@ pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSessi
 
             // Agent 1: Architect
             let arch_sys = format!(
-                "You are Agent 1 (ARCHITECT) in a 3-agent coding swarm on VetraOS 2.0 (workspace: {}). {ui_vault_hint}\n\
+                "You are Agent 1 (ARCHITECT) in a 3-agent coding swarm on VetraOS 2.2 (workspace: {}). {ui_vault_hint}{memory_ctx}\n\
                  Produce a tight file-by-file spec (max 10 bullet points) with exact file names, logic, and verification command.",
                 session.workspace
             );
@@ -1536,5 +1630,12 @@ pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSessi
 
     session.updated_at = Local::now().format("%b %d · %H:%M").to_string();
     let _ = save_session(&session);
+    if let Some(last_reply) = session.messages.iter().rev().find(|m| m.role != "user") {
+        let mtag = last_reply
+            .model
+            .as_deref()
+            .unwrap_or(&session.model);
+        log_daily_interaction("AI Studio", &user_prompt, &last_reply.content, mtag);
+    }
     session
 }

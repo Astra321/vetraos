@@ -215,6 +215,56 @@ pub fn stop_speaking() {
         .spawn();
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JarvisLiveState {
+    #[serde(default)]
+    pub mode: String, // "idle" | "listening" | "thinking" | "building" | "speaking"
+    #[serde(default)]
+    pub level: f32, // 0.0..1.0 real-time mic/speech energy
+    #[serde(default)]
+    pub heard: String,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub active_tool: String,
+    #[serde(default)]
+    pub memories: Vec<String>,
+}
+
+pub const JARVIS_STATE_FILE: &str = "/tmp/vetra-jarvis-state.json";
+
+pub fn read_jarvis_live_state() -> JarvisLiveState {
+    fs::read_to_string(JARVIS_STATE_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str::<JarvisLiveState>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_jarvis_live_state(state: &JarvisLiveState) {
+    if let Ok(raw) = serde_json::to_string(state) {
+        let _ = fs::write(JARVIS_STATE_FILE, raw);
+    }
+}
+
+pub fn launch_jarvis_hud(hands_free: bool) {
+    let bin = if PathBuf::from("/usr/local/bin/vetra-jarvis-hud").exists() {
+        "/usr/local/bin/vetra-jarvis-hud"
+    } else {
+        "vetra-jarvis-hud"
+    };
+    let mut cmd = Command::new(bin);
+    if hands_free {
+        cmd.arg("--hands-free");
+    }
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 pub fn launch_jarvis_terminal(workspace: &str, hands_free: bool) {
     let mut cmd = Command::new("alacritty");
     cmd.args([

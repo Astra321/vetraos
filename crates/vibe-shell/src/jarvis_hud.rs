@@ -1,0 +1,561 @@
+mod jarvis_orb;
+mod theme;
+
+use iced::widget::{
+    button, column, container, horizontal_space, row, scrollable, text, text_input, Space,
+};
+use iced::{window, Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
+use jarvis_orb::{JarvisOrb, OrbMode};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+use theme::{
+    badge_chip_style, bento_card_style, danger_close_style, glass_input_style, pill_button_style,
+    slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD, ACCENT_SKY, ACCENT_VIOLET, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use vibe_core::agent::{
+    default_workspace, load_all_sessions, new_session, run_chat_turn, AgentMode, ChatSession,
+};
+use vibe_core::jarvis::{
+    check_microphone, fix_microphone, listen_once, load_jarvis_config, read_jarvis_live_state,
+    speak_async, stop_speaking, write_jarvis_live_state, JarvisConfig, JarvisLiveState,
+    ListenResult, MicStatus,
+};
+use vibe_core::memory::{
+    build_memory_context, ensure_vault, open_vault_in_obsidian, remember, vault_stats, VaultStats,
+};
+
+fn main() -> iced::Result {
+    let hands_free = std::env::args().any(|a| a == "--hands-free");
+    let settings = window::Settings {
+        size: iced::Size::new(470.0, 620.0),
+        min_size: Some(iced::Size::new(400.0, 520.0)),
+        position: window::Position::Centered,
+        decorations: true,
+        resizable: true,
+        ..window::Settings::default()
+    };
+
+    iced::application(
+        "Vetra J.A.R.V.I.S. · Neural Voice & Obsidian Memory HUD",
+        JarvisHud::update,
+        JarvisHud::view,
+    )
+    .theme(|_| Theme::Dark)
+    .subscription(JarvisHud::subscription)
+    .window(settings)
+    .run_with(move || JarvisHud::new(hands_free))
+}
+
+fn spawn_bg<T, F>(f: F) -> Task<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx.await.expect("background task dropped")
+        },
+        |val| val,
+    )
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Tick,
+    LoadedInit(MicStatus, VaultStats),
+    StartListen,
+    ListenDone(ListenResult),
+    ToggleHandsFree,
+    ToggleSwarm,
+    InputChanged(String),
+    SubmitPrompt,
+    TurnDone(ChatSession, Vec<String>, VaultStats),
+    StopSpeech,
+    FixMic,
+    MicUpdated(MicStatus),
+    QuickRememberChanged(String),
+    SaveQuickMemory,
+    OpenObsidianVault,
+    OpenAiStudio,
+}
+
+struct JarvisHud {
+    phase: f32,
+    orb_mode: OrbMode,
+    audio_level: f32,
+    hands_free: bool,
+    swarm_mode: bool,
+    jarvis_cfg: JarvisConfig,
+    mic: MicStatus,
+    vault: VaultStats,
+    session: ChatSession,
+    recalled_memories: Vec<String>,
+    last_heard: String,
+    last_reply: String,
+    status_line: String,
+    input: String,
+    quick_mem: String,
+    busy: bool,
+}
+
+impl JarvisHud {
+    fn new(hands_free: bool) -> (Self, Task<Message>) {
+        let _ = ensure_vault();
+        let jarvis_cfg = load_jarvis_config();
+        let mut sessions = load_all_sessions();
+        let session = if let Some(existing) = sessions.drain(..).find(|s| s.title.starts_with("Jarvis")) {
+            existing
+        } else {
+            let mut s = new_session(
+                "qwen2.5-coder:3b".into(),
+                AgentMode::Agentic,
+                Some(default_workspace()),
+            );
+            s.title = "Jarvis · Live Voice Session".into();
+            s
+        };
+
+        let hud = Self {
+            phase: 0.0,
+            orb_mode: OrbMode::Idle,
+            audio_level: 0.12,
+            hands_free,
+            swarm_mode: false,
+            jarvis_cfg,
+            mic: MicStatus::default(),
+            vault: VaultStats::default(),
+            session,
+            recalled_memories: Vec::new(),
+            last_heard: String::new(),
+            last_reply: "Vetra J.A.R.V.I.S. standing by. Click Speak, type a command, or turn on Hands-Free mode.".into(),
+            status_line: "Initializing PipeWire Mic & Obsidian Memory Vault...".into(),
+            input: String::new(),
+            quick_mem: String::new(),
+            busy: false,
+        };
+
+        let init = spawn_bg(|| Message::LoadedInit(check_microphone(), vault_stats()));
+        (hud, init)
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        // ~33 FPS smooth animation tick (zero heavy CPU, silky glass motion)
+        iced::time::every(Duration::from_millis(30)).map(|_| Message::Tick)
+    }
+
+    fn dispatch_prompt(&mut self, prompt: String) -> Task<Message> {
+        let clean = prompt.trim().to_string();
+        if clean.is_empty() || self.busy {
+            return Task::none();
+        }
+        self.busy = true;
+        self.last_heard = clean.clone();
+        self.orb_mode = if self.swarm_mode {
+            OrbMode::Building
+        } else {
+            OrbMode::Thinking
+        };
+        let (_ctx, recalled) = build_memory_context(&clean);
+        self.recalled_memories = recalled.clone();
+        self.status_line = format!(
+            "{} · {} memory note(s) recalled",
+            if self.swarm_mode {
+                "3-Agent Swarm building"
+            } else {
+                "Orchestrating AI Harness & Tools"
+            },
+            recalled.len()
+        );
+
+        let mut sess = self.session.clone();
+        sess.mode = if self.swarm_mode {
+            AgentMode::MultiAgent
+        } else {
+            AgentMode::Agentic
+        };
+        write_jarvis_live_state(&JarvisLiveState {
+            mode: if self.swarm_mode { "building" } else { "thinking" }.into(),
+            level: 0.45,
+            heard: clean.clone(),
+            reply: String::new(),
+            model: sess.model.clone(),
+            active_tool: String::new(),
+            memories: recalled.clone(),
+        });
+
+        spawn_bg(move || {
+            let updated = run_chat_turn(sess, clean);
+            Message::TurnDone(updated, recalled, vault_stats())
+        })
+    }
+
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Tick => {
+                self.phase = (self.phase + 0.045) % 628.0;
+                // Poll real-time mic RMS amplitude from /tmp/vetra-jarvis-state.json while listening!
+                if self.orb_mode == OrbMode::Listening || self.orb_mode == OrbMode::Speaking {
+                    let live = read_jarvis_live_state();
+                    if live.level > 0.01 {
+                        self.audio_level = self.audio_level * 0.55 + live.level * 0.45;
+                    } else if self.orb_mode == OrbMode::Speaking {
+                        self.audio_level = 0.32 + 0.28 * (self.phase * 5.0).sin().abs();
+                    }
+                } else {
+                    self.audio_level = self.audio_level * 0.85 + 0.10 * 0.15;
+                }
+            }
+            Message::LoadedInit(mic, vault) => {
+                self.mic = mic;
+                self.vault = vault;
+                self.status_line = format!(
+                    "Mic: {} · Vault: {} notes in ~/VetraMemory",
+                    if self.mic.ready { "LIVE" } else { "Check" },
+                    self.vault.total_notes
+                );
+                if self.hands_free {
+                    return self.update(Message::StartListen);
+                }
+            }
+            Message::StartListen => {
+                if self.busy {
+                    return Task::none();
+                }
+                stop_speaking();
+                self.busy = true;
+                self.orb_mode = OrbMode::Listening;
+                self.status_line = "Listening on PipeWire Mic... speak naturally (auto-stops on pause)".into();
+                write_jarvis_live_state(&JarvisLiveState {
+                    mode: "listening".into(),
+                    level: 0.25,
+                    ..Default::default()
+                });
+                return spawn_bg(|| Message::ListenDone(listen_once()));
+            }
+            Message::ListenDone(res) => {
+                self.busy = false;
+                if res.ok && !res.text.trim().is_empty() {
+                    let heard = res.text.trim().to_string();
+                    if heard.to_lowercase().contains("stop listening")
+                        || heard.to_lowercase() == "cancel"
+                    {
+                        self.hands_free = false;
+                        self.orb_mode = OrbMode::Idle;
+                        self.status_line = "Hands-free paused.".into();
+                        return Task::none();
+                    }
+                    return self.dispatch_prompt(heard);
+                } else {
+                    self.orb_mode = OrbMode::Idle;
+                    self.status_line = if res.error.is_empty() {
+                        "No voice heard — click Fix Mic if needed.".into()
+                    } else {
+                        res.error
+                    };
+                    if self.hands_free {
+                        return self.update(Message::StartListen);
+                    }
+                }
+            }
+            Message::ToggleHandsFree => {
+                self.hands_free = !self.hands_free;
+                if self.hands_free && !self.busy {
+                    return self.update(Message::StartListen);
+                } else if !self.hands_free {
+                    self.status_line = "Hands-Free OFF · Push-to-Talk ready".into();
+                }
+            }
+            Message::ToggleSwarm => {
+                self.swarm_mode = !self.swarm_mode;
+                self.status_line = if self.swarm_mode {
+                    "3-Agent Swarm ON (Architect -> Builder -> Reviewer)".into()
+                } else {
+                    "Fast Agentic Mode ON (All Tools + Memory)".into()
+                };
+            }
+            Message::InputChanged(v) => self.input = v,
+            Message::SubmitPrompt => {
+                let text = std::mem::take(&mut self.input);
+                return self.dispatch_prompt(text);
+            }
+            Message::TurnDone(updated, recalled, vault) => {
+                self.busy = false;
+                self.vault = vault;
+                self.recalled_memories = recalled;
+                let reply = updated
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role != "user")
+                    .map(|m| m.content.clone())
+                    .unwrap_or_else(|| "Done.".into());
+                let tools_n: usize = updated
+                    .messages
+                    .last()
+                    .map(|m| m.tools_used.len())
+                    .unwrap_or(0);
+                self.session = updated;
+                self.last_reply = reply.clone();
+                self.orb_mode = OrbMode::Speaking;
+                self.status_line = format!(
+                    "Speaking via {} · {} tool(s) · {} memories",
+                    self.jarvis_cfg.voice, tools_n, self.vault.total_notes
+                );
+                speak_async(&reply, &self.jarvis_cfg.voice, &self.jarvis_cfg.rate);
+            }
+            Message::StopSpeech => {
+                stop_speaking();
+                self.hands_free = false;
+                self.orb_mode = OrbMode::Idle;
+                self.status_line = "Speech muted · Standing by".into();
+            }
+            Message::FixMic => {
+                self.status_line = "Auto-fixing PipeWire microphone gain & mute...".into();
+                return spawn_bg(|| Message::MicUpdated(fix_microphone()));
+            }
+            Message::MicUpdated(mic) => {
+                self.status_line = format!("Mic: {}", mic.detail);
+                self.mic = mic;
+            }
+            Message::QuickRememberChanged(v) => self.quick_mem = v,
+            Message::SaveQuickMemory => {
+                let fact = self.quick_mem.trim().to_string();
+                if !fact.is_empty() {
+                    let title: String = fact.split_whitespace().take(4).collect::<Vec<_>>().join(" ");
+                    match remember("Knowledge", &title, &fact, &["jarvis".into()]) {
+                        Ok(note) => {
+                            self.quick_mem.clear();
+                            self.vault = vault_stats();
+                            self.status_line = format!("Saved to Obsidian Vault: [[{}]]", note.title);
+                        }
+                        Err(e) => self.status_line = format!("Memory save error: {e}"),
+                    }
+                }
+            }
+            Message::OpenObsidianVault => {
+                self.status_line = open_vault_in_obsidian();
+            }
+            Message::OpenAiStudio => {
+                let _ = Command::new("/usr/local/bin/vetra-ai-studio")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let mode_col = self.orb_mode.accent();
+
+        let top_bar = row![
+            column![
+                text("Vetra J.A.R.V.I.S.").size(15).color(TEXT_PRIMARY),
+                text(format!(
+                    "{} · {} Vault Notes",
+                    self.orb_mode.label(),
+                    self.vault.total_notes
+                ))
+                .size(10)
+                .color(mode_col),
+            ]
+            .spacing(1),
+            horizontal_space(),
+            button(text("Vault").size(10))
+                .padding([5, 9])
+                .style(|t, s| pill_button_style(t, s, false))
+                .on_press(Message::OpenObsidianVault),
+            button(text("AI Studio").size(10))
+                .padding([5, 9])
+                .style(|t, s| pill_button_style(t, s, false))
+                .on_press(Message::OpenAiStudio),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        // 60 FPS GPU Holographic Arc-Reactor Orb
+        let orb_stage = container(
+            column![
+                JarvisOrb::view(self.phase, self.audio_level, self.orb_mode, 210.0),
+                text(&self.status_line).size(10).color(TEXT_SECONDARY),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([8, 10])
+        .center_x(Length::Fill)
+        .style(bento_card_style);
+
+        // Action Controls Row
+        let controls = row![
+            button(
+                container(
+                    text(if self.orb_mode == OrbMode::Listening {
+                        "Listening..."
+                    } else {
+                        "Speak"
+                    })
+                    .size(12)
+                )
+                .center_x(Length::Fill),
+            )
+            .width(Length::FillPortion(2))
+            .padding([9, 10])
+            .style(|t, s| pill_button_style(t, s, true))
+            .on_press(Message::StartListen),
+            button(
+                container(
+                    text(if self.hands_free {
+                        "Hands-Free: ON"
+                    } else {
+                        "Hands-Free"
+                    })
+                    .size(10)
+                )
+                .center_x(Length::Fill),
+            )
+            .width(Length::FillPortion(2))
+            .padding([9, 8])
+            .style(|t, s| pill_button_style(t, s, self.hands_free))
+            .on_press(Message::ToggleHandsFree),
+            button(
+                container(
+                    text(if self.swarm_mode { "Swarm: ON" } else { "Swarm" })
+                        .size(10)
+                        .color(if self.swarm_mode { ACCENT_AMBER } else { TEXT_SECONDARY })
+                )
+                .center_x(Length::Fill),
+            )
+            .width(Length::FillPortion(1))
+            .padding([9, 6])
+            .style(|t, s| pill_button_style(t, s, self.swarm_mode))
+            .on_press(Message::ToggleSwarm),
+            button(text("Mute").size(10))
+                .padding([9, 9])
+                .style(danger_close_style)
+                .on_press(Message::StopSpeech),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        // Recalled Obsidian Memory Chips
+        let mut mem_row = row![text("Memory:").size(10).color(ACCENT_VIOLET)].spacing(5);
+        if self.recalled_memories.is_empty() {
+            mem_row = mem_row.push(
+                text("~/VetraMemory ready (Obsidian Vault)")
+                    .size(10)
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            for title in self.recalled_memories.iter().take(3) {
+                mem_row = mem_row.push(
+                    container(text(format!("[[{title}]]")).size(9).color(ACCENT_SKY))
+                        .padding([2, 7])
+                        .style(badge_chip_style),
+                );
+            }
+        }
+
+        // Transcript & Reply Card
+        let mut transcript = column![].spacing(6);
+        if !self.last_heard.is_empty() {
+            transcript = transcript.push(
+                text(format!("You: {}", self.last_heard))
+                    .size(11)
+                    .color(ACCENT_SKY),
+            );
+        }
+        transcript = transcript.push(
+            text(&self.last_reply)
+                .size(12)
+                .color(TEXT_PRIMARY),
+        );
+
+        let transcript_card = container(
+            scrollable(transcript)
+                .style(slim_scroll_style)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(10)
+        .style(bento_card_style);
+
+        // Quick Remember to Obsidian Vault Bar
+        let mem_input = row![
+            text_input("Remember permanently in ~/VetraMemory...", &self.quick_mem)
+                .on_input(Message::QuickRememberChanged)
+                .on_submit(Message::SaveQuickMemory)
+                .style(glass_input_style)
+                .padding([7, 10])
+                .size(11),
+            button(text("+ Remember").size(10))
+                .padding([7, 10])
+                .style(|t, s| pill_button_style(t, s, false))
+                .on_press(Message::SaveQuickMemory),
+            button(text(if self.mic.ready { "Mic OK" } else { "Fix Mic" }).size(10).color(
+                if self.mic.ready {
+                    ACCENT_EMERALD
+                } else {
+                    ACCENT_AMBER
+                }
+            ))
+            .padding([7, 9])
+            .style(|t, s| pill_button_style(t, s, !self.mic.ready))
+            .on_press(Message::FixMic),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        // Command Input Bar
+        let cmd_bar = row![
+            text_input("Type or speak any build command...", &self.input)
+                .on_input(Message::InputChanged)
+                .on_submit(Message::SubmitPrompt)
+                .style(glass_input_style)
+                .padding([9, 11])
+                .size(12),
+            button(text(if self.busy { "..." } else { "Run" }).size(11))
+                .padding([9, 14])
+                .style(|t, s| pill_button_style(t, s, !self.busy))
+                .on_press(Message::SubmitPrompt),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        container(
+            column![
+                top_bar,
+                orb_stage,
+                controls,
+                mem_row.align_y(Alignment::Center),
+                transcript_card,
+                mem_input,
+                cmd_bar,
+                Space::with_height(2),
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(12)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.020, 0.028, 0.050))),
+            border: Border {
+                color: Color::from_rgba(0.45, 0.78, 1.0, 0.16),
+                width: 1.0,
+                radius: 14.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+}

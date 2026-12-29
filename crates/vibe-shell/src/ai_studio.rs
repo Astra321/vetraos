@@ -1,11 +1,14 @@
+mod jarvis_orb;
 mod theme;
 
 use iced::widget::{
     button, column, container, horizontal_space, row, scrollable, text, text_input, Space,
 };
-use iced::{window, Alignment, Background, Border, Color, Element, Length, Task, Theme};
+use iced::{window, Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
+use jarvis_orb::{JarvisOrb, OrbMode};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::Duration;
 use theme::{
     badge_chip_style, bento_card_style, danger_close_style, glass_input_style, pill_button_style,
     segmented_item_style, segmented_tray_style, slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD,
@@ -23,9 +26,13 @@ use vibe_core::harness::{
     HarnessModelOption,
 };
 use vibe_core::jarvis::{
-    check_microphone, fix_microphone, launch_jarvis_terminal, listen_once, load_jarvis_config,
-    save_jarvis_config, speak_async, stop_speaking, JarvisConfig, ListenResult, MicStatus,
-    VOICE_PRESETS,
+    check_microphone, fix_microphone, launch_jarvis_hud, launch_jarvis_terminal, listen_once,
+    load_jarvis_config, read_jarvis_live_state, save_jarvis_config, speak_async, stop_speaking,
+    JarvisConfig, ListenResult, MicStatus, VOICE_PRESETS,
+};
+use vibe_core::memory::{
+    delete_memory, ensure_vault, list_memories, open_vault_in_obsidian, remember, vault_stats,
+    MemoryNote, VaultStats,
 };
 
 fn main() -> iced::Result {
@@ -39,11 +46,12 @@ fn main() -> iced::Result {
     };
 
     iced::application(
-        "Vetra AI Studio · Multi-Model Harness & Agentic Swarm",
+        "Vetra AI Studio · Multi-Model Harness, J.A.R.V.I.S. & Obsidian Memory",
         AiStudio::update,
         AiStudio::view,
     )
     .theme(|_| Theme::Dark)
+    .subscription(AiStudio::subscription)
     .window(settings)
     .run_with(AiStudio::new)
 }
@@ -82,6 +90,8 @@ enum Message {
     RefreshEnv,
     ToggleHarnessView,
     ToggleJarvisView,
+    ToggleMemoryView,
+    OrbTick,
     NewSession,
     SelectSession(String),
     DeleteSession(String),
@@ -113,6 +123,16 @@ enum Message {
     FixMic,
     MicStatusUpdated(MicStatus),
     LaunchJarvisTerminal(bool), // hands_free
+    LaunchJarvisHud(bool),      // hands_free
+    // Obsidian Memory Vault
+    MemoryCategoryChanged(String),
+    MemorySearchChanged(String),
+    MemoryTitleChanged(String),
+    MemoryFactChanged(String),
+    MemoryNewCategoryChanged(String),
+    SaveMemoryNote,
+    DeleteMemoryNote(String),
+    OpenObsidianVault,
     // Harness account fields
     AnthropicKeyChanged(String),
     AnthropicModelChanged(String),
@@ -137,9 +157,20 @@ struct AiStudio {
     harness_models: Vec<HarnessModelOption>,
     show_harness: bool,
     show_jarvis: bool,
+    show_memory: bool,
     jarvis: JarvisConfig,
     mic_status: MicStatus,
     listening: bool,
+    orb_phase: f32,
+    orb_level: f32,
+    // Obsidian Memory Vault state
+    vault_stats: VaultStats,
+    memories: Vec<MemoryNote>,
+    mem_cat_filter: String,
+    mem_search: String,
+    mem_new_cat: String,
+    mem_new_title: String,
+    mem_new_fact: String,
     ai_radar: AiRadarSnapshot,
     servers: Vec<RunningServer>,
     staged_files: Vec<StagedFile>,
@@ -150,8 +181,11 @@ struct AiStudio {
 
 impl AiStudio {
     fn new() -> (Self, Task<Message>) {
+        let _ = ensure_vault();
         let harness = load_harness_config();
         let jarvis = load_jarvis_config();
+        let vault_stats = vault_stats();
+        let memories = list_memories(None);
         let mut sessions = load_all_sessions();
         if sessions.is_empty() {
             let s = new_session(
@@ -173,15 +207,25 @@ impl AiStudio {
             harness_models,
             show_harness: false,
             show_jarvis: false,
+            show_memory: false,
             jarvis,
             mic_status: MicStatus::default(),
             listening: false,
+            orb_phase: 0.0,
+            orb_level: 0.14,
+            vault_stats,
+            memories,
+            mem_cat_filter: "All".into(),
+            mem_search: String::new(),
+            mem_new_cat: "Knowledge".into(),
+            mem_new_title: String::new(),
+            mem_new_fact: String::new(),
             ai_radar: AiRadarSnapshot::default(),
             servers: list_running_servers(),
             staged_files: staged,
             input: String::new(),
             busy: false,
-            status_note: "Scanning Ollama, AI Harness & Jarvis Mic...".into(),
+            status_note: "Scanning Ollama, AI Harness, Jarvis Mic & Obsidian Memory Vault...".into(),
         };
 
         let init = spawn_bg(move || {
@@ -193,6 +237,14 @@ impl AiStudio {
             )
         });
         (state, init)
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        if self.show_jarvis || self.listening || self.busy {
+            iced::time::every(Duration::from_millis(33)).map(|_| Message::OrbTick)
+        } else {
+            Subscription::none()
+        }
     }
 
     fn active_session(&self) -> Option<&ChatSession> {
@@ -286,12 +338,32 @@ impl AiStudio {
                 self.show_harness = !self.show_harness;
                 if self.show_harness {
                     self.show_jarvis = false;
+                    self.show_memory = false;
                 }
             }
             Message::ToggleJarvisView => {
                 self.show_jarvis = !self.show_jarvis;
                 if self.show_jarvis {
                     self.show_harness = false;
+                    self.show_memory = false;
+                }
+            }
+            Message::ToggleMemoryView => {
+                self.show_memory = !self.show_memory;
+                if self.show_memory {
+                    self.show_harness = false;
+                    self.show_jarvis = false;
+                    self.vault_stats = vault_stats();
+                    self.memories = list_memories(None);
+                }
+            }
+            Message::OrbTick => {
+                self.orb_phase = (self.orb_phase + 0.05) % 628.0;
+                let live = read_jarvis_live_state();
+                if live.level > 0.01 {
+                    self.orb_level = self.orb_level * 0.55 + live.level * 0.45;
+                } else {
+                    self.orb_level = self.orb_level * 0.85 + 0.14 * 0.15;
                 }
             }
             Message::NewSession => {
@@ -323,6 +395,7 @@ impl AiStudio {
                 self.sessions.insert(0, sess);
                 self.show_harness = false;
                 self.show_jarvis = false;
+                self.show_memory = false;
                 self.input.clear();
             }
             Message::SelectSession(id) => {
@@ -330,6 +403,7 @@ impl AiStudio {
                     self.active_id = id;
                     self.show_harness = false;
                     self.show_jarvis = false;
+                    self.show_memory = false;
                     if let Some(s) = self.active_session() {
                         self.staged_files = list_staged_files(&s.workspace);
                     }
@@ -360,6 +434,7 @@ impl AiStudio {
                 }
                 self.show_harness = false;
                 self.show_jarvis = false;
+                self.show_memory = false;
             }
             Message::ToggleStaging => {
                 if let Some(sess) = self.active_session_mut() {
@@ -421,6 +496,7 @@ impl AiStudio {
                 self.input = prompt;
                 self.show_harness = false;
                 self.show_jarvis = false;
+                self.show_memory = false;
                 return self.update(Message::SendPrompt);
             }
             Message::SendPrompt => {
@@ -435,6 +511,7 @@ impl AiStudio {
                 self.busy = true;
                 self.show_harness = false;
                 self.show_jarvis = false;
+                self.show_memory = false;
                 self.status_note = match sess.mode {
                     AgentMode::Chat => format!("Thinking with {}...", sess.model),
                     AgentMode::Agentic => format!("Agent ({}) executing tools...", sess.model),
@@ -491,6 +568,7 @@ impl AiStudio {
                 self.listening = true;
                 self.show_harness = false;
                 self.show_jarvis = false;
+                self.show_memory = false;
                 self.status_note = "Jarvis listening... speak your command (auto-stops when you pause)".into();
                 return spawn_bg(|| Message::VoiceListenDone(listen_once()));
             }
@@ -562,10 +640,54 @@ impl AiStudio {
                     .unwrap_or_else(default_workspace);
                 launch_jarvis_terminal(&ws, hands_free);
                 self.status_note = if hands_free {
-                    "Launched Hands-Free Jarvis ('Say Jarvis ...')".into()
+                    "Launched Hands-Free Jarvis Terminal ('Say Jarvis ...')".into()
                 } else {
-                    "Launched Push-to-Talk Jarvis Terminal (Win+J)".into()
+                    "Launched Push-to-Talk Jarvis Terminal".into()
                 };
+            }
+            Message::LaunchJarvisHud(hands_free) => {
+                launch_jarvis_hud(hands_free);
+                self.status_note = if hands_free {
+                    "Launched Floating Jarvis Arc-Reactor HUD (Hands-Free)".into()
+                } else {
+                    "Launched Floating Jarvis Arc-Reactor HUD (Win+J)".into()
+                };
+            }
+            Message::MemoryCategoryChanged(cat) => self.mem_cat_filter = cat,
+            Message::MemorySearchChanged(q) => self.mem_search = q,
+            Message::MemoryTitleChanged(t) => self.mem_new_title = t,
+            Message::MemoryFactChanged(f) => self.mem_new_fact = f,
+            Message::MemoryNewCategoryChanged(c) => self.mem_new_cat = c,
+            Message::SaveMemoryNote => {
+                let fact = self.mem_new_fact.trim().to_string();
+                if !fact.is_empty() {
+                    let title = if self.mem_new_title.trim().is_empty() {
+                        fact.split_whitespace().take(4).collect::<Vec<_>>().join(" ")
+                    } else {
+                        self.mem_new_title.trim().to_string()
+                    };
+                    match remember(&self.mem_new_cat, &title, &fact, &["vetra".into()]) {
+                        Ok(note) => {
+                            self.mem_new_title.clear();
+                            self.mem_new_fact.clear();
+                            self.vault_stats = vault_stats();
+                            self.memories = list_memories(None);
+                            self.status_note = format!("Saved [[{}]] to ~/VetraMemory/{}", note.title, note.rel_path);
+                        }
+                        Err(e) => self.status_note = format!("Memory save error: {e}"),
+                    }
+                }
+            }
+            Message::DeleteMemoryNote(rel) => match delete_memory(&rel) {
+                Ok(_) => {
+                    self.vault_stats = vault_stats();
+                    self.memories = list_memories(None);
+                    self.status_note = format!("Deleted {rel} from ~/VetraMemory");
+                }
+                Err(e) => self.status_note = e,
+            },
+            Message::OpenObsidianVault => {
+                self.status_note = open_vault_in_obsidian();
             }
             Message::PullModel(model) => {
                 let _ = Command::new("alacritty")
@@ -636,25 +758,29 @@ impl AiStudio {
         // ─── LEFT SIDEBAR ───
         let header = row![
             column![
-                text("Vetra AI Studio").size(15).color(TEXT_PRIMARY),
-                text("Harness · J.A.R.V.I.S.").size(10).color(ACCENT_SKY),
+                text("Vetra AI").size(14).color(TEXT_PRIMARY),
+                text("Harness · Jarvis").size(9).color(ACCENT_SKY),
             ]
             .spacing(1),
             horizontal_space(),
-            button(text(if self.show_jarvis { "Chat" } else { "Jarvis" }).size(10))
-                .padding([5, 7])
+            button(text(if self.show_jarvis { "Chat" } else { "Jarvis" }).size(9))
+                .padding([5, 6])
                 .style(|t, s| pill_button_style(t, s, self.show_jarvis))
                 .on_press(Message::ToggleJarvisView),
-            button(text(if self.show_harness { "Chat" } else { "Keys" }).size(10))
-                .padding([5, 7])
+            button(text(if self.show_memory { "Chat" } else { "Vault" }).size(9))
+                .padding([5, 6])
+                .style(|t, s| pill_button_style(t, s, self.show_memory))
+                .on_press(Message::ToggleMemoryView),
+            button(text(if self.show_harness { "Chat" } else { "Keys" }).size(9))
+                .padding([5, 6])
                 .style(|t, s| pill_button_style(t, s, self.show_harness))
                 .on_press(Message::ToggleHarnessView),
             button(text("+").size(11))
-                .padding([4, 8])
+                .padding([4, 7])
                 .style(|t, s| pill_button_style(t, s, true))
                 .on_press(Message::NewSession),
         ]
-        .spacing(4)
+        .spacing(3)
         .align_y(Alignment::Center);
 
         let mode_btn = |lbl: &'static str, m: AgentMode| {
@@ -904,6 +1030,8 @@ impl AiStudio {
             self.view_harness_accounts()
         } else if self.show_jarvis {
             self.view_jarvis_studio()
+        } else if self.show_memory {
+            self.view_memory_vault()
         } else {
             self.view_chat_pane(active)
         };
@@ -1194,36 +1322,51 @@ impl AiStudio {
             ACCENT_AMBER
         };
 
+        let orb_mode = if self.listening {
+            OrbMode::Listening
+        } else if self.busy {
+            OrbMode::Thinking
+        } else {
+            let live = read_jarvis_live_state();
+            OrbMode::from_str(&live.mode)
+        };
+
         let content = column![
             container(
-                column![
-                    row![
-                        column![
-                            text("Hands-Free Voice Command Mode (Win + J)").size(13).color(ACCENT_SKY),
-                            text("Speak naturally to build apps, run servers, open apps, or dispatch Claude, Gemini, OpenAI, and Local Ollama Swarm.")
-                                .size(11)
-                                .color(TEXT_SECONDARY),
+                row![
+                    JarvisOrb::view(self.orb_phase, self.orb_level, orb_mode, 150.0),
+                    column![
+                        text("J.A.R.V.I.S. Holographic Voice & Multi-Model Mode (Win + J)")
+                            .size(13)
+                            .color(ACCENT_SKY),
+                        text("Real-time 60 FPS Arc-Reactor visualization synced to PipeWire Mic, EdgeTTS neural voice, and your Obsidian Memory Vault (~/VetraMemory).")
+                            .size(11)
+                            .color(TEXT_SECONDARY),
+                        row![
+                            button(text("Open Floating Jarvis HUD").size(11))
+                                .padding([8, 14])
+                                .style(|t, s| pill_button_style(t, s, true))
+                                .on_press(Message::LaunchJarvisHud(false)),
+                            button(text("Hands-Free HUD").size(11))
+                                .padding([8, 12])
+                                .style(|t, s| pill_button_style(t, s, false))
+                                .on_press(Message::LaunchJarvisHud(true)),
+                            button(text("Speak in Chat").size(11))
+                                .padding([8, 12])
+                                .style(|t, s| pill_button_style(t, s, false))
+                                .on_press(Message::StartVoiceListen),
+                            button(text("Terminal CLI").size(11))
+                                .padding([8, 10])
+                                .style(|t, s| pill_button_style(t, s, false))
+                                .on_press(Message::LaunchJarvisTerminal(false)),
                         ]
-                        .spacing(3)
-                        .width(Length::Fill),
-                    ],
-                    row![
-                        button(text("Launch Hands-Free ('Hey Jarvis')").size(11))
-                            .padding([8, 14])
-                            .style(|t, s| pill_button_style(t, s, true))
-                            .on_press(Message::LaunchJarvisTerminal(true)),
-                        button(text("Launch Push-to-Talk Terminal").size(11))
-                            .padding([8, 14])
-                            .style(|t, s| pill_button_style(t, s, false))
-                            .on_press(Message::LaunchJarvisTerminal(false)),
-                        button(text("Speak Now in Chat").size(11))
-                            .padding([8, 14])
-                            .style(|t, s| pill_button_style(t, s, false))
-                            .on_press(Message::StartVoiceListen),
+                        .spacing(6),
                     ]
-                    .spacing(8),
+                    .spacing(8)
+                    .width(Length::Fill),
                 ]
-                .spacing(10),
+                .spacing(14)
+                .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding(14)
@@ -1328,6 +1471,194 @@ impl AiStudio {
             slim_scroll(content).height(Length::Fill),
         ]
         .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_memory_vault(&self) -> Element<'_, Message> {
+        let cat_pill = |lbl: &'static str| {
+            let on = self.mem_cat_filter.eq_ignore_ascii_case(lbl);
+            button(text(lbl).size(10))
+                .padding([4, 9])
+                .style(move |t, s| pill_button_style(t, s, on))
+                .on_press(Message::MemoryCategoryChanged(lbl.into()))
+        };
+        let new_cat_pill = |lbl: &'static str| {
+            let on = self.mem_new_cat.eq_ignore_ascii_case(lbl);
+            button(text(lbl).size(9))
+                .padding([4, 8])
+                .style(move |t, s| pill_button_style(t, s, on))
+                .on_press(Message::MemoryNewCategoryChanged(lbl.into()))
+        };
+
+        let q = self.mem_search.to_lowercase();
+        let mut notes_list = column![].spacing(8);
+        let mut shown = 0usize;
+        for note in &self.memories {
+            if !self.mem_cat_filter.eq_ignore_ascii_case("All")
+                && !note.category.eq_ignore_ascii_case(&self.mem_cat_filter)
+            {
+                continue;
+            }
+            if !q.is_empty()
+                && !note.title.to_lowercase().contains(&q)
+                && !note.content.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            shown += 1;
+            let cat_col = match note.category.as_str() {
+                "Profile" => ACCENT_SKY,
+                "Preferences" => ACCENT_VIOLET,
+                "Projects" => ACCENT_EMERALD,
+                "Daily" => ACCENT_AMBER,
+                _ => TEXT_SECONDARY,
+            };
+            let tags_str = note
+                .tags
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let protected = matches!(note.rel_path.as_str(), "00-Profile.md" | "01-Preferences.md");
+            let mut hdr = row![
+                text(format!("[[{}]]", note.title)).size(12).color(TEXT_PRIMARY),
+                container(text(&note.category).size(9).color(cat_col))
+                    .padding([2, 7])
+                    .style(badge_chip_style),
+                text(tags_str).size(9).color(TEXT_MUTED),
+                horizontal_space(),
+                text(&note.updated).size(9).color(TEXT_MUTED),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if !protected {
+                hdr = hdr.push(
+                    button(text("x").size(9))
+                        .padding([2, 6])
+                        .style(danger_close_style)
+                        .on_press(Message::DeleteMemoryNote(note.rel_path.clone())),
+                );
+            }
+
+            notes_list = notes_list.push(
+                container(
+                    column![
+                        hdr,
+                        text(&note.preview).size(11).color(TEXT_SECONDARY),
+                    ]
+                    .spacing(4),
+                )
+                .width(Length::Fill)
+                .padding([9, 12])
+                .style(bento_card_style),
+            );
+        }
+        if shown == 0 {
+            notes_list = notes_list.push(
+                text("No matching notes in ~/VetraMemory yet — add a permanent memory above or tell Jarvis 'remember that ...'.")
+                    .size(11)
+                    .color(TEXT_MUTED),
+            );
+        }
+
+        let add_card = container(
+            column![
+                row![
+                    text("Add Long-Term Memory (Shared by Jarvis, Local Ollama, Claude, Gemini & Obsidian)")
+                        .size(11)
+                        .color(ACCENT_EMERALD),
+                    horizontal_space(),
+                    new_cat_pill("Profile"),
+                    new_cat_pill("Preferences"),
+                    new_cat_pill("Projects"),
+                    new_cat_pill("Knowledge"),
+                    new_cat_pill("People"),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Title (e.g. NAWA Website)", &self.mem_new_title)
+                        .on_input(Message::MemoryTitleChanged)
+                        .style(glass_input_style)
+                        .padding([7, 10])
+                        .size(11)
+                        .width(Length::FillPortion(1)),
+                    text_input("Permanent fact, rule, or project decision to remember...", &self.mem_new_fact)
+                        .on_input(Message::MemoryFactChanged)
+                        .on_submit(Message::SaveMemoryNote)
+                        .style(glass_input_style)
+                        .padding([7, 10])
+                        .size(11)
+                        .width(Length::FillPortion(2)),
+                    button(text("+ Remember").size(11))
+                        .padding([7, 12])
+                        .style(|t, s| pill_button_style(t, s, true))
+                        .on_press(Message::SaveMemoryNote),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(12)
+        .style(bento_card_style);
+
+        column![
+            container(
+                row![
+                    column![
+                        text("Obsidian Long-Term Memory Vault (~/VetraMemory)").size(15).color(TEXT_PRIMARY),
+                        text(format!(
+                            "{} notes · {} projects · {} knowledge · {} daily logs · Auto-recalled on every AI turn",
+                            self.vault_stats.total_notes,
+                            self.vault_stats.projects,
+                            self.vault_stats.knowledge,
+                            self.vault_stats.daily_logs
+                        ))
+                        .size(10)
+                        .color(ACCENT_VIOLET),
+                    ]
+                    .spacing(2),
+                    horizontal_space(),
+                    button(text("Open in Obsidian").size(11))
+                        .padding([6, 12])
+                        .style(|t, s| pill_button_style(t, s, true))
+                        .on_press(Message::OpenObsidianVault),
+                    button(text("Back to Chat").size(11))
+                        .padding([6, 12])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::ToggleMemoryView),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(bento_card_style),
+            add_card,
+            row![
+                cat_pill("All"),
+                cat_pill("Profile"),
+                cat_pill("Preferences"),
+                cat_pill("Projects"),
+                cat_pill("Knowledge"),
+                cat_pill("People"),
+                cat_pill("Daily"),
+                text_input("Search memories...", &self.mem_search)
+                    .on_input(Message::MemorySearchChanged)
+                    .style(glass_input_style)
+                    .padding([5, 10])
+                    .size(11),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+            slim_scroll(notes_list).height(Length::Fill),
+        ]
+        .spacing(9)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()

@@ -68,10 +68,10 @@
       <action name="Execute" command="/usr/local/bin/vetra-ai-studio"/>
     </keybind>
     <keybind key="W-j">
-      <action name="Execute" command="alacritty --title 'Vetra J.A.R.V.I.S.' -e /usr/local/bin/vetra-jarvis"/>
+      <action name="Execute" command="bash -c '/usr/local/bin/vetra-jarvis-hud || alacritty --title Vetra-JARVIS -e /usr/local/bin/vetra-jarvis'"/>
     </keybind>
     <keybind key="W-S-j">
-      <action name="Execute" command="alacritty --title 'Vetra J.A.R.V.I.S. (Hands-Free)' -e /usr/local/bin/vetra-jarvis --hands-free"/>
+      <action name="Execute" command="bash -c '/usr/local/bin/vetra-jarvis-hud --hands-free || alacritty --title Vetra-JARVIS -e /usr/local/bin/vetra-jarvis --hands-free'"/>
     </keybind>
     <keybind key="W-d">
       <action name="ToggleShowDesktop"/>
