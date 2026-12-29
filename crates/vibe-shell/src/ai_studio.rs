@@ -1960,7 +1960,7 @@ impl AiStudio {
                             .color(if stg_on { ACCENT_AMBER } else { TEXT_MUTED })
                     )
                     .padding([6, 10])
-                    .style(|t, s| ghost_pill_style(t, s, stg_on))
+                    .style(move |t, s| ghost_pill_style(t, s, stg_on))
                     .on_press(Message::ToggleStaging),
                     button(text("Mute").size(10).color(TEXT_MUTED))
                         .padding([6, 9])
