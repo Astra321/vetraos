@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENGINE="/usr/share/vibeos/jarvis/jarvis_engine.py"
+if [ ! -f "$ENGINE" ] && [ -f "$HOME/Projects/VetraOS/os/mkosi.extra/usr/share/vibeos/jarvis/jarvis_engine.py" ]; then
+  ENGINE="$HOME/Projects/VetraOS/os/mkosi.extra/usr/share/vibeos/jarvis/jarvis_engine.py"
+fi
+
+PY=""
+for cand in \
+  "/opt/vetra-jarvis/venv/bin/python3" \
+  "$HOME/.vibeos/jarvis-venv/bin/python3" \
+  "$(command -v python3 || true)"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    PY="$cand"
+    break
+  fi
+done
+
+if [ -z "$PY" ]; then
+  echo "python3 not found — run setup-jarvis.sh first." >&2
+  exit 1
+fi
+
+exec "$PY" "$ENGINE" "$@"

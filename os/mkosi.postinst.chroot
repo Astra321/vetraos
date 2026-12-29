@@ -91,6 +91,13 @@ su - vibe -c "curl -fsSL https://github.com/block/goose/releases/download/stable
 # Ollama (local LLM runner with NVIDIA GTX 1650 CUDA support)
 curl -fsSL https://ollama.com/install.sh | sh || true
 
+# Vetra J.A.R.V.I.S. Neural Voice Engine (EdgeTTS + faster-whisper in isolated venv)
+echo "[4b/7] Installing Vetra J.A.R.V.I.S. (EdgeTTS + faster-whisper)..."
+mkdir -p /opt/vetra-jarvis
+python3 -m venv /opt/vetra-jarvis/venv || true
+/opt/vetra-jarvis/venv/bin/pip install --no-cache-dir --upgrade pip edge-tts faster-whisper || true
+chmod +x /usr/local/bin/vetra-jarvis /usr/share/vibeos/jarvis/jarvis_engine.py 2>/dev/null || true
+
 # 6. Pre-warm React / Vite / Tailwind starter template dependencies
 echo "[5/7] Pre-warming React 19 + Vite + TypeScript + Tailwind Vibe Starter..."
 if [ -d /home/vibe/Templates/react-vibe-starter ]; then

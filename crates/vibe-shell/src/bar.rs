@@ -63,6 +63,7 @@ enum Message {
     CursorMoved(f32),
     TogglePanel(String),
     TriggerSnip,
+    LaunchJarvis,
     ClickPinnedApp(String),
     RightClickPinnedApp(String),
     ClickDynamicWindow(u64),
@@ -325,6 +326,21 @@ impl Application for KodaBar {
                 kill_existing_panel();
                 self.active_panel = None;
                 let _ = Command::new("/usr/local/bin/koda-snip")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            Message::LaunchJarvis => {
+                kill_existing_panel();
+                self.active_panel = None;
+                let _ = Command::new("alacritty")
+                    .args([
+                        "--title",
+                        "Vetra J.A.R.V.I.S. · Voice Assistant",
+                        "-e",
+                        "/usr/local/bin/vetra-jarvis",
+                    ])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -607,6 +623,17 @@ impl Application for KodaBar {
                     .padding([7, 9])
                     .style(move |t, s| ghost_pill_style(t, s, ai_active))
                     .on_press(Message::TogglePanel("ai".into())),
+                tooltip(
+                    button(text("Jarvis").size(11).color(ACCENT_EMERALD))
+                        .padding([7, 9])
+                        .style(|t, s| ghost_pill_style(t, s, false))
+                        .on_press(Message::LaunchJarvis),
+                    container(text("J.A.R.V.I.S. Voice Mode (Win+J)").size(11))
+                        .padding([4, 8])
+                        .style(glass_island_style),
+                    tooltip::Position::Top,
+                )
+                .gap(8),
                 button(text("Clip").size(12).color(TEXT_SECONDARY))
                     .padding([7, 9])
                     .style(move |t, s| ghost_pill_style(t, s, clip_active))

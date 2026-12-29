@@ -787,6 +787,93 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
                 },
             }
         }
+        "open_app" => {
+            let app = args
+                .get("app")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let (bin, bin_args): (&str, Vec<&str>) = match app.as_str() {
+                "vscode" | "vs code" | "code" => ("code", vec![]),
+                "antigravity" => ("antigravity-app", vec![]),
+                "chromium" | "browser" => ("chromium", vec!["--ozone-platform-hint=auto"]),
+                "terminal" | "alacritty" => ("alacritty", vec![]),
+                "files" | "explorer" => ("cosmic-files", vec![]),
+                "claude" | "claude-desktop" => ("claude-desktop", vec![]),
+                "zed" => ("zed", vec![]),
+                _ => (app.as_str(), vec![]),
+            };
+            let ok = !bin.is_empty()
+                && Command::new(bin)
+                    .args(&bin_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok();
+            ToolExecution {
+                tool: "open_app".into(),
+                target: app.clone(),
+                ok,
+                output: if ok {
+                    format!("Launched {app}")
+                } else {
+                    format!("Could not launch {app}")
+                },
+            }
+        }
+        "delegate_model" => {
+            let prov_str = args
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto");
+            let task_prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cfg = load_harness_config();
+            let (provider, model) = match prov_str {
+                "anthropic" => (ProviderKind::Anthropic, cfg.anthropic_model.clone()),
+                "gemini" => (ProviderKind::Gemini, cfg.gemini_model.clone()),
+                "openai" => (ProviderKind::OpenAi, cfg.openai_model.clone()),
+                "openrouter" => (ProviderKind::OpenRouter, cfg.openrouter_model.clone()),
+                "custom" => (ProviderKind::CustomOpenAi, cfg.custom_model.clone()),
+                "claude-cli" => (ProviderKind::ClaudeCli, "claude-code-cli".into()),
+                "gemini-cli" => (ProviderKind::GeminiCli, "gemini-cli".into()),
+                "codex-cli" => (ProviderKind::CodexCli, "codex-cli".into()),
+                _ => pick_best_advisor(&cfg, "qwen2.5-coder:3b"),
+            };
+            if provider == ProviderKind::Ollama {
+                ToolExecution {
+                    tool: "delegate_model".into(),
+                    target: format!("ollama:{model}"),
+                    ok: true,
+                    output: "No cloud provider configured; continuing on active local model.".into(),
+                }
+            } else {
+                match call_harness_text(
+                    &cfg,
+                    &provider,
+                    &model,
+                    "You are a specialist AI sub-agent in VetraOS helping J.A.R.V.I.S. Return clean, actionable engineering output.",
+                    task_prompt,
+                ) {
+                    Ok(ans) => ToolExecution {
+                        tool: "delegate_model".into(),
+                        target: format!("{}:{model}", provider.short()),
+                        ok: true,
+                        output: truncate_str(&ans, 2400),
+                    },
+                    Err(e) => ToolExecution {
+                        tool: "delegate_model".into(),
+                        target: format!("{}:{model}", provider.short()),
+                        ok: false,
+                        output: e,
+                    },
+                }
+            }
+        }
         other => ToolExecution {
             tool: other.into(),
             target: "".into(),
@@ -924,6 +1011,35 @@ fn ollama_tools_schema() -> Value {
                         "url": { "type": "string" }
                     },
                     "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "open_app",
+                "description": "Launch a VetraOS desktop application (vscode, antigravity, chromium, terminal, files, claude, zed).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "app": { "type": "string" }
+                    },
+                    "required": ["app"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "delegate_model",
+                "description": "Delegate a hard architecture, design, or coding sub-task to another connected AI model in Vetra Harness (anthropic, gemini, openai, openrouter, claude-cli, gemini-cli, codex-cli, or auto).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "provider": { "type": "string", "description": "Provider name or 'auto' for strongest connected model" },
+                        "prompt": { "type": "string", "description": "Clear engineering prompt for the specialist model" }
+                    },
+                    "required": ["prompt"]
                 }
             }
         }

@@ -33,6 +33,8 @@ os/mkosi.extra/usr/share/vibeos/skills/local/
 
 # Generated local caches & OS files
 node_modules/
+__pycache__/
+*.pyc
 .DS_Store
 Thumbs.db
 *.log

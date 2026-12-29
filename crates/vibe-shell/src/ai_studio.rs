@@ -22,6 +22,11 @@ use vibe_core::harness::{
     list_harness_models, load_harness_config, save_harness_config, AiHarnessConfig,
     HarnessModelOption,
 };
+use vibe_core::jarvis::{
+    check_microphone, fix_microphone, launch_jarvis_terminal, listen_once, load_jarvis_config,
+    save_jarvis_config, speak_async, stop_speaking, JarvisConfig, ListenResult, MicStatus,
+    VOICE_PRESETS,
+};
 
 fn main() -> iced::Result {
     let settings = window::Settings {
@@ -73,9 +78,10 @@ fn slim_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scro
 
 #[derive(Debug, Clone)]
 enum Message {
-    LoadedEnv(AiRadarSnapshot, Vec<RunningServer>, Vec<StagedFile>),
+    LoadedEnv(AiRadarSnapshot, Vec<RunningServer>, Vec<StagedFile>, MicStatus),
     RefreshEnv,
     ToggleHarnessView,
+    ToggleJarvisView,
     NewSession,
     SelectSession(String),
     DeleteSession(String),
@@ -94,6 +100,19 @@ enum Message {
     OpenUrl(String),
     StopServer(u16),
     CopyText(String),
+    // Jarvis Voice Mode
+    StartVoiceListen,
+    VoiceListenDone(ListenResult),
+    SpeakText(String),
+    StopVoice,
+    ToggleAutoSpeak,
+    SetJarvisVoice(String),
+    SetJarvisRate(String),
+    TestJarvisVoice,
+    CheckMic,
+    FixMic,
+    MicStatusUpdated(MicStatus),
+    LaunchJarvisTerminal(bool), // hands_free
     // Harness account fields
     AnthropicKeyChanged(String),
     AnthropicModelChanged(String),
@@ -117,6 +136,10 @@ struct AiStudio {
     harness: AiHarnessConfig,
     harness_models: Vec<HarnessModelOption>,
     show_harness: bool,
+    show_jarvis: bool,
+    jarvis: JarvisConfig,
+    mic_status: MicStatus,
+    listening: bool,
     ai_radar: AiRadarSnapshot,
     servers: Vec<RunningServer>,
     staged_files: Vec<StagedFile>,
@@ -128,6 +151,7 @@ struct AiStudio {
 impl AiStudio {
     fn new() -> (Self, Task<Message>) {
         let harness = load_harness_config();
+        let jarvis = load_jarvis_config();
         let mut sessions = load_all_sessions();
         if sessions.is_empty() {
             let s = new_session(
@@ -148,16 +172,25 @@ impl AiStudio {
             harness,
             harness_models,
             show_harness: false,
+            show_jarvis: false,
+            jarvis,
+            mic_status: MicStatus::default(),
+            listening: false,
             ai_radar: AiRadarSnapshot::default(),
             servers: list_running_servers(),
             staged_files: staged,
             input: String::new(),
             busy: false,
-            status_note: "Scanning Ollama & connected AI Harness accounts...".into(),
+            status_note: "Scanning Ollama, AI Harness & Jarvis Mic...".into(),
         };
 
         let init = spawn_bg(move || {
-            Message::LoadedEnv(sample_ai_radar(), list_running_servers(), list_staged_files(&ws))
+            Message::LoadedEnv(
+                sample_ai_radar(),
+                list_running_servers(),
+                list_staged_files(&ws),
+                check_microphone(),
+            )
         });
         (state, init)
     }
@@ -197,10 +230,11 @@ impl AiStudio {
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::LoadedEnv(radar, servers, staged) => {
+            Message::LoadedEnv(radar, servers, staged, mic) => {
                 self.ai_radar = radar;
                 self.servers = servers;
                 self.staged_files = staged;
+                self.mic_status = mic;
                 self.rebuild_model_options();
                 let best = self.best_local_model();
                 let installed: Vec<String> = self
@@ -219,12 +253,17 @@ impl AiStudio {
                     }
                 }
                 self.status_note = format!(
-                    "Harness ready · {} target(s) · Ollama {}",
+                    "Harness ready · {} target(s) · Ollama {} · Mic {}",
                     self.harness_models.len(),
                     if self.ai_radar.ollama_online {
                         "ONLINE"
                     } else {
                         "standby"
+                    },
+                    if self.mic_status.ready {
+                        "LIVE"
+                    } else {
+                        "check"
                     }
                 );
             }
@@ -233,17 +272,27 @@ impl AiStudio {
                     .active_session()
                     .map(|s| s.workspace.clone())
                     .unwrap_or_else(default_workspace);
-                self.status_note = "Refreshing models, accounts & staged files...".into();
+                self.status_note = "Refreshing models, accounts, mic & staged files...".into();
                 return spawn_bg(move || {
                     Message::LoadedEnv(
                         sample_ai_radar(),
                         list_running_servers(),
                         list_staged_files(&ws),
+                        check_microphone(),
                     )
                 });
             }
             Message::ToggleHarnessView => {
                 self.show_harness = !self.show_harness;
+                if self.show_harness {
+                    self.show_jarvis = false;
+                }
+            }
+            Message::ToggleJarvisView => {
+                self.show_jarvis = !self.show_jarvis;
+                if self.show_jarvis {
+                    self.show_harness = false;
+                }
             }
             Message::NewSession => {
                 let (prov, model, mode, ws, stg) = self
@@ -273,12 +322,14 @@ impl AiStudio {
                 self.active_id = sess.id.clone();
                 self.sessions.insert(0, sess);
                 self.show_harness = false;
+                self.show_jarvis = false;
                 self.input.clear();
             }
             Message::SelectSession(id) => {
                 if !self.busy {
                     self.active_id = id;
                     self.show_harness = false;
+                    self.show_jarvis = false;
                     if let Some(s) = self.active_session() {
                         self.staged_files = list_staged_files(&s.workspace);
                     }
@@ -308,6 +359,7 @@ impl AiStudio {
                     let _ = save_session(sess);
                 }
                 self.show_harness = false;
+                self.show_jarvis = false;
             }
             Message::ToggleStaging => {
                 if let Some(sess) = self.active_session_mut() {
@@ -368,6 +420,7 @@ impl AiStudio {
             Message::QuickPrompt(prompt) => {
                 self.input = prompt;
                 self.show_harness = false;
+                self.show_jarvis = false;
                 return self.update(Message::SendPrompt);
             }
             Message::SendPrompt => {
@@ -381,6 +434,7 @@ impl AiStudio {
                 self.input.clear();
                 self.busy = true;
                 self.show_harness = false;
+                self.show_jarvis = false;
                 self.status_note = match sess.mode {
                     AgentMode::Chat => format!("Thinking with {}...", sess.model),
                     AgentMode::Agentic => format!("Agent ({}) executing tools...", sess.model),
@@ -401,19 +455,116 @@ impl AiStudio {
                 self.busy = false;
                 self.servers = servers;
                 self.staged_files = staged;
+                let spoken_reply = updated
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role != "user")
+                    .map(|m| m.content.clone());
                 if let Some(slot) = self.sessions.iter_mut().find(|s| s.id == updated.id) {
                     *slot = updated;
                 } else {
                     self.active_id = updated.id.clone();
                     self.sessions.insert(0, updated);
                 }
+                if self.jarvis.enabled && self.jarvis.auto_speak {
+                    if let Some(reply) = spoken_reply {
+                        speak_async(&reply, &self.jarvis.voice, &self.jarvis.rate);
+                    }
+                }
                 self.status_note = if !self.staged_files.is_empty() {
                     format!(
                         "{} file(s) staged in .vetra-staging/ — review & click Apply All.",
                         self.staged_files.len()
                     )
+                } else if self.jarvis.enabled && self.jarvis.auto_speak {
+                    "Jarvis speaking via EdgeTTS · Session saved".into()
                 } else {
                     "Session saved to ~/.vibeos/ai-sessions/".into()
+                };
+            }
+            Message::StartVoiceListen => {
+                if self.listening || self.busy {
+                    return Task::none();
+                }
+                stop_speaking();
+                self.listening = true;
+                self.show_harness = false;
+                self.show_jarvis = false;
+                self.status_note = "Jarvis listening... speak your command (auto-stops when you pause)".into();
+                return spawn_bg(|| Message::VoiceListenDone(listen_once()));
+            }
+            Message::VoiceListenDone(res) => {
+                self.listening = false;
+                if res.ok && !res.text.trim().is_empty() {
+                    self.input = res.text.trim().to_string();
+                    self.status_note = format!("Jarvis heard: \"{}\"", self.input);
+                    return self.update(Message::SendPrompt);
+                } else {
+                    self.status_note = if res.error.is_empty() {
+                        "No voice detected — open Jarvis tab and click Fix Mic.".into()
+                    } else {
+                        res.error
+                    };
+                }
+            }
+            Message::SpeakText(txt) => {
+                speak_async(&txt, &self.jarvis.voice, &self.jarvis.rate);
+                self.status_note = format!("Jarvis speaking ({})...", self.jarvis.voice);
+            }
+            Message::StopVoice => {
+                stop_speaking();
+                self.status_note = "Jarvis speech stopped.".into();
+            }
+            Message::ToggleAutoSpeak => {
+                self.jarvis.auto_speak = !self.jarvis.auto_speak;
+                let _ = save_jarvis_config(&self.jarvis);
+                self.status_note = if self.jarvis.auto_speak {
+                    "Jarvis Auto-Speak ON (smooth streaming EdgeTTS)".into()
+                } else {
+                    "Jarvis Auto-Speak OFF (click Speak on any reply)".into()
+                };
+            }
+            Message::SetJarvisVoice(v) => {
+                self.jarvis.voice = v.clone();
+                let _ = save_jarvis_config(&self.jarvis);
+                self.status_note = format!("Jarvis voice set to {v}");
+            }
+            Message::SetJarvisRate(r) => {
+                self.jarvis.rate = r.clone();
+                let _ = save_jarvis_config(&self.jarvis);
+                self.status_note = format!("Jarvis speech pace set to {r}");
+            }
+            Message::TestJarvisVoice => {
+                speak_async(
+                    "Vetra Jarvis online. All local and cloud AI models are synced and ready to build.",
+                    &self.jarvis.voice,
+                    &self.jarvis.rate,
+                );
+                self.status_note = format!("Testing {} via EdgeTTS...", self.jarvis.voice);
+            }
+            Message::CheckMic => {
+                self.status_note = "Checking PipeWire microphone & capture stream...".into();
+                return spawn_bg(|| Message::MicStatusUpdated(check_microphone()));
+            }
+            Message::FixMic => {
+                self.status_note = "Unmuting PipeWire/ALSA mic and setting 85% capture gain...".into();
+                return spawn_bg(|| Message::MicStatusUpdated(fix_microphone()));
+            }
+            Message::MicStatusUpdated(mic) => {
+                self.status_note = format!("Mic: {}", mic.detail);
+                self.mic_status = mic;
+            }
+            Message::LaunchJarvisTerminal(hands_free) => {
+                let ws = self
+                    .active_session()
+                    .map(|s| s.workspace.clone())
+                    .unwrap_or_else(default_workspace);
+                launch_jarvis_terminal(&ws, hands_free);
+                self.status_note = if hands_free {
+                    "Launched Hands-Free Jarvis ('Say Jarvis ...')".into()
+                } else {
+                    "Launched Push-to-Talk Jarvis Terminal (Win+J)".into()
                 };
             }
             Message::PullModel(model) => {
@@ -486,20 +637,24 @@ impl AiStudio {
         let header = row![
             column![
                 text("Vetra AI Studio").size(15).color(TEXT_PRIMARY),
-                text("Universal AI Harness").size(10).color(ACCENT_SKY),
+                text("Harness · J.A.R.V.I.S.").size(10).color(ACCENT_SKY),
             ]
             .spacing(1),
             horizontal_space(),
-            button(text(if self.show_harness { "Chat" } else { "Accounts" }).size(10))
-                .padding([5, 8])
+            button(text(if self.show_jarvis { "Chat" } else { "Jarvis" }).size(10))
+                .padding([5, 7])
+                .style(|t, s| pill_button_style(t, s, self.show_jarvis))
+                .on_press(Message::ToggleJarvisView),
+            button(text(if self.show_harness { "Chat" } else { "Keys" }).size(10))
+                .padding([5, 7])
                 .style(|t, s| pill_button_style(t, s, self.show_harness))
                 .on_press(Message::ToggleHarnessView),
-            button(text("+ New").size(10))
-                .padding([5, 9])
+            button(text("+").size(11))
+                .padding([4, 8])
                 .style(|t, s| pill_button_style(t, s, true))
                 .on_press(Message::NewSession),
         ]
-        .spacing(5)
+        .spacing(4)
         .align_y(Alignment::Center);
 
         let mode_btn = |lbl: &'static str, m: AgentMode| {
@@ -747,6 +902,8 @@ impl AiStudio {
 
         let right_pane: Element<'_, Message> = if self.show_harness {
             self.view_harness_accounts()
+        } else if self.show_jarvis {
+            self.view_jarvis_studio()
         } else {
             self.view_chat_pane(active)
         };
@@ -1000,6 +1157,182 @@ impl AiStudio {
         .into()
     }
 
+    fn view_jarvis_studio(&self) -> Element<'_, Message> {
+        let mut voice_grid = column![].spacing(6);
+        for chunk in VOICE_PRESETS.chunks(2) {
+            let mut r = row![].spacing(6);
+            for (vid, label) in chunk {
+                let selected = self.jarvis.voice == *vid;
+                r = r.push(
+                    button(
+                        column![
+                            text(*label).size(11).color(TEXT_PRIMARY),
+                            text(*vid).size(9).color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                    )
+                    .width(Length::FillPortion(1))
+                    .padding([8, 10])
+                    .style(move |t, s| pill_button_style(t, s, selected))
+                    .on_press(Message::SetJarvisVoice((*vid).to_string())),
+                );
+            }
+            voice_grid = voice_grid.push(r);
+        }
+
+        let rate_pill = |lbl: &'static str, val: &'static str| {
+            let on = self.jarvis.rate == val;
+            button(text(lbl).size(10))
+                .padding([5, 10])
+                .style(move |t, s| pill_button_style(t, s, on))
+                .on_press(Message::SetJarvisRate(val.into()))
+        };
+
+        let mic_col = if self.mic_status.ready {
+            ACCENT_EMERALD
+        } else {
+            ACCENT_AMBER
+        };
+
+        let content = column![
+            container(
+                column![
+                    row![
+                        column![
+                            text("Hands-Free Voice Command Mode (Win + J)").size(13).color(ACCENT_SKY),
+                            text("Speak naturally to build apps, run servers, open apps, or dispatch Claude, Gemini, OpenAI, and Local Ollama Swarm.")
+                                .size(11)
+                                .color(TEXT_SECONDARY),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                    ],
+                    row![
+                        button(text("Launch Hands-Free ('Hey Jarvis')").size(11))
+                            .padding([8, 14])
+                            .style(|t, s| pill_button_style(t, s, true))
+                            .on_press(Message::LaunchJarvisTerminal(true)),
+                        button(text("Launch Push-to-Talk Terminal").size(11))
+                            .padding([8, 14])
+                            .style(|t, s| pill_button_style(t, s, false))
+                            .on_press(Message::LaunchJarvisTerminal(false)),
+                        button(text("Speak Now in Chat").size(11))
+                            .padding([8, 14])
+                            .style(|t, s| pill_button_style(t, s, false))
+                            .on_press(Message::StartVoiceListen),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(10),
+            )
+            .width(Length::Fill)
+            .padding(14)
+            .style(bento_card_style),
+            container(
+                column![
+                    row![
+                        text("PipeWire Microphone Diagnostics & Auto-Fix")
+                            .size(12)
+                            .color(mic_col),
+                        horizontal_space(),
+                        text(if self.mic_status.ready { "READY" } else { "NEEDS CHECK" })
+                            .size(10)
+                            .color(mic_col),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(if self.mic_status.detail.is_empty() {
+                        "Click Check Mic to probe PipeWire/WirePlumber input."
+                    } else {
+                        &self.mic_status.detail
+                    })
+                    .size(11)
+                    .color(TEXT_SECONDARY),
+                    row![
+                        button(text("Fix Mic (Auto-Unmute & 85% Gain)").size(11))
+                            .padding([7, 12])
+                            .style(|t, s| pill_button_style(t, s, true))
+                            .on_press(Message::FixMic),
+                        button(text("Check Mic").size(11))
+                            .padding([7, 12])
+                            .style(|t, s| pill_button_style(t, s, false))
+                            .on_press(Message::CheckMic),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(8),
+            )
+            .width(Length::Fill)
+            .padding(14)
+            .style(bento_card_style),
+            container(
+                column![
+                    row![
+                        text("EdgeTTS Neural Voice (Streaming · Smooth & Non-Robotic)")
+                            .size(12)
+                            .color(ACCENT_VIOLET),
+                        horizontal_space(),
+                        button(text(if self.jarvis.auto_speak { "Auto-Speak: ON" } else { "Auto-Speak: OFF" }).size(10))
+                            .padding([4, 10])
+                            .style(|t, s| pill_button_style(t, s, self.jarvis.auto_speak))
+                            .on_press(Message::ToggleAutoSpeak),
+                        button(text("Test Voice").size(10))
+                            .padding([4, 10])
+                            .style(|t, s| pill_button_style(t, s, true))
+                            .on_press(Message::TestJarvisVoice),
+                        button(text("Stop").size(10))
+                            .padding([4, 9])
+                            .style(danger_close_style)
+                            .on_press(Message::StopVoice),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    voice_grid,
+                    row![
+                        text("Pace:").size(10).color(TEXT_SECONDARY),
+                        rate_pill("Calm (-4%)", "-4%"),
+                        rate_pill("Normal (+0%)", "+0%"),
+                        rate_pill("Smooth (+6%)", "+6%"),
+                        rate_pill("Brisk (+14%)", "+14%"),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10),
+            )
+            .width(Length::Fill)
+            .padding(14)
+            .style(bento_card_style),
+        ]
+        .spacing(10);
+
+        column![
+            container(
+                row![
+                    column![
+                        text("J.A.R.V.I.S. Neural Voice Studio").size(15).color(TEXT_PRIMARY),
+                        text(&self.status_note).size(10).color(ACCENT_SKY),
+                    ]
+                    .spacing(2),
+                    horizontal_space(),
+                    button(text("Back to Chat").size(11))
+                        .padding([6, 12])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::ToggleJarvisView),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(bento_card_style),
+            slim_scroll(content).height(Length::Fill),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
     fn view_chat_pane<'a>(&'a self, active: &'a ChatSession) -> Element<'a, Message> {
         let (mode_lbl, mode_col) = match active.mode {
             AgentMode::Chat => ("CHAT MODE", ACCENT_SKY),
@@ -1178,6 +1511,10 @@ impl AiStudio {
                                     text(model_lbl).size(10).color(role_col),
                                     text(&msg.timestamp).size(9).color(TEXT_MUTED),
                                     horizontal_space(),
+                                    button(text("Speak").size(9))
+                                        .padding([2, 7])
+                                        .style(|t, s| pill_button_style(t, s, false))
+                                        .on_press(Message::SpeakText(msg.content.clone())),
                                     button(text("Copy").size(9))
                                         .padding([2, 7])
                                         .style(|t, s| pill_button_style(t, s, false))
@@ -1283,18 +1620,50 @@ impl AiStudio {
 
         let composer = container(
             row![
+                button(
+                    text(if self.listening {
+                        "Listening..."
+                    } else {
+                        "Mic"
+                    })
+                    .size(11)
+                    .color(if self.listening {
+                        ACCENT_AMBER
+                    } else {
+                        ACCENT_SKY
+                    })
+                )
+                .padding([10, 12])
+                .style(|t, s| pill_button_style(t, s, self.listening))
+                .on_press(Message::StartVoiceListen),
                 text_input(&composer_placeholder, &self.input)
                     .on_input(Message::InputChanged)
                     .on_submit(Message::SendPrompt)
                     .style(glass_input_style)
                     .padding([10, 12])
                     .size(12),
+                button(
+                    text(if self.jarvis.auto_speak { "TTS:ON" } else { "TTS" })
+                        .size(10)
+                        .color(if self.jarvis.auto_speak {
+                            ACCENT_EMERALD
+                        } else {
+                            TEXT_MUTED
+                        })
+                )
+                .padding([10, 10])
+                .style(|t, s| pill_button_style(t, s, self.jarvis.auto_speak))
+                .on_press(Message::ToggleAutoSpeak),
+                button(text("Mute").size(10))
+                    .padding([10, 9])
+                    .style(danger_close_style)
+                    .on_press(Message::StopVoice),
                 button(text(if self.busy { "Working..." } else { "Send" }).size(12))
                     .padding([10, 18])
                     .style(|t, s| pill_button_style(t, s, !self.busy))
                     .on_press(Message::SendPrompt),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)

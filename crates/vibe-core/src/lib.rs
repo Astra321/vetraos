@@ -5,6 +5,7 @@ pub mod blueprints;
 pub mod clipboard;
 pub mod devtools;
 pub mod harness;
+pub mod jarvis;
 pub mod ports;
 pub mod skills;
 pub mod system_controls;

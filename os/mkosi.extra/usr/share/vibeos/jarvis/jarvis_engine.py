@@ -1,0 +1,1376 @@
+#!/usr/bin/env python3
+"""
+VetraOS J.A.R.V.I.S. — Smooth Neural Voice Engine (EdgeTTS + faster-whisper + PipeWire)
+Linked to Vetra Universal AI Harness (Local Ollama + Claude + Gemini + OpenAI + OpenRouter + CLIs)
+with full Agentic Tooling (files, shell, dev servers, browser, OS controls, 3-Agent Swarm).
+"""
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import wave
+from datetime import datetime
+from pathlib import Path
+
+VIBE_HOME = Path.home() / ".vibeos"
+HARNESS_PATH = VIBE_HOME / "ai-harness.json"
+JARVIS_CFG_PATH = VIBE_HOME / "jarvis.json"
+SESSIONS_DIR = VIBE_HOME / "ai-sessions"
+SERVERS_PATH = Path("/tmp/vetra-agent-servers.json")
+SPEAK_PID_FILE = Path("/tmp/vetra-jarvis-speak.pid")
+OLLAMA_URL = "http://127.0.0.1:11434"
+
+VOICES = {
+    "ryan": ("en-GB-RyanNeural", "Jarvis British (Ryan · Crisp & Warm)"),
+    "andrew": ("en-US-AndrewMultilingualNeural", "Natural Multilingual (Andrew · EN/AR)"),
+    "brian": ("en-US-BrianMultilingualNeural", "Studio Deep (Brian · Multilingual)"),
+    "ava": ("en-US-AvaMultilingualNeural", "Warm Expressive (Ava · Multilingual)"),
+    "shakir": ("ar-EG-ShakirNeural", "Egyptian Arabic (Shakir · Male)"),
+    "salma": ("ar-EG-SalmaNeural", "Egyptian Arabic (Salma · Female)"),
+}
+
+DEFAULT_JARVIS_CFG = {
+    "enabled": True,
+    "voice": "en-GB-RyanNeural",
+    "rate": "+6%",
+    "pitch": "+0Hz",
+    "auto_speak": True,
+    "chimes": True,
+    "whisper_model": "base",
+    "wake_word": "jarvis",
+    "silence_sec": 1.25,
+    "max_listen_sec": 18,
+    "prefer_swarm_for_builds": True,
+}
+
+
+# ─── Config & Harness Loading ────────────────────────────────────────────────
+
+def load_jarvis_cfg() -> dict:
+    cfg = dict(DEFAULT_JARVIS_CFG)
+    try:
+        if JARVIS_CFG_PATH.exists():
+            data = json.loads(JARVIS_CFG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+    except Exception:
+        pass
+    return cfg
+
+
+def save_jarvis_cfg(cfg: dict) -> None:
+    VIBE_HOME.mkdir(parents=True, exist_ok=True)
+    JARVIS_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def load_harness() -> dict:
+    cfg = {
+        "anthropic_key": os.environ.get("ANTHROPIC_API_KEY", ""),
+        "anthropic_model": "claude-sonnet-4-20250514",
+        "gemini_key": os.environ.get("GEMINI_API_KEY", ""),
+        "gemini_model": "gemini-2.5-flash",
+        "openai_key": os.environ.get("OPENAI_API_KEY", ""),
+        "openai_model": "gpt-4.1-mini",
+        "openrouter_key": os.environ.get("OPENROUTER_API_KEY", ""),
+        "openrouter_model": "anthropic/claude-sonnet-4",
+        "custom_base_url": "https://api.groq.com/openai/v1",
+        "custom_key": "",
+        "custom_model": "llama-3.3-70b-versatile",
+        "advisor_provider": "auto",
+        "advisor_model": "",
+    }
+    try:
+        if HARNESS_PATH.exists():
+            data = json.loads(HARNESS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+    except Exception:
+        pass
+    for env_k, cfg_k in [
+        ("ANTHROPIC_API_KEY", "anthropic_key"),
+        ("GEMINI_API_KEY", "gemini_key"),
+        ("OPENAI_API_KEY", "openai_key"),
+        ("OPENROUTER_API_KEY", "openrouter_key"),
+    ]:
+        if not cfg.get(cfg_k):
+            cfg[cfg_k] = os.environ.get(env_k, "")
+    return cfg
+
+
+def list_ollama_models() -> list[str]:
+    try:
+        req = urllib.request.Request(f"{OLLAMA_URL}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+    except Exception:
+        return []
+
+
+def pick_local_model() -> str:
+    models = list_ollama_models()
+    for pref in ("qwen2.5-coder", "qwen2.5", "qwen", "llama3", "deepseek"):
+        for m in models:
+            if pref in m.lower():
+                return m
+    return models[0] if models else "qwen2.5-coder:3b"
+
+
+# ─── Subtle Synthesized Audio Chimes (Smooth Apple/Jarvis feel, zero bloat) ──
+
+def play_chime(kind: str = "start") -> None:
+    """Generates a soft, silky harmonic tone (~110ms) and plays via PipeWire/ALSA."""
+    sample_rate = 24000
+    notes = {
+        "wake": [(523.25, 0.075), (659.25, 0.095)],      # C5 -> E5 soft rise
+        "start": [(440.0, 0.065), (587.33, 0.085)],      # A4 -> D5 subtle listen cue
+        "done": [(587.33, 0.065), (783.99, 0.105)],      # D5 -> G5 crisp completion
+        "error": [(330.0, 0.08), (261.63, 0.11)],        # E4 -> C4 gentle drop
+    }.get(kind, [(523.25, 0.08)])
+
+    samples = []
+    for freq, dur in notes:
+        n = int(sample_rate * dur)
+        for i in range(n):
+            t = i / sample_rate
+            # Smooth Hann-style attack/decay envelope so there is zero click/pop
+            env = math.sin(math.pi * i / max(n - 1, 1)) ** 1.4
+            val = 0.18 * env * (
+                0.78 * math.sin(2.0 * math.pi * freq * t)
+                + 0.22 * math.sin(4.0 * math.pi * freq * t)
+            )
+            samples.append(int(max(-1.0, min(1.0, val)) * 32767))
+
+    tmp = Path(tempfile.gettempdir()) / f"vetra-chime-{kind}.wav"
+    try:
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(struct.pack("<" + "h" * len(samples), *samples))
+        player = (
+            ["pw-play", str(tmp)]
+            if shutil.which("pw-play")
+            else (["paplay", str(tmp)] if shutil.which("paplay") else ["aplay", "-q", str(tmp)])
+        )
+        subprocess.run(player, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+    except Exception:
+        pass
+
+
+# ─── Speech Sanitizer & Ultra-Smooth Streaming EdgeTTS ───────────────────────
+
+def sanitize_for_speech(text: str) -> str:
+    """Strips markdown, code blocks, URLs, and symbols so Jarvis sounds natural, never bulky."""
+    if not text:
+        return ""
+    # Replace fenced code blocks with concise spoken cue
+    code_blocks = re.findall(r"```[\s\S]*?```", text)
+    clean = re.sub(r"```[\s\S]*?```", " ", text)
+    # Remove JSON tool blocks if any leaked
+    clean = re.sub(r'\{\s*"tool"\s*:[\s\S]*?\}', " ", clean)
+    # Markdown links [label](url) -> label
+    clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean)
+    # Bare URLs -> domain or concise cue
+    clean = re.sub(r"https?://localhost:(\d+)[^\s]*", r"localhost port \1", clean)
+    clean = re.sub(r"https?://[^\s]+", "the link on screen", clean)
+    # Inline code backticks -> plain words (skip overly long paths)
+    clean = re.sub(r"`([^`]{1,40})`", r"\1", clean)
+    clean = re.sub(r"`[^`]+`", "that path", clean)
+    # Strip markdown headings, bold/italic, bullets, tables, emoji box chars
+    clean = re.sub(r"(?m)^\s*#{1,6}\s*", "", clean)
+    clean = re.sub(r"(?m)^\s*[-*•✓✗→▸]\s+", "", clean)
+    clean = re.sub(r"[*_~|>]+", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+
+    if not clean and code_blocks:
+        return "Done. I've written the code and placed it on your screen."
+    # Keep spoken replies crisp & conversational (cap at ~520 chars for smooth pacing)
+    if len(clean) > 540:
+        cut = clean[:520]
+        last_stop = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "), cut.rfind("؟ "))
+        clean = cut[: last_stop + 1] if last_stop > 180 else cut.rstrip() + "."
+    return clean
+
+
+def split_sentences(text: str) -> list[str]:
+    """Splits text into natural spoken chunks for low-latency streaming playback."""
+    parts = re.split(r"(?<=[.!?؟])\s+", text.strip())
+    chunks = []
+    buf = ""
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if len(buf) + len(p) < 160:
+            buf = f"{buf} {p}".strip()
+        else:
+            if buf:
+                chunks.append(buf)
+            buf = p
+    if buf:
+        chunks.append(buf)
+    return chunks or [text]
+
+
+def stop_speech() -> None:
+    try:
+        if SPEAK_PID_FILE.exists():
+            pid = int(SPEAK_PID_FILE.read_text().strip())
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except Exception:
+        try:
+            if SPEAK_PID_FILE.exists():
+                pid = int(SPEAK_PID_FILE.read_text().strip())
+                os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    try:
+        SPEAK_PID_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+    # Also stop any lingering jarvis mpv/ffplay audio clips
+    subprocess.run(
+        ["pkill", "-f", "vetra-jarvis-tts-"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _find_audio_player(mp3_path: str) -> list[str]:
+    if shutil.which("mpv"):
+        return [
+            "mpv",
+            "--no-video",
+            "--no-terminal",
+            "--really-quiet",
+            "--audio-display=no",
+            "--cache=no",
+            mp3_path,
+        ]
+    if shutil.which("ffplay"):
+        return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", mp3_path]
+    if shutil.which("mpg123"):
+        return ["mpg123", "-q", mp3_path]
+    if shutil.which("gst-play-1.0"):
+        return ["gst-play-1.0", "--quiet", mp3_path]
+    return []
+
+
+async def _synth_edge_chunk(text: str, voice: str, rate: str, pitch: str, out_path: str) -> bool:
+    try:
+        import edge_tts
+
+        comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
+        await comm.save(out_path)
+        return os.path.exists(out_path) and os.path.getsize(out_path) > 100
+    except Exception:
+        return False
+
+
+def _fallback_offline_tts(text: str) -> None:
+    """Offline fallback only if internet is disconnected."""
+    if shutil.which("espeak-ng"):
+        subprocess.run(
+            ["espeak-ng", "-v", "en-gb", "-s", "165", text],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    elif shutil.which("spd-say"):
+        subprocess.run(
+            ["spd-say", "-w", text],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+async def speak_streaming(
+    raw_text: str, voice: str | None = None, rate: str | None = None, pitch: str | None = None
+) -> bool:
+    """Synthesizes next sentence while current sentence plays — sub-second smooth Jarvis voice!"""
+    cfg = load_jarvis_cfg()
+    voice = voice or cfg.get("voice", "en-GB-RyanNeural")
+    rate = rate or cfg.get("rate", "+6%")
+    pitch = pitch or cfg.get("pitch", "+0Hz")
+
+    # Resolve short voice aliases like "ryan" or "andrew"
+    if voice.lower() in VOICES:
+        voice = VOICES[voice.lower()][0]
+
+    clean = sanitize_for_speech(raw_text)
+    if not clean:
+        return True
+
+    # Auto-switch to Egyptian Arabic neural voice if reply is predominantly Arabic
+    arabic_chars = len(re.findall(r"[\u0600-\u06FF]", clean))
+    if arabic_chars > max(8, len(clean) // 4) and not voice.startswith("ar-") and "Multilingual" not in voice:
+        voice = "ar-EG-ShakirNeural"
+
+    stop_speech()
+    try:
+        SPEAK_PID_FILE.write_text(str(os.getpid()))
+    except Exception:
+        pass
+
+    chunks = split_sentences(clean)
+    tmp_dir = tempfile.mkdtemp(prefix="vetra-jarvis-tts-")
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=2)
+    any_ok = False
+
+    async def producer() -> None:
+        nonlocal any_ok
+        for idx, sentence in enumerate(chunks):
+            out = os.path.join(tmp_dir, f"vetra-jarvis-tts-{idx}.mp3")
+            ok = await _synth_edge_chunk(sentence, voice, rate, pitch, out)
+            if ok:
+                any_ok = True
+                await queue.put(out)
+            else:
+                await queue.put("")
+                break
+        await queue.put(None)
+
+    async def consumer() -> None:
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            if item == "":
+                _fallback_offline_tts(clean)
+                break
+            cmd = _find_audio_player(item)
+            if cmd:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await proc.wait()
+            try:
+                os.unlink(item)
+            except Exception:
+                pass
+
+    try:
+        await asyncio.gather(producer(), consumer())
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            SPEAK_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return any_ok
+
+
+# ─── PipeWire Microphone Diagnostics, Auto-Fix & Zero-Bloat VAD Recording ────
+
+def _run_out(cmd: list[str], timeout: float = 4.0) -> str:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (res.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def check_microphone() -> dict:
+    """Inspects PipeWire / PulseAudio / ALSA microphone status and tests capture."""
+    info = {
+        "ok": False,
+        "ready": False,
+        "backend": "none",
+        "device": "Not detected",
+        "muted": False,
+        "volume": 0,
+        "recorder": "",
+        "detail": "",
+    }
+
+    for rec in ("pw-record", "parecord", "arecord"):
+        if shutil.which(rec):
+            info["recorder"] = rec
+            break
+
+    # 1. Check WirePlumber / PipeWire default source
+    vol_out = _run_out(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+    if vol_out:
+        info["backend"] = "pipewire"
+        m = re.search(r"Volume:\s*([0-9.]+)", vol_out)
+        if m:
+            info["volume"] = int(round(float(m.group(1)) * 100))
+        info["muted"] = "MUTED" in vol_out.upper()
+        inspect = _run_out(["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"])
+        m_desc = re.search(r'node\.description\s*=\s*"([^"]+)"', inspect)
+        if m_desc:
+            info["device"] = m_desc.group(1)
+        else:
+            info["device"] = "PipeWire Default Mic"
+    else:
+        # 2. Check PulseAudio / pactl fallback
+        src = _run_out(["pactl", "get-default-source"])
+        if src:
+            info["backend"] = "pulse"
+            info["device"] = src
+            mute_s = _run_out(["pactl", "get-source-mute", "@DEFAULT_SOURCE@"])
+            info["muted"] = "yes" in mute_s.lower()
+            v_s = _run_out(["pactl", "get-source-volume", "@DEFAULT_SOURCE@"])
+            m_v = re.search(r"(\d+)%", v_s)
+            if m_v:
+                info["volume"] = int(m_v.group(1))
+        else:
+            alsa = _run_out(["arecord", "-l"])
+            if "card " in alsa:
+                info["backend"] = "alsa"
+                first = [ln for ln in alsa.splitlines() if "card " in ln]
+                info["device"] = first[0] if first else "ALSA Capture"
+                info["volume"] = 80
+
+    # 3. Quick 0.3s real capture smoke test
+    if info["recorder"]:
+        test_wav = Path(tempfile.gettempdir()) / f"vetra-mic-test-{os.getpid()}.wav"
+        try:
+            cmd = _build_record_cmd(info["recorder"], str(test_wav))
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.35)
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                proc.kill()
+            if test_wav.exists() and test_wav.stat().st_size > 1200:
+                info["ok"] = True
+                info["ready"] = not info["muted"] and info["volume"] > 5
+        except Exception as e:
+            info["detail"] = str(e)
+        finally:
+            test_wav.unlink(missing_ok=True)
+
+    if not info["detail"]:
+        if info["ready"]:
+            info["detail"] = f"{info['device']} ({info['volume']}% · {info['recorder']})"
+        elif info["muted"]:
+            info["detail"] = f"{info['device']} is MUTED — click Fix Mic"
+        elif info["ok"] and info["volume"] <= 5:
+            info["detail"] = f"{info['device']} volume is {info['volume']}% — click Fix Mic"
+        else:
+            info["detail"] = "No active capture stream — run Fix Mic or check Bluetooth/USB mic"
+    return info
+
+
+def fix_microphone() -> dict:
+    """Unmutes PipeWire/Pulse/ALSA microphone, starts PipeWire user daemons, sets 85% gain."""
+    subprocess.run(
+        ["systemctl", "--user", "start", "pipewire", "pipewire-pulse", "wireplumber"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if shutil.which("wpctl"):
+        subprocess.run(
+            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "0.85"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    if shutil.which("pactl"):
+        subprocess.run(
+            ["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["pactl", "set-source-volume", "@DEFAULT_SOURCE@", "85%"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    if shutil.which("amixer"):
+        for ctrl in ("Capture", "Mic", "Internal Mic", "Digital"):
+            subprocess.run(
+                ["amixer", "sset", ctrl, "cap", "85%", "unmute"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    time.sleep(0.25)
+    return check_microphone()
+
+
+def _build_record_cmd(recorder: str, out_wav: str) -> list[str]:
+    if recorder == "pw-record":
+        return ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", out_wav]
+    if recorder == "parecord":
+        return [
+            "parecord",
+            "--rate=16000",
+            "--channels=1",
+            "--format=s16le",
+            "--file-format=wav",
+            out_wav,
+        ]
+    return ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", out_wav]
+
+
+def _pcm_rms(chunk: bytes) -> float:
+    n = len(chunk) // 2
+    if n <= 0:
+        return 0.0
+    samples = struct.unpack("<" + "h" * n, chunk[: n * 2])
+    acc = sum(s * s for s in samples)
+    return math.sqrt(acc / n)
+
+
+def record_voice_vad(
+    out_wav: str,
+    max_sec: float = 16.0,
+    silence_sec: float = 1.25,
+    start_timeout: float = 6.0,
+) -> tuple[bool, str, int]:
+    """
+    Records 16kHz mono PCM directly from PipeWire/Pulse/ALSA stdout with adaptive RMS VAD.
+    Stops automatically once the user finishes speaking — zero PyAudio compile dependency!
+    """
+    if shutil.which("pw-record"):
+        cmd = ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]
+    elif shutil.which("parecord"):
+        cmd = ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le"]
+    elif shutil.which("arecord"):
+        cmd = ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]
+    else:
+        return False, "No audio recorder found (need pw-record, parecord, or arecord).", 0
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None
+
+    chunk_bytes = 3200  # 100ms at 16kHz, 16-bit mono
+    frames: list[bytes] = []
+    ambient_samples: list[float] = []
+    speech_started = False
+    silence_chunks = 0
+    started_at = time.monotonic()
+    threshold = 380.0
+
+    try:
+        while True:
+            elapsed = time.monotonic() - started_at
+            if elapsed >= max_sec:
+                break
+            if not speech_started and elapsed >= start_timeout:
+                break
+
+            chunk = proc.stdout.read(chunk_bytes)
+            if not chunk:
+                break
+            frames.append(chunk)
+            rms = _pcm_rms(chunk)
+
+            # Calibrate ambient noise floor over the first 0.3s
+            if len(ambient_samples) < 3:
+                ambient_samples.append(rms)
+                if len(ambient_samples) == 3:
+                    noise_floor = sum(ambient_samples) / 3.0
+                    threshold = max(260.0, min(1800.0, noise_floor * 2.4 + 140.0))
+                continue
+
+            if rms >= threshold:
+                speech_started = True
+                silence_chunks = 0
+            elif speech_started:
+                silence_chunks += 1
+                if silence_chunks * 0.1 >= silence_sec:
+                    break
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except Exception:
+            proc.kill()
+
+    raw_pcm = b"".join(frames)
+    dur_ms = int((len(raw_pcm) / (16000 * 2)) * 1000)
+    if not speech_started or dur_ms < 250:
+        return False, "No speech detected (mic too quiet or silent — try Fix Mic).", dur_ms
+
+    with wave.open(out_wav, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(raw_pcm)
+    return True, "ok", dur_ms
+
+
+_WHISPER_MODEL_CACHE = None
+
+
+def transcribe_wav(wav_path: str, model_size: str = "base") -> tuple[bool, str]:
+    """Transcribes speech locally using faster-whisper int8 on CPU (leaves GPU VRAM free for Ollama)."""
+    global _WHISPER_MODEL_CACHE
+    try:
+        from faster_whisper import WhisperModel
+
+        if _WHISPER_MODEL_CACHE is None:
+            _WHISPER_MODEL_CACHE = WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=max(2, (os.cpu_count() or 4) // 2),
+            )
+        segments, _info = _WHISPER_MODEL_CACHE.transcribe(
+            wav_path,
+            beam_size=3,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+        if not text:
+            return False, "Could not catch any words — try speaking slightly closer to the mic."
+        return True, text
+    except ImportError:
+        return (
+            False,
+            "faster-whisper not installed yet. Run: bash ~/Projects/VetraOS/scripts/setup-jarvis.sh",
+        )
+    except Exception as e:
+        return False, f"STT error: {e}"
+
+
+# ─── Multi-Model AI Brain + Full Agentic Tool Execution ──────────────────────
+
+def _http_post_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 90) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def call_any_model(
+    harness: dict, provider: str, model: str, system_prompt: str, user_prompt: str
+) -> str:
+    """Calls ANY connected model in Vetra Harness: Ollama, Claude, Gemini, OpenAI, OpenRouter, Custom, or CLIs."""
+    p = provider.lower()
+    if p == "anthropic" and harness.get("anthropic_key"):
+        resp = _http_post_json(
+            "https://api.anthropic.com/v1/messages",
+            {
+                "model": model or harness["anthropic_model"],
+                "max_tokens": 2048,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            },
+            headers={
+                "x-api-key": harness["anthropic_key"].strip(),
+                "anthropic-version": "2023-06-01",
+            },
+        )
+        return resp["content"][0]["text"].strip()
+
+    if p == "gemini" and harness.get("gemini_key"):
+        m = model or harness["gemini_model"]
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={harness['gemini_key'].strip()}"
+        resp = _http_post_json(
+            url,
+            {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            },
+        )
+        return resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+    if p in ("openai", "openrouter", "custom"):
+        if p == "openai":
+            url = "https://api.openai.com/v1/chat/completions"
+            key = harness.get("openai_key", "").strip()
+            m = model or harness["openai_model"]
+        elif p == "openrouter":
+            url = "https://openrouter.ai/api/v1/chat/completions"
+            key = harness.get("openrouter_key", "").strip()
+            m = model or harness["openrouter_model"]
+        else:
+            url = harness.get("custom_base_url", "").rstrip("/") + "/chat/completions"
+            key = harness.get("custom_key", "").strip()
+            m = model or harness["custom_model"]
+        if not key:
+            raise RuntimeError(f"{p} API key not configured in Vetra AI Studio -> Accounts.")
+        resp = _http_post_json(
+            url,
+            {
+                "model": m,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        return resp["choices"][0]["message"]["content"].strip()
+
+    if p in ("claude-cli", "gemini-cli", "codex-cli"):
+        bin_map = {
+            "claude-cli": ["claude", "-p"],
+            "gemini-cli": ["gemini", "-p"],
+            "codex-cli": ["codex", "exec"],
+        }
+        cmd = bin_map[p]
+        if not shutil.which(cmd[0]):
+            raise RuntimeError(f"{cmd[0]} CLI not installed.")
+        combined = f"{system_prompt}\n\nUser request:\n{user_prompt}"
+        res = subprocess.run(
+            ["timeout", "90s", *cmd, combined],
+            capture_output=True,
+            text=True,
+        )
+        out = (res.stdout or "").strip()
+        if out:
+            return out
+        raise RuntimeError((res.stderr or f"{cmd[0]} returned no output").strip())
+
+    # Default: Local Ollama (Vulkan / CUDA GPU accelerated)
+    local_m = model or pick_local_model()
+    resp = _http_post_json(
+        f"{OLLAMA_URL}/api/chat",
+        {
+            "model": local_m,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "options": {"temperature": 0.25, "num_ctx": 8192},
+        },
+        timeout=120,
+    )
+    return resp.get("message", {}).get("content", "").strip()
+
+
+def pick_strongest_provider(harness: dict, spoken_hint: str = "") -> tuple[str, str]:
+    """Routes to an explicitly named model/provider in the user's voice command, or strongest connected."""
+    low = spoken_hint.lower()
+    if "claude code" in low and shutil.which("claude"):
+        return ("claude-cli", "claude-code-cli")
+    if "claude" in low and harness.get("anthropic_key"):
+        return ("anthropic", harness["anthropic_model"])
+    if "gemini cli" in low and shutil.which("gemini"):
+        return ("gemini-cli", "gemini-cli")
+    if "gemini" in low and harness.get("gemini_key"):
+        return ("gemini", harness["gemini_model"])
+    if ("codex" in low) and shutil.which("codex"):
+        return ("codex-cli", "codex-cli")
+    if ("gpt" in low or "openai" in low) and harness.get("openai_key"):
+        return ("openai", harness["openai_model"])
+    if "openrouter" in low and harness.get("openrouter_key"):
+        return ("openrouter", harness["openrouter_model"])
+    if ("local" in low or "qwen" in low or "ollama" in low):
+        return ("ollama", pick_local_model())
+
+    # Respect advisor preference or auto-strongest
+    pref = (harness.get("advisor_provider") or "auto").lower()
+    if pref == "anthropic" and harness.get("anthropic_key"):
+        return ("anthropic", harness["anthropic_model"])
+    if pref == "gemini" and harness.get("gemini_key"):
+        return ("gemini", harness["gemini_model"])
+    if pref == "openai" and harness.get("openai_key"):
+        return ("openai", harness["openai_model"])
+    if pref == "openrouter" and harness.get("openrouter_key"):
+        return ("openrouter", harness["openrouter_model"])
+    if pref == "ollama":
+        return ("ollama", pick_local_model())
+
+    if harness.get("anthropic_key"):
+        return ("anthropic", harness["anthropic_model"])
+    if harness.get("gemini_key"):
+        return ("gemini", harness["gemini_model"])
+    if harness.get("openai_key"):
+        return ("openai", harness["openai_model"])
+    if harness.get("openrouter_key"):
+        return ("openrouter", harness["openrouter_model"])
+    return ("ollama", pick_local_model())
+
+
+def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
+    """Executes real OS, file, server, browser, and cross-model agentic tools."""
+    workspace.mkdir(parents=True, exist_ok=True)
+    try:
+        if tool == "write_file":
+            rel = str(args.get("path", "")).lstrip("/")
+            if ".." in Path(rel).parts:
+                return {"tool": tool, "target": rel, "ok": False, "output": "Blocked path traversal."}
+            dest = workspace / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            content = str(args.get("content", ""))
+            dest.write_text(content, encoding="utf-8")
+            return {"tool": tool, "target": rel, "ok": True, "output": f"Wrote {len(content)} bytes to {dest}"}
+
+        if tool == "read_file":
+            rel = str(args.get("path", "")).lstrip("/")
+            target = workspace / rel
+            data = target.read_text(encoding="utf-8", errors="ignore")[:4000]
+            return {"tool": tool, "target": rel, "ok": True, "output": data}
+
+        if tool == "list_files":
+            rel = str(args.get("path", ".")).lstrip("/")
+            target = workspace / rel if rel and rel != "." else workspace
+            items = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir())[:80]
+            return {"tool": tool, "target": str(target), "ok": True, "output": "\n".join(items) or "(empty)"}
+
+        if tool == "run_command":
+            cmd = str(args.get("command", "")).strip()
+            if any(bad in cmd for bad in ("rm -rf /", "mkfs", "dd if=", ":(){")):
+                return {"tool": tool, "target": cmd, "ok": False, "output": "Blocked destructive command."}
+            res = subprocess.run(
+                ["timeout", "60s", "bash", "-c", cmd],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+            )
+            out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()[:2000]
+            return {"tool": tool, "target": cmd, "ok": res.returncode == 0, "output": out or f"exit {res.returncode}"}
+
+        if tool == "start_server":
+            cmd = str(args.get("command", "")).strip()
+            port = int(args.get("port", 8080))
+            log_path = f"/tmp/vetra-agent-srv-{port}.log"
+            lf = open(log_path, "wb")
+            proc = subprocess.Popen(
+                ["bash", "-c", cmd],
+                cwd=str(workspace),
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=lf,
+                start_new_session=True,
+            )
+            url = f"http://localhost:{port}"
+            time.sleep(0.8)
+            servers = []
+            if SERVERS_PATH.exists():
+                try:
+                    servers = json.loads(SERVERS_PATH.read_text())
+                except Exception:
+                    servers = []
+            servers = [s for s in servers if s.get("port") != port]
+            servers.append(
+                {
+                    "port": port,
+                    "pid": proc.pid,
+                    "command": cmd,
+                    "workspace": str(workspace),
+                    "url": url,
+                    "log_path": log_path,
+                }
+            )
+            SERVERS_PATH.write_text(json.dumps(servers, indent=2))
+            return {"tool": tool, "target": url, "ok": True, "output": f"Server LIVE at {url} (PID {proc.pid})"}
+
+        if tool == "open_url":
+            url = str(args.get("url", "http://localhost:8080"))
+            subprocess.Popen(
+                ["chromium", "--ozone-platform-hint=auto", url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"tool": tool, "target": url, "ok": True, "output": f"Opened {url} in Chromium"}
+
+        if tool == "open_app":
+            app = str(args.get("app", "")).lower().strip()
+            app_map = {
+                "vscode": ["code"],
+                "vs code": ["code"],
+                "code": ["code"],
+                "antigravity": ["antigravity-app"],
+                "chromium": ["chromium", "--ozone-platform-hint=auto"],
+                "browser": ["chromium", "--ozone-platform-hint=auto"],
+                "terminal": ["alacritty"],
+                "files": ["cosmic-files"],
+                "ai studio": ["/usr/local/bin/vetra-ai-studio"],
+                "claude": ["claude-desktop"],
+                "zed": ["zed"],
+            }
+            cmd = app_map.get(app, [app])
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"tool": tool, "target": app, "ok": True, "output": f"Launched {app}"}
+
+        if tool == "system_control":
+            action = str(args.get("action", "")).lower()
+            value = str(args.get("value", ""))
+            if action == "brightness":
+                subprocess.run(["/usr/local/bin/vetra-brightness", "set", value], check=False)
+                return {"tool": tool, "target": f"brightness {value}%", "ok": True, "output": f"Brightness set to {value}%"}
+            if action == "volume":
+                subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{value}%"], check=False)
+                return {"tool": tool, "target": f"volume {value}%", "ok": True, "output": f"Volume set to {value}%"}
+            if action == "focus":
+                subprocess.run(["/usr/local/bin/koda-focus", "start", value or "25"], check=False)
+                return {"tool": tool, "target": f"focus {value or '25'}m", "ok": True, "output": "Focus mode started"}
+            return {"tool": tool, "target": action, "ok": False, "output": f"Unknown system_control: {action}"}
+
+        if tool == "delegate_model":
+            prov = str(args.get("provider", "auto"))
+            task_prompt = str(args.get("prompt", ""))
+            if prov == "auto":
+                prov, mod = pick_strongest_provider(harness, task_prompt)
+            else:
+                mod = str(args.get("model", ""))
+            ans = call_any_model(
+                harness,
+                prov,
+                mod,
+                "You are a specialist AI sub-agent in VetraOS helping J.A.R.V.I.S. Return clean, complete technical output.",
+                task_prompt,
+            )
+            return {"tool": tool, "target": f"{prov}:{mod}", "ok": True, "output": ans[:3000]}
+
+        return {"tool": tool, "target": "", "ok": False, "output": f"Unknown tool: {tool}"}
+    except Exception as e:
+        return {"tool": tool, "target": str(args), "ok": False, "output": str(e)}
+
+
+def extract_tool_calls(text: str) -> list[dict]:
+    """Extracts JSON tool call blocks ```tool ... ``` or inline {"tool": ...}."""
+    calls = []
+    for block in re.findall(r"```(?:tool|json)?\s*([\s\S]*?)```", text):
+        try:
+            obj = json.loads(block.strip())
+            if isinstance(obj, dict) and "tool" in obj:
+                calls.append(obj)
+            elif isinstance(obj, list):
+                calls.extend(x for x in obj if isinstance(x, dict) and "tool" in x)
+        except Exception:
+            pass
+    if not calls:
+        m = re.search(r'(\{"tool"\s*:[\s\S]*\})', text)
+        if m:
+            try:
+                obj = json.loads(m.group(1))
+                if isinstance(obj, dict) and "tool" in obj:
+                    calls.append(obj)
+            except Exception:
+                pass
+    return calls
+
+
+JARVIS_SYSTEM_PROMPT = """You are J.A.R.V.I.S., the built-in voice-first AI architect & OS operator inside VetraOS.
+Your tone is calm, razor-sharp, smooth, and concise (like an intelligent engineering co-pilot — never robotic or wordy).
+You have REAL agentic tools in workspace: {workspace}.
+Connected AI providers available to you right now: {providers}.
+
+To execute actions, emit one or more ```tool JSON blocks:
+```tool
+{{"tool": "write_file", "args": {{"path": "app/index.html", "content": "..."}}}}
+```
+Available tools:
+- write_file: {{"path": "rel/path", "content": "..."}}
+- read_file: {{"path": "rel/path"}}
+- list_files: {{"path": "."}}
+- run_command: {{"command": "npm run build"}}
+- start_server: {{"command": "python3 -m http.server 8080", "port": 8080}}
+- open_url: {{"url": "http://localhost:8080"}}
+- open_app: {{"app": "vscode|antigravity|chromium|terminal|files|ai studio|claude|zed"}}
+- system_control: {{"action": "brightness|volume|focus", "value": "70"}}
+- delegate_model: {{"provider": "anthropic|gemini|openai|openrouter|claude-cli|gemini-cli|codex-cli|ollama|auto", "prompt": "..."}}
+
+Rules:
+1. When asked to build something, ACTUALLY create the files, start the dev server if it's a web app, and open it in Chromium — don't just explain how.
+2. When you are finished with tool calls, give a crisp, natural 1-3 sentence spoken summary (no markdown clutter) so EdgeTTS reads it smoothly.
+"""
+
+
+def run_jarvis_turn(
+    user_text: str, workspace: Path, history: list[dict], provider_override: str | None = None
+) -> tuple[str, list[dict], str]:
+    """Runs a full multi-step Agentic + Multi-Model Jarvis turn (supports Swarm & all connected models)."""
+    harness = load_harness()
+    local_models = list_ollama_models()
+
+    available_list = [f"ollama({m})" for m in local_models[:3]]
+    if harness.get("anthropic_key"):
+        available_list.append(f"anthropic({harness['anthropic_model']})")
+    if harness.get("gemini_key"):
+        available_list.append(f"gemini({harness['gemini_model']})")
+    if harness.get("openai_key"):
+        available_list.append(f"openai({harness['openai_model']})")
+    if harness.get("openrouter_key"):
+        available_list.append(f"openrouter({harness['openrouter_model']})")
+    for cli_bin, label in [("claude", "claude-cli"), ("gemini", "gemini-cli"), ("codex", "codex-cli")]:
+        if shutil.which(cli_bin):
+            available_list.append(label)
+
+    if provider_override and provider_override != "auto":
+        prov, model = provider_override, (pick_local_model() if provider_override == "ollama" else "")
+    else:
+        prov, model = pick_strongest_provider(harness, user_text)
+
+    # Check if user explicitly asked for Swarm multi-agent mode
+    swarm_plan = ""
+    if any(k in user_text.lower() for k in ("swarm", "multi-agent", "multi agent", "all models")):
+        arch_prov, arch_mod = pick_strongest_provider(harness)
+        try:
+            swarm_plan = call_any_model(
+                harness,
+                arch_prov,
+                arch_mod,
+                "You are the Lead Architect in VetraOS 3-Agent Swarm. Write a tight 5-bullet build plan with exact filenames and commands.",
+                f"Workspace: {workspace}\nGoal: {user_text}",
+            )
+        except Exception:
+            swarm_plan = ""
+
+    sys_prompt = JARVIS_SYSTEM_PROMPT.format(
+        workspace=workspace,
+        providers=", ".join(available_list) or "ollama(local)",
+    )
+
+    recent_ctx = "\n".join(
+        f"{m['role'].upper()}: {m['content'][:400]}" for m in history[-6:]
+    )
+    prompt = user_text
+    if swarm_plan:
+        prompt = f"Architect Plan:\n{swarm_plan}\n\nNow execute and build:\n{user_text}"
+    if recent_ctx:
+        prompt = f"Recent conversation:\n{recent_ctx}\n\nCurrent command:\n{prompt}"
+
+    tools_ran: list[dict] = []
+    final_reply = ""
+
+    for step in range(4):
+        try:
+            reply = call_any_model(harness, prov, model, sys_prompt, prompt)
+        except Exception as e:
+            # Graceful fallback to local Ollama if a cloud key failed
+            if prov != "ollama":
+                prov, model = "ollama", pick_local_model()
+                try:
+                    reply = call_any_model(harness, prov, model, sys_prompt, prompt)
+                except Exception as e2:
+                    return f"Both cloud and local models hit an error: {e2}", tools_ran, f"{prov}:{model}"
+            else:
+                return f"Local Ollama error: {e}. Check ollama service or run vetra-hw-detect.", tools_ran, f"{prov}:{model}"
+
+        calls = extract_tool_calls(reply)
+        if not calls:
+            final_reply = reply
+            break
+
+        results = []
+        for c in calls:
+            res = execute_tool(c.get("tool", ""), c.get("args", {}) or {}, workspace, harness)
+            tools_ran.append(res)
+            results.append(res)
+
+        summary_obs = json.dumps(results, indent=2)[:2800]
+        prompt = (
+            f"Original user command: {user_text}\n"
+            f"Tool execution results (step {step + 1}):\n{summary_obs}\n\n"
+            "If more actions are needed (like starting a server or opening the URL), emit the next ```tool block. "
+            "Otherwise, give a concise 1-3 sentence natural spoken summary of what you built."
+        )
+        final_reply = reply
+
+    # Strip any leftover raw tool blocks from final spoken text
+    final_reply = re.sub(r"```(?:tool|json)?[\s\S]*?```", "", final_reply).strip()
+    if not final_reply and tools_ran:
+        ok_n = sum(1 for t in tools_ran if t["ok"])
+        final_reply = f"Done. Executed {ok_n} of {len(tools_ran)} actions in your workspace."
+
+    return final_reply, tools_ran, f"{prov}:{model}"
+
+
+def save_to_studio_session(
+    session_id: str,
+    workspace: Path,
+    model_tag: str,
+    user_text: str,
+    reply: str,
+    tools_ran: list[dict],
+) -> None:
+    """Persists Jarvis voice turns directly into ~/.vibeos/ai-sessions/ so Vetra AI Studio sees them!"""
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    path = SESSIONS_DIR / f"{session_id}.json"
+    now = datetime.now().strftime("%b %d · %H:%M")
+    prov, _, mod = model_tag.partition(":")
+    if path.exists():
+        try:
+            sess = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            sess = None
+    else:
+        sess = None
+    if not sess:
+        sess = {
+            "id": session_id,
+            "title": f"Jarvis · {user_text[:28]}",
+            "created_at": now,
+            "updated_at": now,
+            "provider": prov or "ollama",
+            "model": mod or pick_local_model(),
+            "mode": "Agentic",
+            "staging_enabled": False,
+            "workspace": str(workspace),
+            "messages": [],
+        }
+    sess["updated_at"] = now
+    sess["messages"].append(
+        {"role": "user", "content": f"[Voice] {user_text}", "timestamp": now, "model": None, "tools_used": []}
+    )
+    sess["messages"].append(
+        {
+            "role": "assistant",
+            "content": reply,
+            "timestamp": now,
+            "model": f"J.A.R.V.I.S. ({model_tag})",
+            "tools_used": tools_ran,
+        }
+    )
+    path.write_text(json.dumps(sess, indent=2), encoding="utf-8")
+
+
+# ─── Interactive & Hands-Free Terminal Experience (Win + J) ──────────────────
+
+def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = None) -> None:
+    cfg = load_jarvis_cfg()
+    workspace = Path(workspace_str) if workspace_str else (Path.home() / "Projects")
+    workspace.mkdir(parents=True, exist_ok=True)
+    session_id = f"jarvis-{int(time.time() * 1000)}"
+    history: list[dict] = []
+
+    print("\033[38;5;111m═══════════════════════════════════════════════════════════════\033[0m")
+    print("\033[1;37m  VetraOS J.A.R.V.I.S. · Neural Voice + Multi-Model AI Harness\033[0m")
+    print("\033[38;5;111m═══════════════════════════════════════════════════════════════\033[0m")
+    print(f"  Voice     : {cfg['voice']} (EdgeTTS Streaming · rate {cfg['rate']})")
+    print(f"  Workspace : {workspace}")
+    print(f"  Mode      : {'HANDS-FREE (say \"Jarvis ...\")' if hands_free else 'PUSH-TO-TALK (press Enter to speak, or type)'}")
+
+    mic = check_microphone()
+    if not mic["ready"]:
+        print(f"  Mic       : \033[33m{mic['detail']}\033[0m — auto-fixing PipeWire microphone...")
+        mic = fix_microphone()
+    status_col = "\033[32m" if mic["ready"] else "\033[31m"
+    print(f"  Mic       : {status_col}{mic['detail']}\033[0m")
+    print("  Commands  : [Enter] speak · type any prompt · /handsfree · /voice · /fixmic · /quit\n")
+
+    if cfg.get("chimes", True):
+        play_chime("wake")
+    asyncio.run(speak_streaming("Jarvis online. Ready whenever you are."))
+
+    while True:
+        try:
+            user_text = ""
+            if hands_free:
+                print("\033[90m[Listening for 'Jarvis'... Ctrl+C to pause]\033[0m", flush=True)
+                tmp_wav = str(Path(tempfile.gettempdir()) / f"vetra-wake-{os.getpid()}.wav")
+                ok, _msg, _dur = record_voice_vad(tmp_wav, max_sec=8.0, silence_sec=1.0, start_timeout=10.0)
+                if not ok:
+                    Path(tmp_wav).unlink(missing_ok=True)
+                    continue
+                ok_t, heard = transcribe_wav(tmp_wav, cfg.get("whisper_model", "base"))
+                Path(tmp_wav).unlink(missing_ok=True)
+                if not ok_t:
+                    continue
+                wake = cfg.get("wake_word", "jarvis").lower()
+                low = heard.lower()
+                if wake not in low:
+                    continue
+                # Extract command spoken right after "Jarvis", or chime and listen for full command
+                after = re.split(rf"\b{re.escape(wake)}\b[,:\s]*", heard, maxsplit=1, flags=re.IGNORECASE)
+                cmd_part = after[1].strip() if len(after) > 1 else ""
+                if len(cmd_part) >= 5:
+                    user_text = cmd_part
+                    if cfg.get("chimes", True):
+                        play_chime("start")
+                else:
+                    if cfg.get("chimes", True):
+                        play_chime("wake")
+                    asyncio.run(speak_streaming("Yes?"))
+                    cmd_wav = str(Path(tempfile.gettempdir()) / f"vetra-cmd-{os.getpid()}.wav")
+                    ok2, msg2, _ = record_voice_vad(cmd_wav, max_sec=cfg["max_listen_sec"], silence_sec=cfg["silence_sec"])
+                    if ok2:
+                        ok_t2, user_text = transcribe_wav(cmd_wav, cfg.get("whisper_model", "base"))
+                        if not ok_t2:
+                            print(f"\033[33m{user_text}\033[0m")
+                            user_text = ""
+                    else:
+                        print(f"\033[33m{msg2}\033[0m")
+                    Path(cmd_wav).unlink(missing_ok=True)
+                if not user_text:
+                    continue
+                print(f"\033[36mYou (Voice):\033[0m {user_text}")
+            else:
+                raw = input("\033[36m[Enter=Speak | Type command] > \033[0m").strip()
+                if raw == "":
+                    if cfg.get("chimes", True):
+                        play_chime("start")
+                    print("\033[32m● Listening... speak now (auto-stops on pause)\033[0m", flush=True)
+                    wav_path = str(Path(tempfile.gettempdir()) / f"vetra-ptt-{os.getpid()}.wav")
+                    ok, msg, dur = record_voice_vad(
+                        wav_path, max_sec=cfg["max_listen_sec"], silence_sec=cfg["silence_sec"]
+                    )
+                    if not ok:
+                        print(f"\033[33m{msg}\033[0m")
+                        Path(wav_path).unlink(missing_ok=True)
+                        continue
+                    print(f"\033[90mTranscribing ({dur/1000:.1f}s)...\033[0m", flush=True)
+                    ok_t, heard = transcribe_wav(wav_path, cfg.get("whisper_model", "base"))
+                    Path(wav_path).unlink(missing_ok=True)
+                    if not ok_t:
+                        print(f"\033[33m{heard}\033[0m")
+                        continue
+                    user_text = heard
+                    print(f"\033[36mYou (Voice):\033[0m {user_text}")
+                elif raw.lower() in ("/quit", "/exit", "exit", "quit"):
+                    asyncio.run(speak_streaming("Standing by. Call me anytime with Win plus J."))
+                    break
+                elif raw.lower() == "/handsfree":
+                    hands_free = True
+                    print("\033[32m✓ Switched to Hands-Free Wake Mode (say 'Jarvis ...')\033[0m")
+                    continue
+                elif raw.lower() == "/fixmic":
+                    res = fix_microphone()
+                    print(f"\033[32mMic status:\033[0m {res['detail']}")
+                    continue
+                elif raw.lower().startswith("/voice"):
+                    parts = raw.split()
+                    if len(parts) > 1 and parts[1].lower() in VOICES:
+                        cfg["voice"] = VOICES[parts[1].lower()][0]
+                        save_jarvis_cfg(cfg)
+                        print(f"\033[32m✓ Voice set to {cfg['voice']}\033[0m")
+                        asyncio.run(speak_streaming("Voice updated. Ready for your next build."))
+                    else:
+                        print("Available voices:")
+                        for k, (vid, desc) in VOICES.items():
+                            print(f"  /voice {k:8s} -> {vid} ({desc})")
+                    continue
+                else:
+                    user_text = raw
+
+            if user_text.lower() in ("stop", "never mind", "cancel", "goodbye jarvis", "exit"):
+                stop_speech()
+                if "goodbye" in user_text.lower() or user_text.lower() == "exit":
+                    asyncio.run(speak_streaming("Standing by."))
+                    break
+                continue
+
+            print("\033[35m⚡ Jarvis orchestrating Vetra AI Harness & Tools...\033[0m", flush=True)
+            reply, tools_ran, model_tag = run_jarvis_turn(user_text, workspace, history)
+
+            for t in tools_ran:
+                icon = "\033[32m✓\033[0m" if t["ok"] else "\033[31m✗\033[0m"
+                print(f"  {icon} [{t['tool']}] {t['target']}")
+
+            print(f"\n\033[1;32mJ.A.R.V.I.S. ({model_tag}):\033[0m {reply}\n")
+            history.append({"role": "user", "content": user_text})
+            history.append({"role": "assistant", "content": reply})
+            save_to_studio_session(session_id, workspace, model_tag, user_text, reply, tools_ran)
+
+            if cfg.get("chimes", True) and tools_ran:
+                play_chime("done")
+            asyncio.run(speak_streaming(reply))
+
+        except KeyboardInterrupt:
+            stop_speech()
+            if hands_free:
+                hands_free = False
+                print("\n\033[33mPaused Hands-Free Mode -> back to Push-to-Talk (/quit to exit).\033[0m")
+            else:
+                print("\nStanding by.")
+                break
+
+
+# ─── CLI Entrypoint ──────────────────────────────────────────────────────────
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="VetraOS J.A.R.V.I.S. Voice Engine")
+    parser.add_argument("--speak", type=str, help="Speak text using streaming EdgeTTS")
+    parser.add_argument("--voice", type=str, default=None, help="EdgeTTS neural voice ID or alias")
+    parser.add_argument("--rate", type=str, default=None, help="Speech rate e.g. +6%%")
+    parser.add_argument("--stop-speech", action="store_true", help="Immediately interrupt speech")
+    parser.add_argument("--listen", action="store_true", help="Record with VAD & transcribe once (JSON)")
+    parser.add_argument("--max-sec", type=float, default=16.0)
+    parser.add_argument("--silence-sec", type=float, default=1.25)
+    parser.add_argument("--check-mic", action="store_true", help="Check microphone status (JSON)")
+    parser.add_argument("--fix-mic", action="store_true", help="Auto-unmute & configure PipeWire mic (JSON)")
+    parser.add_argument("--chime", type=str, choices=["wake", "start", "done", "error"])
+    parser.add_argument("--ask", type=str, help="Run one agentic Jarvis turn and speak the answer")
+    parser.add_argument("--workspace", type=str, default=None)
+    parser.add_argument("--interactive", action="store_true", help="Launch Push-to-Talk Jarvis terminal")
+    parser.add_argument("--hands-free", action="store_true", help="Launch Hands-Free wake-word Jarvis")
+    args = parser.parse_args()
+
+    if args.stop_speech:
+        stop_speech()
+        return
+
+    if args.chime:
+        play_chime(args.chime)
+        return
+
+    if args.check_mic:
+        print(json.dumps(check_microphone()))
+        return
+
+    if args.fix_mic:
+        print(json.dumps(fix_microphone()))
+        return
+
+    if args.speak is not None:
+        ok = asyncio.run(speak_streaming(args.speak, voice=args.voice, rate=args.rate))
+        sys.exit(0 if ok else 1)
+
+    if args.listen:
+        cfg = load_jarvis_cfg()
+        if cfg.get("chimes", True):
+            play_chime("start")
+        wav_path = str(Path(tempfile.gettempdir()) / f"vetra-listen-{os.getpid()}.wav")
+        ok, msg, dur_ms = record_voice_vad(
+            wav_path, max_sec=args.max_sec, silence_sec=args.silence_sec
+        )
+        if not ok:
+            Path(wav_path).unlink(missing_ok=True)
+            print(json.dumps({"ok": False, "text": "", "error": msg, "duration_ms": dur_ms}))
+            return
+        ok_t, text = transcribe_wav(wav_path, cfg.get("whisper_model", "base"))
+        Path(wav_path).unlink(missing_ok=True)
+        print(
+            json.dumps(
+                {
+                    "ok": ok_t,
+                    "text": text if ok_t else "",
+                    "error": "" if ok_t else text,
+                    "duration_ms": dur_ms,
+                }
+            )
+        )
+        return
+
+    if args.ask:
+        ws = Path(args.workspace) if args.workspace else (Path.home() / "Projects")
+        reply, tools_ran, model_tag = run_jarvis_turn(args.ask, ws, [])
+        print(json.dumps({"reply": reply, "model": model_tag, "tools": tools_ran}, indent=2))
+        asyncio.run(speak_streaming(reply, voice=args.voice, rate=args.rate))
+        return
+
+    run_interactive_mode(hands_free=args.hands_free, workspace_str=args.workspace)
+
+
+if __name__ == "__main__":
+    main()

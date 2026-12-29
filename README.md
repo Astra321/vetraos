@@ -36,6 +36,7 @@ Most developer Linux distros ship empty, burn 2–4 GB of RAM at idle, and leave
 | :--- | :--- |
 | **Native Rust Smooth Shell** | `koda-bar` + `koda-panel` built on Iced 0.13 + `wlr-layer-shell` + `zwlr_foreign_toplevel_manager_v1` (0% idle CPU, Spotlight 2.0, Control Center, Port Radar, Clipboard Vault, Snip + Tesseract OCR) |
 | **Vetra AI Studio (Universal Harness)** | Two-sided persistent chat (`~/.vibeos/ai-sessions/`), **4 modes** (`Chat`, `Agent`, `Advisor`, `3-Agent Swarm`), **Safe Staging** (`.vetra-staging/` preview/apply), connects **Local Ollama** + **Claude / Gemini / OpenAI / OpenRouter / Custom** + **Claude Code / Gemini / Codex CLIs** |
+| **Vetra J.A.R.V.I.S. Voice Mode (`Win + J`)** | Smooth streaming **EdgeTTS** neural voice (`en-GB-RyanNeural`, multilingual EN/AR, Egyptian Arabic) + local **`faster-whisper`** STT + PipeWire mic auto-fix — speaks & executes builds across **all connected local + cloud AI models & agentic tools** (Push-to-Talk or Hands-Free `"Hey Jarvis"`) |
 | **24 Baked-In Offline UI Components** | **Vetra Hub → UI Vault** (`Win + K`): offline React Bits, Shadcn/Radix, and Motion/Obsidian `.tsx` components (`SplitText`, `SpotlightCard`, `TiltedCard`, `FloatingDock`, `CommandPalette`, `BentoGrid`, etc.) with 1-click Copy TSX or Drop to `~/Projects` |
 | **200+ Synced AI Coding Skills** | Pre-synced across Antigravity, Claude Code, OpenCode, Aider, Goose, and VS Code |
 | **Windows `.exe` Compatibility** | Wine 12 + Linux `/dev/ntsync` + DXVK + double-click `.exe`/`.msi` runner (`vibe-exe`) + safe Windows `C:` bridge |
