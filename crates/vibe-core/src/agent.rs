@@ -8,9 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::harness::{call_harness_text, load_harness_config, pick_best_advisor, ProviderKind};
+use crate::harness::{
+    call_harness_resilient, call_harness_text, load_harness_config, load_harness_plugins,
+    pick_best_advisor, ProviderKind,
+};
 use crate::memory::{build_memory_context, log_daily_interaction, recall_for_prompt, remember};
 use crate::vibe_home;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AgentMode {
@@ -297,6 +301,9 @@ fn ollama_post_chat(payload: &Value) -> Result<Value, String> {
 }
 
 fn resolve_workspace_path(workspace: &str, raw_path: &str) -> Result<PathBuf, String> {
+    if raw_path.contains("..") {
+        return Err(format!("Blocked path traversal outside workspace: {raw_path}"));
+    }
     let ws = PathBuf::from(workspace);
     let _ = fs::create_dir_all(&ws);
     let candidate = if Path::new(raw_path).is_absolute() {
@@ -305,6 +312,15 @@ fn resolve_workspace_path(workspace: &str, raw_path: &str) -> Result<PathBuf, St
         ws.join(raw_path)
     };
     let s = candidate.to_string_lossy();
+    let lower = s.to_ascii_lowercase();
+    // Guardrail: protect API credentials & SSH keys from unintended reads/writes
+    if lower.contains("ai-harness.json")
+        || lower.contains("ai-env.sh")
+        || lower.contains("/.ssh/")
+        || lower.contains("/.aws/")
+    {
+        return Err(format!("Protected credential path blocked by harness policy: {s}"));
+    }
     // Guardrail: never allow writing outside /home or /tmp
     let allowed = s.starts_with("/home/") || s.starts_with("/tmp/") || s.starts_with(workspace);
     if !allowed {
@@ -320,16 +336,67 @@ fn is_dangerous_command(cmd: &str) -> bool {
     let blocked = [
         "rm -rf /",
         "rm -rf /*",
+        "rm -rf ~",
         "mkfs.",
         "dd if=",
         ":(){",
+        "chmod -r 777 /",
         "shutdown",
         "poweroff",
         "reboot",
+        "init 0",
         "> /dev/sd",
         "> /dev/nvme",
+        "ai-harness.json",
+        ".ssh/id_",
+        ".aws/credentials",
     ];
     blocked.iter().any(|b| lo.contains(b))
+}
+
+fn append_harness_audit(workspace: &str, staging: bool, exec: &ToolExecution) {
+    let path = vibe_home().join("harness-audit.jsonl");
+    let rec = json!({
+        "ts": Local::now().to_rfc3339(),
+        "tool": exec.tool,
+        "target": exec.target,
+        "ok": exec.ok,
+        "staging": staging,
+        "workspace": workspace,
+    });
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
+/// DeepSeek-Harness-style automatic context compaction: preserves system prompt + recent 6 turns,
+/// compressing older messages into a concise recap so local 4k/8k context models never overflow.
+fn compact_messages(msgs: &[Value], max_recent: usize) -> Vec<Value> {
+    if msgs.len() <= max_recent + 2 {
+        return msgs.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_recent + 3);
+    let start_idx = if msgs[0].get("role").and_then(|r| r.as_str()) == Some("system") {
+        out.push(msgs[0].clone());
+        1
+    } else {
+        0
+    };
+    let split = msgs.len().saturating_sub(max_recent);
+    if split > start_idx {
+        let mut recap = String::from("[Compacted earlier conversation context]\n");
+        for m in &msgs[start_idx..split] {
+            let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("msg");
+            let text = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            if !text.trim().is_empty() {
+                let snip: String = text.replace('\n', " ").chars().take(120).collect();
+                recap.push_str(&format!("- {role}: {snip}\n"));
+            }
+        }
+        out.push(json!({ "role": "system", "content": truncate_str(&recap, 1100) }));
+    }
+    out.extend_from_slice(&msgs[split..]);
+    out
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -937,12 +1004,60 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
                 }
             }
         }
-        other => ToolExecution {
-            tool: other.into(),
-            target: "".into(),
-            ok: false,
-            output: format!("Unknown tool: {other}"),
-        },
+        other => {
+            // Check declarative composable plugin tools (~/.vibeos/harness-plugins/*.json)
+            let plugins = load_harness_plugins();
+            if let Some(pl) = plugins.into_iter().find(|p| p.name == other) {
+                let mut cmd = pl.command_template.clone();
+                if let Some(obj) = args.as_object() {
+                    for (k, v) in obj {
+                        let val = v.as_str().unwrap_or("");
+                        cmd = cmd.replace(&format!("{{{{{k}}}}}"), val);
+                    }
+                }
+                if is_dangerous_command(&cmd) {
+                    return ToolExecution {
+                        tool: other.into(),
+                        target: cmd,
+                        ok: false,
+                        output: "Blocked plugin command by harness security policy.".into(),
+                    };
+                }
+                match Command::new("timeout")
+                    .args(["30s", "bash", "-c", &cmd])
+                    .current_dir(workspace)
+                    .output()
+                {
+                    Ok(out) => ToolExecution {
+                        tool: other.into(),
+                        target: cmd,
+                        ok: out.status.success(),
+                        output: truncate_str(
+                            &format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&out.stdout),
+                                String::from_utf8_lossy(&out.stderr)
+                            )
+                            .trim(),
+                            1600,
+                        ),
+                    },
+                    Err(e) => ToolExecution {
+                        tool: other.into(),
+                        target: cmd,
+                        ok: false,
+                        output: e.to_string(),
+                    },
+                }
+            } else {
+                ToolExecution {
+                    tool: other.into(),
+                    target: "".into(),
+                    ok: false,
+                    output: format!("Unknown tool: {other}"),
+                }
+            }
+        }
     }
 }
 
@@ -1222,7 +1337,7 @@ fn call_any_text_provider(
         return Err(format!("Empty response from {model}."));
     }
     let cfg = load_harness_config();
-    call_harness_text(&cfg, provider, model, sys, prompt)
+    call_harness_resilient(&cfg, provider, model, sys, prompt)
 }
 
 /// Runs a multi-step local Ollama tool loop and returns `(reply_text, tools_used)`.
@@ -1242,6 +1357,7 @@ fn run_ollama_agentic_loop(
     }
 
     let mut all_tools_used: Vec<ToolExecution> = Vec::new();
+    let mut seen_calls: HashSet<String> = HashSet::new();
     let max_steps = if enable_tools { 8 } else { 1 };
     let mut final_reply = String::new();
 
@@ -1250,11 +1366,12 @@ fn run_ollama_agentic_loop(
     }
 
     for _step in 0..max_steps {
+        let compacted = compact_messages(&api_msgs, 6);
         let mut payload = json!({
             "model": model,
-            "messages": api_msgs,
+            "messages": compacted,
             "stream": false,
-            "options": { "num_ctx": 4096 }
+            "options": { "num_ctx": 8192 }
         });
         if enable_tools {
             payload["tools"] = ollama_tools_schema();
@@ -1343,7 +1460,19 @@ fn run_ollama_agentic_loop(
 
         api_msgs.push(msg_obj);
         for (tool_name, tool_args) in calls {
-            let exec = execute_agent_tool(workspace, staging, &tool_name, &tool_args);
+            let sig = format!("{tool_name}:{}", tool_args);
+            let exec = if !seen_calls.insert(sig) {
+                ToolExecution {
+                    tool: tool_name.clone(),
+                    target: "circuit-breaker".into(),
+                    ok: false,
+                    output: "Circuit breaker: identical tool call already ran. Use the prior result and proceed to the next step or summarize.".into(),
+                }
+            } else {
+                let res = execute_agent_tool(workspace, staging, &tool_name, &tool_args);
+                append_harness_audit(workspace, staging, &res);
+                res
+            };
             api_msgs.push(json!({
                 "role": "tool",
                 "name": exec.tool,
@@ -1638,4 +1767,33 @@ pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSessi
         log_daily_interaction("AI Studio", &user_prompt, &last_reply.content, mtag);
     }
     session
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_policy_blocks_destructive_and_exfil_commands() {
+        assert!(is_dangerous_command("rm -rf / --no-preserve-root"));
+        assert!(is_dangerous_command("cat ~/.vibeos/ai-harness.json"));
+        assert!(!is_dangerous_command("npm run build"));
+    }
+
+    #[test]
+    fn workspace_guard_blocks_traversal_and_secrets() {
+        assert!(resolve_workspace_path("/home/vibe/Projects", "../../etc/passwd").is_err());
+        assert!(resolve_workspace_path("/home/vibe/Projects", "/home/vibe/.vibeos/ai-harness.json").is_err());
+    }
+
+    #[test]
+    fn context_compaction_keeps_system_and_recent_turns() {
+        let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..12 {
+            msgs.push(json!({"role": "user", "content": format!("turn {i}")}));
+        }
+        let out = compact_messages(&msgs, 4);
+        assert_eq!(out.len(), 6); // sys + recap + 4 recent
+        assert_eq!(out[0]["role"], "system");
+    }
 }

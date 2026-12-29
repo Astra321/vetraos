@@ -347,7 +347,9 @@ pub fn window_matches_pinned(pinned_id: &str, win: &WindowInfo) -> bool {
         }
         "zed" => aid.contains("zed") || title.ends_with("— zed") || title.ends_with("- zed"),
         "files" => {
-            aid.contains("thunar")
+            aid.contains("vetra-files")
+                || title.contains("vetra files")
+                || aid.contains("thunar")
                 || aid.contains("cosmic-files")
                 || aid.contains("file-manager")
                 || title.contains("thunar")

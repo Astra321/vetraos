@@ -427,16 +427,15 @@ impl Application for KodaBar {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        // 1. Left Island — Transparent Vector KodaOS Prism Emblem
-        //    Left-click = Spotlight 2.0 | Right-click = Win+X Quick Menu
+        // 1. Unified Floating Obsidian Glass Dock (Start + Apps + Compact Tools — macOS / Linear cohesion)
         let start_active = matches!(self.active_panel.as_deref(), Some("start" | "winx"));
         let start_icon: Element<'_, Message> = if let Some(handle) = self.icons.get("koda") {
             image(handle)
-                .width(Length::Fixed(26.0))
-                .height(Length::Fixed(26.0))
+                .width(Length::Fixed(25.0))
+                .height(Length::Fixed(25.0))
                 .into()
         } else {
-            text("❖").size(18).color(ACCENT_SKY).into()
+            text("❖").size(17).color(Color::WHITE).into()
         };
 
         let left_btn = mouse_area(
@@ -447,10 +446,20 @@ impl Application for KodaBar {
         )
         .on_right_press(Message::TogglePanel("winx".into()));
 
-        let left_island = container(left_btn).padding(4).style(glass_island_style);
+        let v_sep = || {
+            container(Space::with_width(1))
+                .height(Length::Fixed(22.0))
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(
+                        1.0, 1.0, 1.0, 0.12,
+                    ))),
+                    ..Default::default()
+                })
+        };
 
-        // 2. Center Island — Real-Icon Smooth Dock + Dynamic Open/Minimized Windows
-        let mut dock_row = row![].spacing(4).align_y(Alignment::Center);
+        let mut dock_row = row![left_btn, Space::with_width(2), v_sep(), Space::with_width(2)]
+            .spacing(3)
+            .align_y(Alignment::Center);
         for app in &self.pinned_apps {
             let matching: Vec<&WindowInfo> = self
                 .windows
@@ -462,17 +471,17 @@ impl Application for KodaBar {
 
             let icon_el: Element<'_, Message> = if let Some(handle) = self.icons.for_app(app) {
                 image(handle)
-                    .width(Length::Fixed(25.0))
-                    .height(Length::Fixed(25.0))
+                    .width(Length::Fixed(24.0))
+                    .height(Length::Fixed(24.0))
                     .into()
             } else {
-                text(&app.icon_badge).size(11).color(ACCENT_SKY).into()
+                text(&app.icon_badge).size(11).color(TEXT_SECONDARY).into()
             };
 
             let (ind_str, ind_col) = if focused {
-                ("━━━", ACCENT_SKY)
+                ("━━", Color::from_rgb(0.96, 0.96, 0.98))
             } else if open {
-                ("•", Color::from_rgba(0.45, 0.85, 1.0, 0.85))
+                ("•", Color::from_rgba(1.0, 1.0, 1.0, 0.55))
             } else {
                 ("•", Color::TRANSPARENT)
             };
@@ -492,7 +501,7 @@ impl Application for KodaBar {
             let tip = tooltip(
                 btn,
                 container(text(&app.name).size(11))
-                    .padding([4, 8])
+                    .padding([5, 9])
                     .style(glass_island_style),
                 tooltip::Position::Top,
             )
@@ -514,31 +523,22 @@ impl Application for KodaBar {
             .collect();
 
         if !dynamic_windows.is_empty() {
-            dock_row = dock_row.push(
-                container(Space::with_width(1))
-                    .height(Length::Fixed(22.0))
-                    .style(|_| container::Style {
-                        background: Some(iced::Background::Color(Color::from_rgba(
-                            1.0, 1.0, 1.0, 0.14,
-                        ))),
-                        ..Default::default()
-                    }),
-            );
+            dock_row = dock_row.push(v_sep());
             for win in dynamic_windows {
                 let focused = win.activated && !win.minimized;
                 let (ind_str, ind_col) = if focused {
-                    ("━━━", ACCENT_AMBER)
+                    ("━━", Color::from_rgb(0.96, 0.96, 0.98))
                 } else {
-                    ("•", Color::from_rgba(0.98, 0.76, 0.28, 0.85))
+                    ("•", Color::from_rgba(1.0, 1.0, 1.0, 0.50))
                 };
                 let icon_el: Element<'_, Message> =
                     if let Some(handle) = self.icons.for_window(&win.app_id, &win.title) {
                         image(handle)
-                            .width(Length::Fixed(24.0))
-                            .height(Length::Fixed(24.0))
+                            .width(Length::Fixed(23.0))
+                            .height(Length::Fixed(23.0))
                             .into()
                     } else {
-                        text("◻").size(16).color(ACCENT_AMBER).into()
+                        text("◻").size(15).color(TEXT_SECONDARY).into()
                     };
                 let label = if !win.title.is_empty() {
                     shorten(&win.title, 22)
@@ -560,7 +560,7 @@ impl Application for KodaBar {
                 let tip = tooltip(
                     btn,
                     container(text(label).size(11))
-                        .padding([4, 8])
+                        .padding([5, 9])
                         .style(glass_island_style),
                     tooltip::Position::Top,
                 )
@@ -570,11 +570,7 @@ impl Application for KodaBar {
             }
         }
 
-        let center_island = container(dock_row)
-            .padding([3, 6])
-            .style(glass_island_style);
-
-        // 3. Compact Tools Island — Hub · Ports · AI · Clip · Snip+OCR
+        // Compact Tools seamlessly joined inside the floating dock (quiet monochrome text + 6px status dots)
         let hub_active = self.active_panel.as_deref() == Some("hub");
         let ports_active = self.active_panel.as_deref() == Some("ports");
         let ai_active = self.active_panel.as_deref() == Some("ai");
@@ -594,75 +590,104 @@ impl Application for KodaBar {
         } else {
             ACCENT_EMERALD
         };
-        let ai_color = if self.ai_radar.ollama_online {
-            ACCENT_VIOLET
+        let ai_dot = if self.ai_radar.ollama_online {
+            ACCENT_EMERALD
         } else {
-            TEXT_SECONDARY
+            TEXT_MUTED
         };
 
-        let tools_island = container(
-            row![
+        dock_row = dock_row
+            .push(Space::with_width(2))
+            .push(v_sep())
+            .push(Space::with_width(2))
+            .push(
+                button(text("Hub").size(11).color(TEXT_SECONDARY))
+                    .padding([7, 9])
+                    .style(move |t, s| ghost_pill_style(t, s, hub_active))
+                    .on_press(Message::TogglePanel("hub".into())),
+            )
+            .push(
+                button(text(port_label).size(11).color(port_color))
+                    .padding([7, 9])
+                    .style(move |t, s| ghost_pill_style(t, s, ports_active))
+                    .on_press(Message::TogglePanel("ports".into())),
+            )
+            .push(
                 button(
                     row![
-                        container(Space::with_width(6))
-                            .width(Length::Fixed(6.0))
-                            .height(Length::Fixed(6.0))
-                            .style(|_| container::Style {
-                                background: Some(iced::Background::Color(ACCENT_AMBER)),
+                        container(Space::with_width(5))
+                            .width(Length::Fixed(5.0))
+                            .height(Length::Fixed(5.0))
+                            .style(move |_| container::Style {
+                                background: Some(iced::Background::Color(ai_dot)),
                                 border: iced::Border {
                                     radius: 999.0.into(),
                                     ..Default::default()
                                 },
                                 ..Default::default()
                             }),
-                        text("Hub").size(12),
+                        text("AI").size(11).color(TEXT_SECONDARY),
                     ]
-                    .spacing(6)
+                    .spacing(5)
                     .align_y(Alignment::Center),
                 )
-                .padding([7, 10])
-                .style(move |t, s| ghost_pill_style(t, s, hub_active))
-                .on_press(Message::TogglePanel("hub".into())),
-                button(text(port_label).size(12).color(port_color))
-                    .padding([7, 9])
-                    .style(move |t, s| ghost_pill_style(t, s, ports_active))
-                    .on_press(Message::TogglePanel("ports".into())),
-                button(text("AI").size(12).color(ai_color))
-                    .padding([7, 9])
-                    .style(move |t, s| ghost_pill_style(t, s, ai_active))
-                    .on_press(Message::TogglePanel("ai".into())),
+                .padding([7, 9])
+                .style(move |t, s| ghost_pill_style(t, s, ai_active))
+                .on_press(Message::TogglePanel("ai".into())),
+            )
+            .push(
                 tooltip(
-                    button(text("Jarvis").size(11).color(ACCENT_EMERALD))
-                        .padding([7, 9])
-                        .style(|t, s| ghost_pill_style(t, s, false))
-                        .on_press(Message::LaunchJarvis),
-                    container(text("J.A.R.V.I.S. Voice Mode (Win+J)").size(11))
-                        .padding([4, 8])
+                    button(
+                        row![
+                            container(Space::with_width(5))
+                                .width(Length::Fixed(5.0))
+                                .height(Length::Fixed(5.0))
+                                .style(|_| container::Style {
+                                    background: Some(iced::Background::Color(ACCENT_SKY)),
+                                    border: iced::Border {
+                                        radius: 999.0.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                            text("Jarvis").size(11).color(Color::from_rgb(0.95, 0.96, 0.98)),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 9])
+                    .style(|t, s| ghost_pill_style(t, s, false))
+                    .on_press(Message::LaunchJarvis),
+                    container(text("J.A.R.V.I.S. Voice HUD (Win+J)").size(11))
+                        .padding([5, 9])
                         .style(glass_island_style),
                     tooltip::Position::Top,
                 )
                 .gap(8),
-                button(text("Clip").size(12).color(TEXT_SECONDARY))
-                    .padding([7, 9])
+            )
+            .push(
+                button(text("Clip").size(11).color(TEXT_SECONDARY))
+                    .padding([7, 8])
                     .style(move |t, s| ghost_pill_style(t, s, clip_active))
                     .on_press(Message::TogglePanel("clip".into())),
+            )
+            .push(
                 tooltip(
-                    button(text("Snip").size(11).color(ACCENT_SKY))
-                        .padding([7, 9])
+                    button(text("Snip").size(11).color(TEXT_SECONDARY))
+                        .padding([7, 8])
                         .style(|t, s| ghost_pill_style(t, s, false))
                         .on_press(Message::TriggerSnip),
                     container(text("Snip & OCR (Win+Shift+S)").size(11))
-                        .padding([4, 8])
+                        .padding([5, 9])
                         .style(glass_island_style),
                     tooltip::Position::Top,
                 )
                 .gap(8),
-            ]
-            .spacing(2)
-            .align_y(Alignment::Center),
-        )
-        .padding([3, 4])
-        .style(glass_island_style);
+            );
+
+        let unified_dock = container(dock_row)
+            .padding([3, 8])
+            .style(glass_island_style);
 
         // 4. Right Control Island — Focus Timer + Battery % + RAM/GPU + Clock
         //    Left-click = Control Center 2.0 | Right-click = KodaOS Settings GUI
@@ -738,12 +763,9 @@ impl Application for KodaBar {
 
         container(
             row![
-                left_island,
-                horizontal_space(),
-                center_island,
-                Space::with_width(8),
-                tools_island,
-                horizontal_space(),
+                Space::with_width(Length::FillPortion(1)),
+                unified_dock,
+                Space::with_width(Length::FillPortion(1)),
                 right_island,
             ]
             .align_y(Alignment::Center)

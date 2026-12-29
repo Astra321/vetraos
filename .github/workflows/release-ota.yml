@@ -25,7 +25,7 @@ jobs:
       - name: Package vetraos-bins-amd64.tar.gz
         run: |
           mkdir -p dist
-          for b in koda-bar koda-panel vetra-ai-studio vetra-jarvis-hud vetra-install-gui vibe-shell vibe-session vibe-skills vibe-exe koda-rewind vibe-stack vibe-box vibe-wizard; do
+          for b in koda-bar koda-panel vetra-ai-studio vetra-jarvis-hud vetra-files vetra-install-gui vibe-shell vibe-session vibe-skills vibe-exe koda-rewind vibe-stack vibe-box vibe-wizard; do
             [ -f "target/release/$b" ] && cp "target/release/$b" dist/
           done
           tar -czf vetraos-bins-amd64.tar.gz -C dist .

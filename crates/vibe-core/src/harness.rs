@@ -3,8 +3,51 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use crate::vibe_home;
+
+/// Declarative composable plugin tool loaded from `~/.vibeos/harness-plugins/*.json`
+/// (inspired by DeepSeek Harness's "Everything is a plugin" architecture).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessPluginTool {
+    pub name: String,
+    pub description: String,
+    pub command_template: String, // e.g. "rg -n {{query}} ."
+    #[serde(default = "default_plugin_enabled")]
+    pub enabled: bool,
+}
+
+fn default_plugin_enabled() -> bool {
+    true
+}
+
+pub fn harness_plugins_dir() -> PathBuf {
+    let dir = vibe_home().join("harness-plugins");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn load_harness_plugins() -> Vec<HarnessPluginTool> {
+    let dir = harness_plugins_dir();
+    let mut plugins = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(tool) = serde_json::from_str::<HarnessPluginTool>(&raw) {
+                        if tool.enabled && !tool.name.trim().is_empty() {
+                            plugins.push(tool);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    plugins
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -465,5 +508,82 @@ pub fn pick_best_advisor(cfg: &AiHarnessConfig, fallback_local: &str) -> (Provid
         (ProviderKind::CustomOpenAi, cfg.custom_model.clone())
     } else {
         (ProviderKind::Ollama, fallback_local.to_string())
+    }
+}
+
+fn is_transient_provider_error(err: &str) -> bool {
+    let lo = err.to_ascii_lowercase();
+    lo.contains("429")
+        || lo.contains("rate limit")
+        || lo.contains("502")
+        || lo.contains("503")
+        || lo.contains("529")
+        || lo.contains("overloaded")
+        || lo.contains("timed out")
+        || lo.contains("connection reset")
+}
+
+/// DeepSeek-Harness-inspired resilient provider call:
+/// retries transient 429/5xx blips with backoff, then fails over to the next connected cloud provider.
+pub fn call_harness_resilient(
+    cfg: &AiHarnessConfig,
+    primary: &ProviderKind,
+    primary_model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String, String> {
+    match call_harness_text(cfg, primary, primary_model, system_prompt, user_prompt) {
+        Ok(res) => return Ok(res),
+        Err(first_err) => {
+            if is_transient_provider_error(&first_err) {
+                thread::sleep(Duration::from_millis(900));
+                if let Ok(retry_res) =
+                    call_harness_text(cfg, primary, primary_model, system_prompt, user_prompt)
+                {
+                    return Ok(retry_res);
+                }
+            }
+            // Failover across other connected cloud providers
+            let mut candidates: Vec<(ProviderKind, String)> = Vec::new();
+            if !cfg.anthropic_key.trim().is_empty() {
+                candidates.push((ProviderKind::Anthropic, cfg.anthropic_model.clone()));
+            }
+            if !cfg.gemini_key.trim().is_empty() {
+                candidates.push((ProviderKind::Gemini, cfg.gemini_model.clone()));
+            }
+            if !cfg.openai_key.trim().is_empty() {
+                candidates.push((ProviderKind::OpenAi, cfg.openai_model.clone()));
+            }
+            if !cfg.openrouter_key.trim().is_empty() {
+                candidates.push((ProviderKind::OpenRouter, cfg.openrouter_model.clone()));
+            }
+            if !cfg.custom_key.trim().is_empty() && !cfg.custom_base_url.trim().is_empty() {
+                candidates.push((ProviderKind::CustomOpenAi, cfg.custom_model.clone()));
+            }
+
+            for (fb_prov, fb_model) in candidates {
+                if &fb_prov == primary {
+                    continue;
+                }
+                if let Ok(ans) =
+                    call_harness_text(cfg, &fb_prov, &fb_model, system_prompt, user_prompt)
+                {
+                    return Ok(ans);
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_error_classifier_detects_rate_limits() {
+        assert!(is_transient_provider_error("HTTP 429 rate limit exceeded"));
+        assert!(is_transient_provider_error("upstream 503 overloaded"));
+        assert!(!is_transient_provider_error("invalid api key"));
     }
 }

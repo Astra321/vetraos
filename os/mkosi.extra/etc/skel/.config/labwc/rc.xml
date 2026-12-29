@@ -92,7 +92,7 @@
       <action name="Execute" command="/usr/local/bin/koda-focus toggle"/>
     </keybind>
     <keybind key="W-e">
-      <action name="Execute" command="cosmic-files || thunar || alacritty -e yazi"/>
+      <action name="Execute" command="bash -c '/usr/local/bin/vetra-files || cosmic-files || thunar'"/>
     </keybind>
     <keybind key="W-t">
       <action name="Execute" command="alacritty"/>

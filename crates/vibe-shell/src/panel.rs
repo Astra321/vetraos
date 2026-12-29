@@ -1428,23 +1428,27 @@ impl KodaPanel {
         .size(12);
 
         let quick_tools = row![
-            button(text("Snip + OCR").size(10))
-                .padding([4, 9])
-                .style(|t, s| pill_button_style(t, s, false))
-                .on_press(Message::LaunchApp("/usr/local/bin/koda-snip".into(), vec![])),
-            button(text("Color Pick").size(10))
-                .padding([4, 9])
-                .style(|t, s| pill_button_style(t, s, false))
+            button(text("Jarvis HUD").size(10))
+                .padding([5, 10])
+                .style(|t, s| pill_button_style(t, s, true))
                 .on_press(Message::LaunchApp(
-                    "/usr/local/bin/koda-colorpick".into(),
+                    "/usr/local/bin/vetra-jarvis-hud".into(),
                     vec![],
                 )),
+            button(text("Snip + OCR").size(10))
+                .padding([5, 9])
+                .style(|t, s| pill_button_style(t, s, false))
+                .on_press(Message::LaunchApp("/usr/local/bin/koda-snip".into(), vec![])),
+            button(text("Updates").size(10))
+                .padding([5, 9])
+                .style(|t, s| pill_button_style(t, s, false))
+                .on_press(Message::SwitchPanelMode("update".into())),
             button(text("Settings").size(10))
-                .padding([4, 9])
+                .padding([5, 9])
                 .style(|t, s| pill_button_style(t, s, false))
                 .on_press(Message::SwitchPanelMode("settings".into())),
             button(text("Win C:").size(10))
-                .padding([4, 9])
+                .padding([5, 9])
                 .style(|t, s| pill_button_style(t, s, false))
                 .on_press(Message::LaunchApp(
                     "/usr/local/bin/koda-winbridge".into(),

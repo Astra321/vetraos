@@ -28,6 +28,10 @@ path = "src/installer_gui.rs"
 name = "vetra-jarvis-hud"
 path = "src/jarvis_hud.rs"
 
+[[bin]]
+name = "vetra-files"
+path = "src/files.rs"
+
 [dependencies]
 chrono.workspace = true
 dirs.workspace = true

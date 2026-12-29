@@ -89,8 +89,8 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "files".into(),
             name: "Files".into(),
-            subtitle: "Rust File Explorer (COSMIC)".into(),
-            command: "cosmic-files".into(),
+            subtitle: "Vetra Native Rust File Explorer + Yazi".into(),
+            command: "/usr/local/bin/vetra-files".into(),
             args: vec![],
             icon_badge: "FL".into(),
             kind: AppKind::System,

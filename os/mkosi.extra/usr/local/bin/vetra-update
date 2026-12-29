@@ -322,7 +322,7 @@ PY
       (
         cd "$OTA_REPO"
         cargo build --release --workspace
-        for bin in koda-bar koda-panel vetra-ai-studio vetra-jarvis-hud vetra-install-gui vibe-shell vibe-session vibe-skills vibe-exe koda-rewind vibe-stack vibe-box vibe-wizard; do
+        for bin in koda-bar koda-panel vetra-ai-studio vetra-jarvis-hud vetra-files vetra-install-gui vibe-shell vibe-session vibe-skills vibe-exe koda-rewind vibe-stack vibe-box vibe-wizard; do
           if [ -f "target/release/$bin" ]; then
             sudo install -m 0755 "target/release/$bin" "/usr/local/bin/$bin.new"
             sudo mv -f "/usr/local/bin/$bin.new" "/usr/local/bin/$bin"
