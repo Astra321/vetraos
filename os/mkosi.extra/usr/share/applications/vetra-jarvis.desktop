@@ -1,9 +1,9 @@
 [Desktop Entry]
 Name=Vetra J.A.R.V.I.S.
-Comment=Smooth Neural Voice Assistant (EdgeTTS + Whisper + All AI Models & Agentic Tools)
-Exec=bash -c '/usr/local/bin/vetra-jarvis-hud || alacritty --title "Vetra J.A.R.V.I.S." -e /usr/local/bin/vetra-jarvis'
-Icon=audio-input-microphone
+Comment=Voice-First Neural AI Assistant (EdgeTTS + faster-whisper + Obsidian Memory Vault)
+Exec=/usr/local/bin/vetra-jarvis-launch
+Icon=/usr/share/kodaos/icons/koda.png
 Terminal=false
 Type=Application
-Categories=Development;Utility;Audio;
-Keywords=jarvis;voice;ai;assistant;edgetts;whisper;ollama;
+Categories=Development;Utility;
+Keywords=jarvis;voice;ai;assistant;edgetts;

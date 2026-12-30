@@ -103,16 +103,24 @@ impl IconBank {
         if low.contains("blueman") || low.contains("pavucontrol") || low.contains("settings") {
             return self.get("wizard");
         }
-        if !low.is_empty() {
-            if let Some(h) = find_icon_by_name(&low) {
+        if !app_id.is_empty() {
+            if let Some(h) = find_icon_by_name(app_id) {
                 return Some(h);
             }
+            if low != app_id {
+                if let Some(h) = find_icon_by_name(&low) {
+                    return Some(h);
+                }
+            }
         }
-        self.get("wine")
+        None
     }
 }
 
 fn find_icon_by_name(name: &str) -> Option<image::Handle> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return None;
+    }
     let candidates = [
         PathBuf::from(format!("/usr/share/kodaos/icons/{name}.png")),
         PathBuf::from(format!("os/mkosi.extra/usr/share/kodaos/icons/{name}.png")),
@@ -120,6 +128,7 @@ fn find_icon_by_name(name: &str) -> Option<image::Handle> {
         PathBuf::from(format!("/usr/share/icons/hicolor/256x256/apps/{name}.png")),
         PathBuf::from(format!("/usr/share/icons/hicolor/64x64/apps/{name}.png")),
         PathBuf::from(format!("/usr/share/icons/hicolor/48x48/apps/{name}.png")),
+        PathBuf::from(format!("/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps/{name}.png")),
         PathBuf::from(format!("/usr/share/pixmaps/{name}.png")),
     ];
     for p in candidates {

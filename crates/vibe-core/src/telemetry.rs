@@ -36,8 +36,7 @@ impl Default for TelemetryMonitor {
 
 impl TelemetryMonitor {
     pub fn new() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        let sys = System::new_all();
         let cached_gpu = sample_nvidia_gpu();
         Self {
             sys,
@@ -51,10 +50,12 @@ impl TelemetryMonitor {
         self.sys.refresh_memory();
         self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
-        // Query nvidia-smi every 3rd tick (~6s) to keep shell overhead near zero
+        // Query nvidia-smi every 5th tick (~10s), skipping when dGPU is runtime-suspended to save battery!
         self.tick_counter = self.tick_counter.wrapping_add(1);
-        if self.tick_counter % 3 == 0 {
-            self.cached_gpu = sample_nvidia_gpu();
+        if self.tick_counter % 5 == 0 {
+            if !is_nvidia_gpu_suspended() {
+                self.cached_gpu = sample_nvidia_gpu();
+            }
         }
 
         let used_ram_mb = self.sys.used_memory() / (1024 * 1024);
@@ -82,6 +83,25 @@ impl TelemetryMonitor {
     }
 }
 
+fn is_nvidia_gpu_suspended() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if let Ok(vendor) = std::fs::read_to_string(p.join("vendor")) {
+            if vendor.trim().eq_ignore_ascii_case("0x10de") {
+                if let Ok(status) = std::fs::read_to_string(p.join("power/runtime_status")) {
+                    if status.trim() == "suspended" {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn sample_nvidia_gpu() -> Option<GpuSnapshot> {
     let out = Command::new("nvidia-smi")
         .args([
@@ -107,9 +127,9 @@ fn sample_nvidia_gpu() -> Option<GpuSnapshot> {
         .replace("NVIDIA ", "");
     Some(GpuSnapshot {
         name: short_name,
-        temp_c: parts[1].parse().ok()?,
-        vram_used_mb: parts[2].parse().ok()?,
-        vram_total_mb: parts[3].parse().ok()?,
+        temp_c: parts[1].parse().unwrap_or(0),
+        vram_used_mb: parts[2].parse().unwrap_or(0),
+        vram_total_mb: parts[3].parse().unwrap_or(0),
     })
 }
 

@@ -104,7 +104,9 @@ pub fn ensure_vault() -> PathBuf {
         );
     }
 
-    rebuild_index(&root);
+    if !root.join("MEMORY_INDEX.md").exists() {
+        rebuild_index(&root);
+    }
     root
 }
 
@@ -163,7 +165,8 @@ fn parse_note(root: &Path, path: &Path) -> Option<MemoryNote> {
     let mut tags: Vec<String> = Vec::new();
     let mut updated = String::new();
 
-    let body = if let Some(rest) = raw.strip_prefix("---\n") {
+    let norm_raw = raw.replace("\r\n", "\n");
+    let body = if let Some(rest) = norm_raw.strip_prefix("---\n") {
         if let Some(end) = rest.find("\n---\n") {
             let fm = &rest[..end];
             for line in fm.lines() {
@@ -190,10 +193,10 @@ fn parse_note(root: &Path, path: &Path) -> Option<MemoryNote> {
             }
             rest[end + 5..].trim().to_string()
         } else {
-            raw.clone()
+            norm_raw.clone()
         }
     } else {
-        raw.clone()
+        norm_raw.clone()
     };
 
     let preview_line = body
@@ -361,19 +364,31 @@ pub fn log_daily_interaction(source: &str, user_prompt: &str, summary: &str, mod
         .take(220)
         .collect();
     let line = format!("- **{time}** `[{source} · {model_tag}]` **Q:** {q} → {s}\n");
-    if let Ok(mut existing) = fs::read_to_string(&daily_path) {
-        existing.push_str(&line);
-        let _ = fs::write(&daily_path, existing);
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&daily_path) {
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
 pub fn delete_memory(rel_path: &str) -> Result<(), String> {
-    if rel_path.contains("..") || rel_path == "00-Profile.md" || rel_path == "01-Preferences.md" {
-        return Err("Protected core memory note.".into());
+    if Path::new(rel_path).is_absolute() || rel_path.contains("..") {
+        return Err("Invalid memory note path.".into());
     }
     let root = ensure_vault();
+    let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let full = root.join(rel_path);
-    fs::remove_file(&full).map_err(|e| e.to_string())?;
+    let canon_full = fs::canonicalize(&full).map_err(|e| e.to_string())?;
+    if !canon_full.starts_with(&canon_root) {
+        return Err("Blocked path outside VetraMemory vault.".into());
+    }
+    let norm_rel = canon_full
+        .strip_prefix(&canon_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    if norm_rel == "00-Profile.md" || norm_rel == "01-Preferences.md" || norm_rel == "MEMORY_INDEX.md" {
+        return Err("Protected core memory note.".into());
+    }
+    fs::remove_file(&canon_full).map_err(|e| e.to_string())?;
     rebuild_index(&root);
     Ok(())
 }

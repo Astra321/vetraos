@@ -99,17 +99,25 @@ pub fn load_cached_update_status() -> Option<UpdateStatus> {
 }
 
 pub fn read_update_progress() -> UpdateProgress {
-    let mut prog = fs::read_to_string(UPDATE_PROGRESS_FILE)
-        .ok()
-        .and_then(|s| serde_json::from_str::<UpdateProgress>(&s).ok())
-        .unwrap_or_default();
+    read_update_progress_opt().unwrap_or_default()
+}
+
+/// Returns `None` if `/tmp/vetra-update-progress.json` is transiently unreadable/mid-write
+/// so callers don't falsely conclude an in-progress update finished.
+pub fn read_update_progress_opt() -> Option<UpdateProgress> {
+    let raw = fs::read_to_string(UPDATE_PROGRESS_FILE).ok()?;
+    let mut prog = serde_json::from_str::<UpdateProgress>(&raw).ok()?;
 
     if let Ok(log) = fs::read_to_string(UPDATE_LOG_FILE) {
         let lines: Vec<&str> = log.lines().collect();
         let start = lines.len().saturating_sub(14);
         prog.log_tail = lines[start..].join("\n");
     }
-    prog
+    Some(prog)
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    s.len() >= 7 && s.chars().take(7).all(|c| c.is_ascii_hexdigit())
 }
 
 pub fn detect_installed_version() -> (String, String) {
@@ -117,19 +125,19 @@ pub fn detect_installed_version() -> (String, String) {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "2.2 Obsidian".into());
+        .unwrap_or_else(|| "2.6 Obsidian".into());
 
     // Priority 1: ~/.vibeos/installed-commit (written by vetra-update after each successful apply)
     if let Ok(sha) = fs::read_to_string(vibe_home().join("installed-commit")) {
         let clean = sha.trim();
-        if clean.len() >= 7 {
+        if is_hex_sha(clean) {
             return (version, clean.chars().take(7).collect());
         }
     }
     // Priority 2: /etc/vetraos-commit (baked into ISO)
     if let Ok(sha) = fs::read_to_string("/etc/vetraos-commit") {
         let clean = sha.trim();
-        if clean.len() >= 7 {
+        if is_hex_sha(clean) {
             return (version, clean.chars().take(7).collect());
         }
     }
@@ -143,7 +151,7 @@ pub fn detect_installed_version() -> (String, String) {
             .output()
         {
             let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if sha.len() >= 7 {
+            if is_hex_sha(&sha) {
                 return (version, sha);
             }
         }
@@ -152,9 +160,10 @@ pub fn detect_installed_version() -> (String, String) {
 }
 
 fn count_apt_updates() -> usize {
-    let out = Command::new("apt")
-        .args(["list", "--upgradable"])
-        .output();
+    let out = Command::new("timeout")
+        .args(["10s", "apt", "list", "--upgradable"])
+        .output()
+        .or_else(|_| Command::new("apt").args(["list", "--upgradable"]).output());
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout)
             .lines()
@@ -165,9 +174,14 @@ fn count_apt_updates() -> usize {
 }
 
 fn count_flatpak_updates() -> usize {
-    let out = Command::new("flatpak")
-        .args(["remote-ls", "--updates", "--columns=application"])
-        .output();
+    let out = Command::new("timeout")
+        .args(["12s", "flatpak", "remote-ls", "--updates", "--columns=application"])
+        .output()
+        .or_else(|_| {
+            Command::new("flatpak")
+                .args(["remote-ls", "--updates", "--columns=application"])
+                .output()
+        });
     match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
             .lines()
@@ -206,7 +220,7 @@ pub fn check_for_updates() -> UpdateStatus {
             "-H",
             "Accept: application/vnd.github+json",
             "-H",
-            "User-Agent: VetraOS-Updater/2.2",
+            "User-Agent: VetraOS-Updater/2.6",
             &url,
         ])
         .output();
@@ -258,7 +272,12 @@ pub fn check_for_updates() -> UpdateStatus {
                     }
                 }
             } else {
-                status.error = Some("Unexpected response from GitHub update server.".into());
+                let api_msg = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_else(|| "Unexpected response from GitHub update server.".into());
+                log_error("ota-updater", "BAD_API_RESPONSE", &api_msg, GITHUB_REPO);
+                status.error = Some(api_msg);
             }
         }
         Ok(out) => {
@@ -279,32 +298,27 @@ pub fn check_for_updates() -> UpdateStatus {
     }
 
     if let Ok(raw) = serde_json::to_string_pretty(&status) {
-        let _ = fs::write(UPDATE_STATUS_CACHE, raw);
+        let tmp = format!("{UPDATE_STATUS_CACHE}.tmp");
+        if fs::write(&tmp, &raw).is_ok() {
+            let _ = fs::rename(&tmp, UPDATE_STATUS_CACHE);
+        }
     }
     status
 }
 
 /// Launches `/usr/local/bin/vetra-update --apply` in the background with live JSON progress tracking.
 pub fn start_system_update(cfg: &UpdaterConfig) -> Result<(), String> {
+    // Do not clobber an active update in progress!
+    if let Some(cur) = read_update_progress_opt() {
+        if cur.running && !cur.done {
+            return Err("A VetraOS update is already running.".into());
+        }
+    }
     let bin = if PathBuf::from("/usr/local/bin/vetra-update").exists() {
         "/usr/local/bin/vetra-update"
     } else {
         "vetra-update"
     };
-
-    let init_prog = UpdateProgress {
-        running: true,
-        step: 1,
-        total_steps: 7,
-        percent: 5.0,
-        label: "Starting VetraOS Software Update...".into(),
-        done: false,
-        ok: true,
-        log_tail: String::new(),
-    };
-    if let Ok(raw) = serde_json::to_string(&init_prog) {
-        let _ = fs::write(UPDATE_PROGRESS_FILE, raw);
-    }
 
     let mut cmd = Command::new(bin);
     cmd.arg("--apply");
@@ -317,10 +331,36 @@ pub fn start_system_update(cfg: &UpdaterConfig) -> Result<(), String> {
     if !cfg.include_flatpak {
         cmd.arg("--no-flatpak");
     }
-    cmd.stdin(Stdio::null())
+    let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed starting vetra-update: {e}"))
+        .map_err(|e| {
+            let msg = format!("Failed starting vetra-update: {e}");
+            log_error("ota-updater", "SPAWN_FAILED", &msg, bin);
+            msg
+        })?;
+
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    let init_prog = UpdateProgress {
+        running: true,
+        step: 1,
+        total_steps: 7,
+        percent: 5.0,
+        label: "Starting VetraOS Software Update...".into(),
+        done: false,
+        ok: true,
+        log_tail: String::new(),
+    };
+    if let Ok(raw) = serde_json::to_string(&init_prog) {
+        let tmp = format!("{UPDATE_PROGRESS_FILE}.tmp");
+        if fs::write(&tmp, &raw).is_ok() {
+            let _ = fs::rename(&tmp, UPDATE_PROGRESS_FILE);
+        }
+    }
+    Ok(())
 }

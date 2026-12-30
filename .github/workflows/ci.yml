@@ -8,30 +8,36 @@ on:
 
 jobs:
   check-rust:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Wayland & graphics dev dependencies
+      - name: Install Wayland, graphics & XML lint dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config libssl-dev libfontconfig1-dev
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev libxml2-utils
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Check entire Rust workspace
         run: cargo check --workspace
-      - name: Run unit tests
-        run: cargo test -p vibe-core
-      - name: Validate OS bash scripts & Python engines
+      - name: Run full workspace unit tests
+        run: cargo test --workspace
+      - name: Validate ALL OS bash scripts, XML configs & Python engines
         run: |
-          for f in os/mkosi.extra/usr/local/bin/vetra-log os/mkosi.extra/usr/local/bin/vetra-report os/mkosi.extra/usr/local/bin/vetra-update os/mkosi.extra/usr/local/bin/vetra-hw-detect os/mkosi.extra/usr/local/bin/koda-installer; do
+          for f in os/mkosi.extra/usr/local/bin/* os/mkosi.postinst.chroot os/make-iso.sh os/mkosi.extra/etc/skel/.bashrc os/mkosi.extra/etc/skel/.profile; do
+            [ -f "$f" ] || continue
+            [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] && continue
             bash -n "$f"
           done
+          xmllint --noout os/mkosi.extra/etc/skel/.config/labwc/rc.xml os/mkosi.extra/etc/skel/.config/labwc/menu.xml
           python3 -m py_compile os/mkosi.extra/usr/share/vibeos/jarvis/jarvis_engine.py
           python3 -c "
           import pathlib, re
-          for rel in ['os/mkosi.extra/usr/local/bin/vetra-report', 'os/mkosi.extra/usr/local/bin/vetra-log', 'os/mkosi.extra/usr/local/bin/vetra-update']:
-              txt = pathlib.Path(rel).read_text(encoding='utf-8')
-              for i, b in enumerate(re.findall(r'<<.PY.\n(.*?)\nPY', txt, re.S)):
-                  compile(b, f'{rel}#PY{i}', 'exec')
-          print('All embedded Python blocks valid!')
+          for f in pathlib.Path('os/mkosi.extra/usr/local/bin').iterdir():
+              if not f.is_file(): continue
+              data = f.read_bytes()
+              if data.startswith(b'\x7fELF'): continue
+              txt = data.decode('utf-8', errors='ignore')
+              for i, b in enumerate(re.findall(r'<<.(?:PY|PYEOF).\n(.*?)\n(?:PY|PYEOF)', txt, re.S)):
+                  compile(b, f'{f}#PY{i}', 'exec')
+          print('All 33+ OS scripts, XMLs, and Python engines validated cleanly!')
           "

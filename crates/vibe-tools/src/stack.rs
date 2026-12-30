@@ -65,29 +65,47 @@ fn main() -> Result<()> {
                 disabled_skills,
                 extra_skill_repos: vec![],
             };
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
             let content = toml::to_string_pretty(&stack)?;
             fs::write(&output, content)?;
-            println!("✓ Exported VibeOS stack to {}", output.display());
+            println!("✓ Exported VetraOS stack to {}", output.display());
             Ok(())
         }
         Commands::Apply { file } => {
             let raw = fs::read_to_string(&file)
                 .with_context(|| format!("Could not read stack file {}", file.display()))?;
             let stack: VibeStackFile = toml::from_str(&raw)?;
-            println!("Applying VibeOS Stack: {} — {}", stack.name, stack.description);
+            println!("Applying VetraOS Stack: {} — {}", stack.name, stack.description);
 
             for repo in &stack.extra_skill_repos {
-                println!("  ↓ Installing skill repo via skills.sh: {repo}");
-                let _ = Command::new("npx")
-                    .args(["skills", "add", repo])
-                    .status();
+                let r = repo.trim();
+                if r.is_empty() || r.starts_with('-') || r.contains("..") {
+                    eprintln!("  ! Skipping unsafe skill repo spec: {r}");
+                    continue;
+                }
+                println!("  ↓ Installing skill repo via skills.sh: {r}");
+                let st = Command::new("npx").args(["skills", "add", "--", r]).status();
+                if !st.map(|s| s.success()).unwrap_or(false) {
+                    vibe_core::diagnostics::log_error("vibe-stack", "NPX_SKILL_FAIL", "npx skills add failed", r);
+                }
             }
 
             let mut state = load_state();
             state.disabled = stack.disabled_skills;
             save_state(&state)?;
 
-            let _ = Command::new("vibe-skills").arg("sync").status();
+            let sync_ok = Command::new("vibe-skills")
+                .arg("sync")
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !sync_ok {
+                vibe_core::diagnostics::log_error("vibe-stack", "SYNC_FAIL", "vibe-skills sync failed", &stack.name);
+            }
             println!(
                 "✓ Stack '{}' applied ({} skills enabled).",
                 stack.name,

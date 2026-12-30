@@ -10,10 +10,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "2.6.0"
 edition = "2021"
 license = "MIT"
-authors = ["VibeOS Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -31,5 +30,5 @@ vibe-core = { path = "crates/vibe-core" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+strip = "debuginfo"
 panic = "abort"

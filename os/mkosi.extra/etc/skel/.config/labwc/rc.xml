@@ -68,10 +68,10 @@
       <action name="Execute" command="/usr/local/bin/vetra-ai-studio"/>
     </keybind>
     <keybind key="W-j">
-      <action name="Execute" command="bash -c '/usr/local/bin/vetra-jarvis-hud || alacritty --title Vetra-JARVIS -e /usr/local/bin/vetra-jarvis'"/>
+      <action name="Execute" command="/usr/local/bin/vetra-jarvis-launch"/>
     </keybind>
     <keybind key="W-S-j">
-      <action name="Execute" command="bash -c '/usr/local/bin/vetra-jarvis-hud --hands-free || alacritty --title Vetra-JARVIS -e /usr/local/bin/vetra-jarvis --hands-free'"/>
+      <action name="Execute" command="/usr/local/bin/vetra-jarvis-launch --hands-free"/>
     </keybind>
     <keybind key="W-d">
       <action name="ToggleShowDesktop"/>
@@ -92,7 +92,7 @@
       <action name="Execute" command="/usr/local/bin/koda-focus toggle"/>
     </keybind>
     <keybind key="W-e">
-      <action name="Execute" command="bash -c '/usr/local/bin/vetra-files || cosmic-files || thunar'"/>
+      <action name="Execute" command="/usr/local/bin/vetra-files-launch"/>
     </keybind>
     <keybind key="W-t">
       <action name="Execute" command="alacritty"/>

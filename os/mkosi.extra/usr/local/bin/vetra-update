@@ -37,7 +37,7 @@ done
 write_progress() {
   local running="$1" step="$2" pct="$3" label="$4" done_flag="$5" ok_flag="$6"
   python3 - "$PROGRESS_FILE" "$running" "$step" "$pct" "$label" "$done_flag" "$ok_flag" <<'PY' 2>/dev/null || true
-import json, sys
+import json, os, sys
 p, running, step, pct, label, done_f, ok_f = sys.argv[1:8]
 data = {
     "running": running == "1",
@@ -49,8 +49,10 @@ data = {
     "ok": ok_f == "1",
     "log_tail": "",
 }
-with open(p, "w", encoding="utf-8") as f:
+tmp = p + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(data, f)
+os.replace(tmp, p)
 PY
 }
 
@@ -179,11 +181,11 @@ run_full_update() {
   echo "═══════════════════════════════════════════════════════════════"
 
   # 1/7: Safe Btrfs Time-Machine Pre-Update Snapshot
-  write_progress 1 1 10 "Creating Btrfs Time-Machine safety snapshot..." 0 1
+  write_progress 1 1 10 "Creating Time-Machine safety snapshot..." 0 1
   echo ""
   echo "[1/7] Creating pre-update safety snapshot..."
-  if [ "$DO_SNAPSHOT" -eq 1 ] && command -v koda-rewind >/dev/null 2>&1; then
-    koda-rewind snapshot "pre-update-$(date +%Y%m%d-%H%M)" || true
+  if [ "$DO_SNAPSHOT" -eq 1 ] && command -v koda-rewind >/dev/null 2>&1 && [ -d "$HOME/Projects" ]; then
+    koda-rewind snap --dir "$HOME/Projects" --note "pre-update-$(date +%Y%m%d-%H%M)" || true
   else
     echo "  (snapshot skipped)"
   fi
@@ -193,13 +195,17 @@ run_full_update() {
   echo ""
   echo "[2/7] Syncing latest VetraOS release from $REPO_URL..."
   if [ -d "$OTA_REPO/.git" ]; then
-    git -C "$OTA_REPO" fetch --depth=20 origin main
-    git -C "$OTA_REPO" reset --hard origin/main
+    git -C "$OTA_REPO" fetch --depth=20 origin main || return 1
+    git -C "$OTA_REPO" reset --hard origin/main || return 1
   else
     rm -rf "$OTA_REPO"
-    git clone --depth=20 "$REPO_URL" "$OTA_REPO"
+    git clone --depth=20 "$REPO_URL" "$OTA_REPO" || return 1
   fi
-  NEW_SHA="$(git -C "$OTA_REPO" rev-parse --short=7 HEAD)"
+  NEW_SHA="$(git -C "$OTA_REPO" rev-parse --short=7 HEAD || true)"
+  if [ -z "$NEW_SHA" ]; then
+    echo "ERROR: Could not resolve latest commit SHA from GitHub."
+    return 1
+  fi
   echo "  Latest commit: $NEW_SHA"
 
   # Also fast-forward ~/Projects/VetraOS ONLY if it exists and has a clean working tree
@@ -209,20 +215,19 @@ run_full_update() {
     fi
   fi
 
-  # 3/7: Install updated OS scripts, Jarvis engine, UI Vault, hardware auto-detect, services & configs
+  # 3/7: Install updated OS scripts atomically (NEVER overwrite running script in-place!)
   write_progress 1 3 40 "Installing updated OS scripts, UI Vault, Jarvis & configs..." 0 1
   echo ""
   echo "[3/7] Installing updated OS scripts, Jarvis engine, UI Vault & desktop configs..."
   if [ -d "$OTA_REPO/os/mkosi.extra/usr/local/bin" ]; then
     for f in "$OTA_REPO/os/mkosi.extra/usr/local/bin/"*; do
       [ -f "$f" ] || continue
-      # Never overwrite compiled ELF binaries with non-text or stray blobs
       if head -c 4 "$f" | grep -q $'\x7fELF' 2>/dev/null; then
         continue
       fi
       base="$(basename "$f")"
-      sudo cp "$f" "/usr/local/bin/$base"
-      sudo chmod +x "/usr/local/bin/$base"
+      sudo install -m 0755 "$f" "/usr/local/bin/$base.new"
+      sudo mv -f "/usr/local/bin/$base.new" "/usr/local/bin/$base"
     done
   fi
 
@@ -367,27 +372,27 @@ PY
   echo "[7/7] Recording version ($NEW_SHA) & hot-reloading VetraOS desktop..."
   echo "$NEW_SHA" > "$VIBE_HOME/installed-commit"
   echo "$NEW_SHA" | sudo tee /etc/vetraos-commit >/dev/null 2>&1 || true
-  echo "2.2 Obsidian ($NEW_SHA)" | sudo tee /etc/vetraos-version >/dev/null 2>&1 || true
+  echo "2.6 Obsidian ($NEW_SHA)" | sudo tee /etc/vetraos-version >/dev/null 2>&1 || true
 
   labwc --reconfigure 2>/dev/null || true
-  # Hot-reload koda-bar seamlessly so new taskbar buttons appear without logging out!
-  if pgrep -x koda-bar >/dev/null 2>&1; then
-    pkill -x koda-bar 2>/dev/null || true
+  # Hot-reload koda-bar seamlessly (explicitly closing lock FD 9 so koda-bar NEVER holds vetra-update.lock!)
+  if pgrep -u "$USER" -x koda-bar >/dev/null 2>&1; then
+    pkill -u "$USER" -x koda-bar 2>/dev/null || true
     sleep 0.3
-    nohup /usr/local/bin/koda-bar >/tmp/koda-bar.log 2>&1 &
+    nohup /usr/local/bin/koda-bar </dev/null >/tmp/koda-bar.log 2>&1 9>&- &
     disown 2>/dev/null || true
   fi
 
   # Refresh cached status to "Up to date"
   DO_NOTIFY=0 check_updates_json >/dev/null 2>&1 || true
-  write_progress 0 7 100 "VetraOS 2.2 ($NEW_SHA) is completely up to date!" 1 1
+  write_progress 0 7 100 "VetraOS 2.6 ($NEW_SHA) is completely up to date!" 1 1
 
   notify-send -a "VetraOS Updater" "VetraOS Updated!" "Installed latest build ($NEW_SHA). Shell hot-reloaded with zero reboot required." 2>/dev/null || true
-  /usr/local/bin/vetra-jarvis --speak "VetraOS software update complete. All features and apps are now up to date." >/dev/null 2>&1 &
+  nohup /usr/local/bin/vetra-jarvis --speak="VetraOS software update complete. All features and apps are now up to date." </dev/null >/dev/null 2>&1 9>&- &
 
   echo ""
   echo "═══════════════════════════════════════════════════════════════"
-  echo "  ✓ VetraOS 2.2 ($NEW_SHA) is completely up to date!"
+  echo "  ✓ VetraOS 2.6 ($NEW_SHA) is completely up to date!"
   echo "═══════════════════════════════════════════════════════════════"
 }
 
@@ -395,7 +400,7 @@ if [ "$MODE" = "apply" ]; then
   run_full_update >"$LOG_FILE" 2>&1 || {
     write_progress 0 7 100 "Update finished with warnings — check log." 1 0
     /usr/local/bin/vetra-log "ota-updater" "UPDATE_APPLY_FAIL" "vetra-update --apply exited non-zero" "$(tail -n 6 "$LOG_FILE" 2>/dev/null || true)" || true
-    /usr/local/bin/vetra-report --auto >/dev/null 2>&1 &
+    nohup /usr/local/bin/vetra-report --auto </dev/null >/dev/null 2>&1 9>&- &
     exit 1
   }
 else

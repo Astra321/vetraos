@@ -1,12 +1,20 @@
-# VetraOS 2.0 (Obsidian) interactive shell configuration
+# VetraOS 2.6 (Obsidian) interactive shell configuration
+case $- in
+  *i*) ;;
+  *) return ;;
+esac
+
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
-export WINE_NTSYNC=1
-export PROTON_USE_NTSYNC=1
-export EDITOR="zed --wait"
+[ -e /dev/ntsync ] && export WINE_NTSYNC=1 PROTON_USE_NTSYNC=1
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v zed >/dev/null 2>&1; then
+  export EDITOR="zed --wait"
+else
+  export EDITOR="nano"
+fi
 [ -f "$HOME/.vibeos/env" ] && source "$HOME/.vibeos/env"
 [ -f "$HOME/.vibeos/ai-env.sh" ] && source "$HOME/.vibeos/ai-env.sh"
 
-alias ai='vetra-ai-studio &'
+ai() { nohup /usr/local/bin/vetra-ai-studio "$@" </dev/null >/dev/null 2>&1 & }
 alias db='vetra-db'
 alias uivault='ls /usr/share/vibeos/ui-vault/tsx'
 alias update='vetra-update'
@@ -55,6 +63,6 @@ else
 fi
 
 # Show VetraOS system banner on interactive terminals
-if [[ $- == *i* ]] && [ -x /usr/local/bin/koda-fetch ]; then
+if [ -x /usr/local/bin/koda-fetch ]; then
   /usr/local/bin/koda-fetch
 fi

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# KodaOS 2.0 Safe Windows C:\ Bridge
-# Auto-detects Windows NTFS partition, mounts READ-ONLY if Windows Fast Startup/hibernation
-# is active so Windows 11 is NEVER corrupted, links ~/Windows-C, and opens Files.
+# VetraOS 2.6 Safe Windows C:\ Bridge
+# Picks the LARGEST Windows NTFS partition (skips 500MB WinRE recovery!), mounts safely
+# with ntfs-3g or kernel ntfs3 fallback (read-only if Fast Startup/hibernation is active),
+# links ~/Windows-C, and opens Vetra Files.
 set -euo pipefail
 
 MOUNT_PT="/mnt/windows-c"
 LINK_PT="${HOME}/Windows-C"
 
-WIN_DEV="$(lsblk -rpno NAME,FSTYPE,SIZE | awk '$2=="ntfs" {print $1}' | head -n1 || true)"
+# Select the LARGEST NTFS partition so we never accidentally mount WinRE Recovery!
+WIN_DEV="$(lsblk -b -rpno NAME,FSTYPE,SIZE | awk '$2=="ntfs" || $2=="ntfs3" {print $3, $1}' | sort -rn | awk 'NR==1 {print $2}' || true)"
 if [ -z "$WIN_DEV" ]; then
   notify-send -a "Windows Bridge" "No Windows NTFS drive found" 2>/dev/null || echo "No Windows NTFS drive found."
   exit 1
@@ -15,16 +17,24 @@ fi
 
 if ! mountpoint -q "$MOUNT_PT" 2>/dev/null; then
   sudo mkdir -p "$MOUNT_PT"
-  # Try read-only safe mount first if hibernated, or rw if clean
-  if ! sudo mount -t ntfs-3g -o "uid=$(id -u),gid=$(id -g),windows_names" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null; then
-    sudo mount -t ntfs-3g -o "ro,uid=$(id -u),gid=$(id -g)" "$WIN_DEV" "$MOUNT_PT"
+  if sudo mount -t ntfs-3g -o "uid=$(id -u),gid=$(id -g),windows_names" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null \
+     || sudo mount -t ntfs3 -o "uid=$(id -u),gid=$(id -g)" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null; then
+    notify-send -a "Windows Bridge" "Mounted Windows C: ($WIN_DEV)" "Accessible at ~/Windows-C" 2>/dev/null || true
+  elif sudo mount -t ntfs-3g -o "ro,uid=$(id -u),gid=$(id -g)" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null \
+     || sudo mount -t ntfs3 -o "ro,uid=$(id -u),gid=$(id -g)" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null; then
     notify-send -a "Windows Bridge" "Mounted Windows C: (Read-Only)" "Windows Fast Startup detected — safe read-only mode" 2>/dev/null || true
   else
-    notify-send -a "Windows Bridge" "Mounted Windows C:" "Accessible at ~/Windows-C" 2>/dev/null || true
+    command -v vetra-log >/dev/null 2>&1 && vetra-log koda-winbridge WINBRIDGE_MOUNT_FAIL "Failed mounting Windows NTFS $WIN_DEV" ""
+    notify-send -a "Windows Bridge" "Could not mount Windows C: ($WIN_DEV)" 2>/dev/null || true
+    exit 1
   fi
 fi
 
 ln -sfn "$MOUNT_PT" "$LINK_PT"
 if [ "${1:-open}" = "open" ]; then
-  nohup cosmic-files "$LINK_PT" </dev/null >/dev/null 2>&1 &
+  if [ -x /usr/local/bin/vetra-files-launch ]; then
+    nohup /usr/local/bin/vetra-files-launch "$LINK_PT" </dev/null >/dev/null 2>&1 &
+  elif command -v xdg-open >/dev/null 2>&1; then
+    nohup xdg-open "$LINK_PT" </dev/null >/dev/null 2>&1 &
+  fi
 fi

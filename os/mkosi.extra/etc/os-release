@@ -1,9 +1,11 @@
-PRETTY_NAME="VetraOS 2.0 (Obsidian)"
 NAME="VetraOS"
-VERSION_ID="2.0"
-VERSION="2.0 (Obsidian)"
-VERSION_CODENAME=obsidian
+PRETTY_NAME="VetraOS 2.6 (Obsidian)"
 ID=vetraos
 ID_LIKE=debian
-HOME_URL="https://vetraos.dev"
-ANSI_COLOR="1;36"
+VERSION_ID="2.6"
+VERSION="2.6 (Obsidian)"
+VERSION_CODENAME=obsidian
+DEBIAN_CODENAME=sid
+HOME_URL="https://astra321.github.io/vetraos/"
+BUG_REPORT_URL="https://github.com/Astra321/vetraos/issues"
+ANSI_COLOR="38;2;56;189;248"

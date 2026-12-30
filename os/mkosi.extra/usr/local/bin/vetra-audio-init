@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# VetraOS 2.0 Audio Auto-Initializer for ASUS TUF A15 (Realtek ALC256 + AMD/NVIDIA HDMI)
-# 1. Unmutes hardware ALSA Master/Speaker/Headphone/PCM channels on every card
-# 2. Ensures PipeWire + pipewire-pulse + WirePlumber are running cleanly
-# 3. Auto-selects Analog Stereo (laptop speakers) if default sink accidentally landed on HDMI
+# VetraOS 2.6 Universal Audio & Microphone Auto-Initializer (PipeWire + WirePlumber + ALSA)
+# 1. Unmutes hardware ALSA playback AND Capture/Mic channels on every sound card
+# 2. Waits until WirePlumber publishes a real non-null PipeWire audio sink
+# 3. Only switches away from unplugged HDMI/auto_null (never clobbers active USB/BT headsets!)
+# 4. Unmutes PipeWire default sink & default microphone source
 set -u
 
-# 1. Unmute hardware ALSA controls on all sound cards (fixes silent-on-boot ALC256!)
+# 1. Unmute hardware ALSA playback + capture controls on all sound cards
 for card in /proc/asound/card[0-9]*; do
   [ -d "$card" ] || continue
   cnum="${card##*card}"
@@ -16,26 +17,50 @@ for card in /proc/asound/card[0-9]*; do
       amixer -c "$cnum" sset "$ctrl" 85% unmute >/dev/null 2>&1 || true
     fi
   done
+  for mic in Capture Mic "Internal Mic" "Digital" "Headset Mic"; do
+    amixer -c "$cnum" sset "$mic" 85% cap unmute >/dev/null 2>&1 || true
+  done
 done
 
-# 2. Wait briefly for PipeWire + WirePlumber to enumerate sinks (up to 6s)
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-  if pactl info >/dev/null 2>&1; then
-    break
+# 2. Wait for PipeWire + WirePlumber to expose a real (non-auto_null) audio sink (up to 8s)
+READY=0
+for _ in $(seq 1 16); do
+  if command -v pactl >/dev/null 2>&1; then
+    SINKS="$(pactl list short sinks 2>/dev/null | awk '$2 != "auto_null" {print $2}' || true)"
+    if [ -n "$SINKS" ]; then
+      READY=1
+      break
+    fi
   fi
   sleep 0.5
 done
 
-# 3. Prefer internal Analog Stereo speakers over unplugged HDMI sinks on fresh boot
+if [ "$READY" -eq 0 ]; then
+  command -v vetra-log >/dev/null 2>&1 && vetra-log vetra-audio-init AUDIO_NO_SINK "PipeWire/WirePlumber exposed no hardware audio sink after 8s" ""
+fi
+
+# 3. Only override default sink if it is auto_null or an unplugged HDMI sink (preserve USB/Bluetooth!)
 if command -v pactl >/dev/null 2>&1; then
-  ANALOG_SINK="$(pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -iE 'analog|speaker|alc|pci.*00\.6|HiFi__Speaker' | head -n1 || true)"
-  if [ -n "$ANALOG_SINK" ]; then
-    pactl set-default-sink "$ANALOG_SINK" 2>/dev/null || true
-    pactl set-sink-mute "$ANALOG_SINK" 0 2>/dev/null || true
-    pactl set-sink-volume "$ANALOG_SINK" 80% 2>/dev/null || true
+  CUR_SINK="$(pactl get-default-sink 2>/dev/null || true)"
+  if [ -z "$CUR_SINK" ] || echo "$CUR_SINK" | grep -qiE 'auto_null|hdmi'; then
+    ANALOG_SINK="$(pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -iE 'analog|speaker|alc|pci.*00\.6|HiFi__Speaker' | head -n1 || true)"
+    if [ -n "$ANALOG_SINK" ]; then
+      pactl set-default-sink "$ANALOG_SINK" 2>/dev/null || true
+      pactl set-sink-mute "$ANALOG_SINK" 0 2>/dev/null || true
+      pactl set-sink-volume "$ANALOG_SINK" 80% 2>/dev/null || true
+    fi
+  fi
+  # Prefer a real hardware microphone over .monitor sinks
+  REAL_SRC="$(pactl list short sources 2>/dev/null | awk '$2 !~ /\.monitor$/ {print $2}' | head -n1 || true)"
+  if [ -n "$REAL_SRC" ]; then
+    pactl set-default-source "$REAL_SRC" 2>/dev/null || true
+    pactl set-source-mute "$REAL_SRC" 0 2>/dev/null || true
+    pactl set-source-volume "$REAL_SRC" 95% 2>/dev/null || true
   fi
 fi
 
-# 4. Also unmute & set sensible volume via WirePlumber
+# 4. Also unmute & set sensible volume on both speaker sink and mic source via WirePlumber
 wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 2>/dev/null || true
-wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.80 2>/dev/null || true
+wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 0.80 2>/dev/null || true
+wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0 2>/dev/null || true
+wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.95 2>/dev/null || true

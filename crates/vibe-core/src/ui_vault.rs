@@ -37,7 +37,10 @@ pub fn drop_component_to_projects(comp: &UiComponentRef) -> Result<PathBuf, Stri
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/vibe"));
     let dir = home.join("Projects").join("vetra-ui-components");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dest = dir.join(&comp.filename);
+    let safe_name = std::path::Path::new(&comp.filename)
+        .file_name()
+        .ok_or_else(|| "Invalid component filename".to_string())?;
+    let dest = dir.join(safe_name);
     fs::write(&dest, &comp.code).map_err(|e| e.to_string())?;
     Ok(dest)
 }

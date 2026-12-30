@@ -54,12 +54,16 @@ pub fn kill_port(port: u16) -> Result<(), String> {
         {
             return Ok(());
         }
-        let script = format!("lsof -ti :{port} | xargs -r kill -9");
-        Command::new("sh")
+        let script = format!("pids=$(lsof -ti :{port} 2>/dev/null); [ -n \"$pids\" ] && kill -9 $pids");
+        let st = Command::new("sh")
             .args(["-c", &script])
             .status()
             .map_err(|e| e.to_string())?;
-        Ok(())
+        if st.success() {
+            Ok(())
+        } else {
+            Err(format!("Could not stop process on port :{port} (may require sudo/service stop)"))
+        }
     }
     #[cfg(windows)]
     {
@@ -74,21 +78,31 @@ pub fn kill_port(port: u16) -> Result<(), String> {
     }
 }
 
-/// Open a localhost URL in Chromium / default OS browser.
+/// Open a localhost/http/https URL in Chromium / default OS browser.
 pub fn open_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("Only http:// and https:// URLs are allowed.".into());
+    }
     #[cfg(unix)]
     {
-        Command::new("xdg-open")
-            .arg(url)
+        let mut child = Command::new("xdg-open")
+            .arg(trimmed)
             .spawn()
-            .or_else(|_| Command::new("chromium").arg(url).spawn())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .or_else(|_| Command::new("chromium").arg(trimmed).spawn())
+            .map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
     #[cfg(windows)]
     {
+        if trimmed.contains(['&', '|', '^', '%', '"', '\n', '\r']) {
+            return Err("Unsafe characters in URL.".into());
+        }
         Command::new("cmd")
-            .args(["/C", "start", "", url])
+            .args(["/C", "start", "", trimmed])
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -98,13 +112,16 @@ pub fn open_url(url: &str) -> Result<(), String> {
 /// Launches a zero-account instant public HTTPS preview tunnel for any localhost port in Alacritty.
 pub fn share_port_tunnel(port: u16) -> Result<(), String> {
     let tunnel_cmd = format!(
-        "echo 'Opening instant public HTTPS tunnel for http://localhost:{port}...'; echo 'Press Ctrl+C to close tunnel.'; ssh -o StrictHostKeyChecking=no -R 80:localhost:{port} nokey@localhost.run"
+        "echo 'Opening instant public HTTPS tunnel for http://localhost:{port}...'; echo 'Press Ctrl+C to close tunnel.'; ssh -o StrictHostKeyChecking=accept-new -R 80:localhost:{port} nokey@localhost.run; echo ''; read -r -p 'Press Enter to close...'"
     );
-    Command::new("alacritty")
+    let mut child = Command::new("alacritty")
         .args(["-e", "bash", "-c", &tunnel_cmd])
         .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn listening_tcp_ports() -> BTreeSet<u16> {

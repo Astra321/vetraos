@@ -16,35 +16,35 @@ dpkg --add-architecture i386 || true
 echo "[1/7] Adding official APT repositories (VS Code, Claude Desktop, Antigravity, gh)..."
 
 # Microsoft VS Code
-curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
-  | gpg --dearmor --yes -o /usr/share/keyrings/microsoft.gpg || true
-echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/code stable main" \
-  > /etc/apt/sources.list.d/vscode.list
+if curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor --yes -o /usr/share/keyrings/microsoft.gpg && [ -s /usr/share/keyrings/microsoft.gpg ]; then
+  echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/code stable main" \
+    > /etc/apt/sources.list.d/vscode.list
+fi
 
 # Anthropic Claude Desktop
-curl -fsSLo /usr/share/keyrings/claude-desktop-archive-keyring.asc \
-  https://downloads.claude.ai/claude-desktop/key.asc || true
-echo "deb [signed-by=/usr/share/keyrings/claude-desktop-archive-keyring.asc] https://downloads.claude.ai/claude-desktop/apt/stable stable main" \
-  > /etc/apt/sources.list.d/claude-desktop.list
+if curl -fsSLo /usr/share/keyrings/claude-desktop-archive-keyring.asc https://downloads.claude.ai/claude-desktop/key.asc && [ -s /usr/share/keyrings/claude-desktop-archive-keyring.asc ]; then
+  echo "deb [signed-by=/usr/share/keyrings/claude-desktop-archive-keyring.asc] https://downloads.claude.ai/claude-desktop/apt/stable stable main" \
+    > /etc/apt/sources.list.d/claude-desktop.list
+fi
 
 # Google Antigravity IDE
-curl -fsSL https://us-central1-apt.pkg.dev/doc/repo-signing-key.gpg \
-  | gpg --dearmor --yes -o /usr/share/keyrings/antigravity-repo-key.gpg || true
-echo "deb [signed-by=/usr/share/keyrings/antigravity-repo-key.gpg] https://us-central1-apt.pkg.dev/projects/antigravity-auto-updater-dev/ antigravity-app-debian main" \
-  > /etc/apt/sources.list.d/antigravity-app.list
+if curl -fsSL https://us-central1-apt.pkg.dev/doc/repo-signing-key.gpg | gpg --dearmor --yes -o /usr/share/keyrings/antigravity-repo-key.gpg && [ -s /usr/share/keyrings/antigravity-repo-key.gpg ]; then
+  echo "deb [signed-by=/usr/share/keyrings/antigravity-repo-key.gpg] https://us-central1-apt.pkg.dev/projects/antigravity-auto-updater-dev/ antigravity-app-debian main" \
+    > /etc/apt/sources.list.d/antigravity-app.list
+fi
 
 # GitHub CLI
-curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-  -o /usr/share/keyrings/githubcli-archive-keyring.gpg || true
-echo "deb [arch=amd64 signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-  > /etc/apt/sources.list.d/github-cli.list
+if curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg && [ -s /usr/share/keyrings/githubcli-archive-keyring.gpg ]; then
+  echo "deb [arch=amd64 signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+    > /etc/apt/sources.list.d/github-cli.list
+fi
 
 apt-get update || true
 
-# 3. Create default 'vibe' user early so user-scoped IDEs/agents install cleanly for vibe
-echo "[2/7] Creating default 'vibe' user with auto-login into VibeOS Rust Wayland session..."
+# 3. Create default 'vibe' user early with full desktop/network/bluetooth groups
+echo "[2/7] Creating default 'vibe' user with auto-login into VetraOS Rust Wayland session..."
 if ! id -u vibe >/dev/null 2>&1; then
-  useradd -m -s /bin/bash -G sudo,video,render,audio,input,plugdev vibe
+  useradd -m -s /bin/bash -G sudo,video,render,audio,input,plugdev,netdev,bluetooth vibe
   echo "vibe:vibe" | chpasswd
   echo "vibe ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/vibe
   chmod 0440 /etc/sudoers.d/vibe
@@ -104,10 +104,14 @@ if [ -d /home/vibe/Templates/react-vibe-starter ]; then
   su - vibe -c "cd /home/vibe/Templates/react-vibe-starter && (pnpm install || npm install)" || true
 fi
 
-# 7. Ensure VibeOS Rust binaries are executable, sync skills & VS Code extensions
-echo "[6/7] Syncing all bundled local (199) + curated (10 packs) skills for user 'vibe'..."
-chmod +x /usr/local/bin/vibe-* 2>/dev/null || true
+# 7. Ensure ALL VetraOS binaries & scripts are executable, sync skills & update desktop MIME DB
+echo "[6/7] Setting permissions & syncing skills for user 'vibe'..."
+chmod +x /usr/local/bin/* 2>/dev/null || true
 su - vibe -c "/usr/local/bin/vibe-skills sync" || true
+update-desktop-database /usr/share/applications 2>/dev/null || true
+# Ensure stock wine binfmt doesn't hijack our ntsync vibe-exe-binfmt handler
+mkdir -p /etc/binfmt.d
+ln -sf /dev/null /etc/binfmt.d/wine.conf 2>/dev/null || true
 
 if command -v code >/dev/null 2>&1; then
   echo "[7/7] Installing VS Code React, TypeScript, Tailwind, Rust, Python, and Java extensions..."
@@ -123,16 +127,18 @@ if command -v code >/dev/null 2>&1; then
   done
 fi
 
-# Enable NetworkManager, Bluetooth (MT7921 BLE mouse/earbuds), power-profiles, & binfmt
+# Enable NetworkManager, Bluetooth, power-profiles, Ollama, hardware auto-detect & user timers
 systemctl enable NetworkManager.service || true
 systemctl enable bluetooth.service || true
 systemctl enable power-profiles-daemon.service || true
-systemctl enable systemd-binfmt.service || true
-systemctl --global enable vetra-update-check.timer 2>/dev/null || true
-systemctl --global enable vetra-telemetry.timer 2>/dev/null || true
+systemctl enable ollama.service 2>/dev/null || true
+systemctl enable vetra-hw-detect.service 2>/dev/null || true
+mkdir -p /etc/systemd/user/timers.target.wants
+ln -sf /etc/systemd/user/vetra-update-check.timer /etc/systemd/user/timers.target.wants/vetra-update-check.timer
+ln -sf /etc/systemd/user/vetra-telemetry.timer /etc/systemd/user/timers.target.wants/vetra-telemetry.timer
 
-# Rebuild initramfs so live-boot, amd64-microcode, NVMe, AMD GPU, NVIDIA, and MT7921 firmware are baked in
-update-initramfs -u -k all || true
+# Rebuild initramfs so live-boot, microcode, NVMe, GPU & Wi-Fi firmware are baked in
+update-initramfs -u -k all
 
 # Clean apt caches inside image to keep ISO compact
 apt-get clean || true

@@ -153,12 +153,18 @@ fn read_running_panel_mode() -> Option<String> {
 fn kill_existing_panel() {
     if let Ok(pid_str) = fs::read_to_string(PANEL_PID_FILE) {
         let pid = pid_str.trim();
-        if !pid.is_empty() && PathBuf::from(format!("/proc/{pid}")).exists() {
-            let _ = Command::new("kill")
-                .args(["-TERM", pid])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if let Ok(pid_num) = pid.parse::<u32>() {
+            let comm = fs::read_to_string(format!("/proc/{pid_num}/comm")).unwrap_or_default();
+            if comm.trim().starts_with("koda-panel") {
+                if let Ok(mut c) = Command::new("kill")
+                    .args(["-TERM", pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    thread::spawn(move || { let _ = c.wait(); });
+                }
+            }
         }
     }
     let _ = fs::remove_file(PANEL_PID_FILE);
@@ -190,9 +196,10 @@ fn spawn_panel(mode: &str, anchor_x: Option<i32>) {
         cmd.stderr(Stdio::null());
     }
 
-    if let Ok(child) = cmd.spawn() {
+    if let Ok(mut child) = cmd.spawn() {
         let _ = fs::write(PANEL_PID_FILE, child.id().to_string());
         let _ = fs::write(PANEL_MODE_FILE, mode);
+        thread::spawn(move || { let _ = child.wait(); });
     }
 }
 
@@ -781,20 +788,17 @@ impl Application for KodaBar {
 
 impl KodaBar {
     fn is_proc_running(&self, app: &AppEntry) -> bool {
-        let needle = match app.id.as_str() {
-            "chromium" => "chrom",
-            "antigravity" => "antigravity",
-            "claude-desktop" => "claude",
-            "vscode" => "code",
-            "zed" => "zed",
-            "files" => "thunar",
-            "terminal" => "alacritty",
-            _ => return false,
-        };
-        self.snapshot
-            .running_procs
-            .iter()
-            .any(|p| p.contains(needle) || (app.id == "files" && p.contains("cosmic-files")))
+        self.snapshot.running_procs.iter().any(|p| match app.id.as_str() {
+            "chromium" => p.contains("chrom"),
+            "antigravity" => p.contains("antigravity"),
+            "ai-studio" => p == "vetra-ai-studio",
+            "claude-desktop" => p == "claude-desktop",
+            "vscode" => p == "code" || p == "code-oss",
+            "zed" => p == "zed" || p == "zed-editor",
+            "files" => p == "vetra-files" || p == "thunar" || p == "cosmic-files",
+            "terminal" => p == "alacritty",
+            _ => false,
+        })
     }
 }
 

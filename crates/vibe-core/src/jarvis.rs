@@ -132,12 +132,44 @@ fn jarvis_bin() -> String {
     "vetra-jarvis".into()
 }
 
+fn parse_last_json<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<T> {
+    if let Ok(v) = serde_json::from_str::<T>(stdout.trim()) {
+        return Some(v);
+    }
+    for line in stdout.lines().rev() {
+        let t = line.trim();
+        if t.starts_with('{') && t.ends_with('}') {
+            if let Ok(v) = serde_json::from_str::<T>(t) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn reap_spawn(mut cmd: Command) {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 pub fn check_microphone() -> MicStatus {
-    let out = Command::new(jarvis_bin()).arg("--check-mic").output();
+    let bin = jarvis_bin();
+    let out = Command::new("timeout")
+        .args(["12s", &bin, "--check-mic"])
+        .output()
+        .or_else(|_| Command::new(&bin).arg("--check-mic").output());
     match out {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
-            serde_json::from_str::<MicStatus>(stdout.trim()).unwrap_or_else(|_| MicStatus {
+            parse_last_json::<MicStatus>(&stdout).unwrap_or_else(|| MicStatus {
                 detail: "Jarvis engine not initialized yet — run setup-jarvis.sh".into(),
                 ..Default::default()
             })
@@ -150,11 +182,15 @@ pub fn check_microphone() -> MicStatus {
 }
 
 pub fn fix_microphone() -> MicStatus {
-    let out = Command::new(jarvis_bin()).arg("--fix-mic").output();
+    let bin = jarvis_bin();
+    let out = Command::new("timeout")
+        .args(["15s", &bin, "--fix-mic"])
+        .output()
+        .or_else(|_| Command::new(&bin).arg("--fix-mic").output());
     match out {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
-            serde_json::from_str::<MicStatus>(stdout.trim()).unwrap_or_else(|_| MicStatus {
+            parse_last_json::<MicStatus>(&stdout).unwrap_or_else(|| MicStatus {
                 detail: "Could not adjust PipeWire mic (check wpctl/pactl).".into(),
                 ..Default::default()
             })
@@ -167,11 +203,15 @@ pub fn fix_microphone() -> MicStatus {
 }
 
 pub fn listen_once() -> ListenResult {
-    let out = Command::new(jarvis_bin()).arg("--listen").output();
+    let bin = jarvis_bin();
+    let out = Command::new("timeout")
+        .args(["-k", "3s", "30s", &bin, "--listen"])
+        .output()
+        .or_else(|_| Command::new(&bin).arg("--listen").output());
     match out {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
-            let parsed = serde_json::from_str::<ListenResult>(stdout.trim()).unwrap_or_else(|_| ListenResult {
+            let parsed = parse_last_json::<ListenResult>(&stdout).unwrap_or_else(|| ListenResult {
                 ok: false,
                 text: String::new(),
                 error: {
@@ -202,26 +242,73 @@ pub fn listen_once() -> ListenResult {
     }
 }
 
+pub fn speak_blocking(text: &str, voice: &str, rate: &str) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let bin = jarvis_bin();
+    let speak_arg = format!("--speak={trimmed}");
+    let voice_arg = format!("--voice={voice}");
+    let rate_arg = format!("--rate={rate}");
+    let status = Command::new("timeout")
+        .args(["-k", "3s", "90s", &bin, &speak_arg, &voice_arg, &rate_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .or_else(|_| {
+            Command::new(&bin)
+                .args([&speak_arg, &voice_arg, &rate_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        })
+        .map_err(|e| format!("TTS launch failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("TTS exited with code {:?}", status.code()))
+    }
+}
+
 pub fn speak_async(text: &str, voice: &str, rate: &str) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return;
     }
-    let _ = Command::new(jarvis_bin())
-        .args(["--speak", trimmed, "--voice", voice, "--rate", rate])
+    let mut cmd = Command::new(jarvis_bin());
+    cmd.args([
+        format!("--speak={trimmed}"),
+        format!("--voice={voice}"),
+        format!("--rate={rate}"),
+    ]);
+    reap_spawn(cmd);
+}
+
+pub fn stop_speaking_sync() {
+    let bin = jarvis_bin();
+    let _ = Command::new("timeout")
+        .args(["4s", &bin, "--stop-speech"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .status()
+        .or_else(|_| {
+            Command::new(&bin)
+                .arg("--stop-speech")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        });
 }
 
 pub fn stop_speaking() {
-    let _ = Command::new(jarvis_bin())
-        .arg("--stop-speech")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = Command::new(jarvis_bin());
+    cmd.arg("--stop-speech");
+    reap_spawn(cmd);
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -244,8 +331,20 @@ pub struct JarvisLiveState {
 
 pub const JARVIS_STATE_FILE: &str = "/tmp/vetra-jarvis-state.json";
 
+pub fn jarvis_state_path() -> PathBuf {
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = rt.trim();
+        if !trimmed.is_empty() && PathBuf::from(trimmed).is_dir() {
+            return PathBuf::from(trimmed).join("vetra-jarvis-state.json");
+        }
+    }
+    PathBuf::from(JARVIS_STATE_FILE)
+}
+
 pub fn read_jarvis_live_state() -> JarvisLiveState {
-    fs::read_to_string(JARVIS_STATE_FILE)
+    let primary = jarvis_state_path();
+    fs::read_to_string(&primary)
+        .or_else(|_| fs::read_to_string(JARVIS_STATE_FILE))
         .ok()
         .and_then(|s| serde_json::from_str::<JarvisLiveState>(&s).ok())
         .unwrap_or_default()
@@ -253,7 +352,13 @@ pub fn read_jarvis_live_state() -> JarvisLiveState {
 
 pub fn write_jarvis_live_state(state: &JarvisLiveState) {
     if let Ok(raw) = serde_json::to_string(state) {
-        let _ = fs::write(JARVIS_STATE_FILE, raw);
+        let path = jarvis_state_path();
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &raw).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::write(&path, &raw);
+        }
     }
 }
 

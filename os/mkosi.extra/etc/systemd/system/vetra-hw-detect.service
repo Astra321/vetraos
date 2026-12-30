@@ -1,6 +1,6 @@
 [Unit]
-Description=VetraOS Universal Hardware & Driver Auto-Detection (First Boot)
-After=network-online.target udev.service
+Description=VetraOS Universal Worldwide Hardware & Driver Auto-Detection
+After=network-online.target systemd-udevd.service
 Wants=network-online.target
 ConditionPathExists=!/var/lib/vetra-hw-detected
 
@@ -8,6 +8,7 @@ ConditionPathExists=!/var/lib/vetra-hw-detected
 Type=oneshot
 ExecStart=/usr/local/bin/vetra-hw-detect
 RemainAfterExit=yes
+TimeoutStartSec=300
 
 [Install]
 WantedBy=multi-user.target

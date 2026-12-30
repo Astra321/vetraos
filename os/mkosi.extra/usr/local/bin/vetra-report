@@ -13,9 +13,9 @@ ERR_FILE="$LOG_DIR/vetra-errors.jsonl"
 HIST_FILE="$LOG_DIR/system-history.jsonl"
 SENT_FILE="$LOG_DIR/sent-fingerprints.txt"
 CFG_FILE="$VIBE_HOME/telemetry.json"
-LOCK_FILE="/tmp/vetra-report.lock"
-
-mkdir -p "$LOG_DIR"
+LOCK_DIR="${XDG_RUNTIME_DIR:-$VIBE_HOME}"
+mkdir -p "$LOG_DIR" "$LOCK_DIR"
+LOCK_FILE="${LOCK_DIR}/vetra-report.lock"
 touch "$ERR_FILE" "$HIST_FILE" "$SENT_FILE"
 
 exec 8>"$LOCK_FILE"
@@ -52,15 +52,16 @@ if mode == "--auto" and not cfg.get("auto_send", True):
 def run_out(cmd, timeout=4):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return (r.stdout or r.stderr or "").strip()
+        return (r.stdout or "").strip() if r.returncode == 0 else ""
     except Exception:
         return ""
 
 def scrub(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-]{8,}", "[REDACTED_SECRET]", text)
-    text = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]{12,}", r"\1[REDACTED_SECRET]", text)
+    text = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk_live_|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-.]{8,}", "[REDACTED_SECRET]", text)
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{10,}", r"\1[REDACTED_SECRET]", text)
+    text = re.sub(r"(?i)([?&](?:api_?key|key)=)[A-Za-z0-9._\-]{8,}", r"\1[REDACTED_SECRET]", text)
     home = str(Path.home())
     if len(home) > 2:
         text = text.replace(home, "$HOME")
@@ -69,7 +70,10 @@ def scrub(text: str) -> str:
 def make_event(component: str, code: str, message: str, context: str = "") -> dict:
     clean_m = scrub(message).strip()
     clean_c = scrub(context).strip()
-    fp = hashlib.sha256(f"{component}:{code}:{clean_m[:90]}".encode()).hexdigest()[:16]
+    # Strip leading timestamps/PIDs before fingerprinting so recurring errors NEVER spam duplicate issues!
+    norm_for_fp = re.sub(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\S*\s*", "", clean_m)
+    norm_for_fp = re.sub(r"^[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\S+\s*", "", norm_for_fp)
+    fp = hashlib.sha256(f"{component}:{code}:{norm_for_fp[:80]}".encode()).hexdigest()[:16]
     return {
         "ts": datetime.now().isoformat(timespec="seconds"),
         "component": component,
@@ -80,16 +84,19 @@ def make_event(component: str, code: str, message: str, context: str = "") -> di
         "fingerprint": fp,
     }
 
-# 1. Load all app-reported structured errors (~/.vibeos/logs/vetra-errors.jsonl)
+# 1. Load all app-reported structured errors (~/.vibeos/logs/vetra-errors.jsonl + root /var/log/vetra-errors.jsonl)
 events = []
-for ln in Path(err_path).read_text(encoding="utf-8", errors="ignore").splitlines():
-    ln = ln.strip()
-    if not ln:
+for src_err in [Path(err_path), Path("/var/log/vetra-errors.jsonl")]:
+    if not src_err.exists():
         continue
-    try:
-        events.append(json.loads(ln))
-    except Exception:
-        pass
+    for ln in src_err.read_text(encoding="utf-8", errors="ignore").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            events.append(json.loads(ln))
+        except Exception:
+            pass
 
 # 2. Sweep failed systemd units (system + user)
 for label, cmd in [
@@ -103,11 +110,11 @@ for label, cmd in [
                 unit = line.split()[0].lstrip("●").strip()
                 events.append(make_event(label, f"UNIT_FAILED:{unit}", line.strip(), "systemctl --failed"))
 
-# 3. Sweep Ollama, PipeWire & WirePlumber error journals
+# 3. Sweep Ollama, PipeWire & Kernel error journals (`-o cat` removes timestamps for clean deduplication!)
 for comp, code, cmd in [
-    ("ollama-service", "OLLAMA_ERR", ["journalctl", "-u", "ollama", "-p", "err", "-n", "10", "--no-pager", "-q"]),
-    ("pipewire-audio", "AUDIO_ERR", ["journalctl", "--user", "-u", "pipewire", "-u", "wireplumber", "-p", "err", "-n", "10", "--no-pager", "-q"]),
-    ("kernel-driver", "KERNEL_ERR", ["journalctl", "-k", "-p", "err", "-n", "10", "--no-pager", "-q"]),
+    ("ollama-service", "OLLAMA_ERR", ["journalctl", "-u", "ollama", "-p", "err", "-n", "10", "-o", "cat", "--no-pager", "-q"]),
+    ("pipewire-audio", "AUDIO_ERR", ["journalctl", "--user", "-u", "pipewire", "-u", "wireplumber", "-p", "err", "-n", "10", "-o", "cat", "--no-pager", "-q"]),
+    ("kernel-driver", "KERNEL_ERR", ["journalctl", "-k", "-p", "err", "-n", "10", "-o", "cat", "--no-pager", "-q"]),
 ]:
     out = run_out(cmd)
     if out and "-- No entries --" not in out:
@@ -115,9 +122,9 @@ for comp, code, cmd in [
         if lines:
             events.append(make_event(comp, code, "\n".join(lines[-5:]), "journalctl"))
 
-# 4. Sweep Wayland shell & updater runtime logs (/tmp/koda-*.log, /tmp/vetra-*.log)
+# 4. Sweep Wayland shell, audio, updater & hw-detect runtime logs
 err_pat = re.compile(r"(panicked at|fatal|traceback|segmentation fault|error:|failed to)", re.IGNORECASE)
-for log_p in ["/tmp/koda-bar.log", "/tmp/koda-panel.log", "/tmp/vetra-update.log", *glob.glob("/tmp/vetra-agent-srv-*.log")[:4]]:
+for log_p in ["/tmp/koda-bar.log", "/tmp/koda-panel.log", "/tmp/vetra-update.log", "/tmp/vetra-audio.log", "/var/log/vetra-hw-detect.log", *glob.glob("/tmp/vetra-agent-srv-*.log")[:4]]:
     p = Path(log_p)
     if not p.exists():
         continue
@@ -232,26 +239,32 @@ if webhook:
     except Exception as e:
         dest_msg = f"Webhook error: {e}"
 
-# 2. Direct GitHub Issue filing via authenticated `gh` CLI
+# 2. Direct GitHub Issue filing via authenticated `gh` CLI (with timeouts so lock never hangs)
 repo = cfg.get("github_repo", "Astra321/vetraos")
 if shutil.which("gh"):
-    chk = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
-    if chk.returncode == 0:
-        subprocess.run(
-            ["gh", "label", "create", "auto-telemetry", "--repo", repo, "--color", "F5BD47", "--description", "Automated VetraOS error diagnostics"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        res = subprocess.run(
-            ["gh", "issue", "create", "--repo", repo, "--title", issue_title, "--body", report_md, "--label", "auto-telemetry"],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0:
-            sent_ok = True
-            dest_msg = f"Filed full-OS telemetry issue: {res.stdout.strip()}"
-        else:
-            dest_msg = (res.stderr or res.stdout).strip()
+    try:
+        chk = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=10)
+        if chk.returncode == 0:
+            subprocess.run(
+                ["gh", "label", "create", "auto-telemetry", "--repo", repo, "--color", "F5BD47", "--description", "Automated VetraOS error diagnostics"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            res = subprocess.run(
+                ["gh", "issue", "create", "--repo", repo, "--title", issue_title, "--body", report_md, "--label", "auto-telemetry"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode == 0:
+                sent_ok = True
+                dest_msg = f"Filed full-OS telemetry issue: {res.stdout.strip()}"
+            elif not sent_ok:
+                dest_msg = (res.stderr or res.stdout).strip()
+    except Exception as e:
+        if not sent_ok:
+            dest_msg = f"gh telemetry timeout/error: {e}"
 
 if sent_ok:
     with open(sent_path, "a", encoding="utf-8") as sf:

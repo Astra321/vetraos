@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-ota-bins:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Wayland & graphics build libraries
@@ -22,13 +22,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Build release Rust binaries for OTA fast-path
         run: cargo build --release --workspace
-      - name: Package vetraos-bins-amd64.tar.gz
+      - name: Package vetraos-bins-amd64.tar.gz & SHA256SUMS (fail-fast on any missing binary)
         run: |
+          set -euo pipefail
           mkdir -p dist
           for b in koda-bar koda-panel vetra-ai-studio vetra-jarvis-hud vetra-files vetra-install-gui vibe-shell vibe-session vibe-skills vibe-exe koda-rewind vibe-stack vibe-box vibe-wizard; do
-            [ -f "target/release/$b" ] && cp "target/release/$b" dist/
+            cp "target/release/$b" dist/
           done
           tar -czf vetraos-bins-amd64.tar.gz -C dist .
+          sha256sum vetraos-bins-amd64.tar.gz > SHA256SUMS
       - name: Publish GitHub Release with prebuilt OTA binaries
         uses: softprops/action-gh-release@v2
         with:
@@ -36,4 +38,6 @@ jobs:
           name: "VetraOS OTA Build (${{ github.ref_name }})"
           body: "Automated VetraOS OTA release binaries for commit `${{ github.sha }}`."
           generate_release_notes: true
-          files: vetraos-bins-amd64.tar.gz
+          files: |
+            vetraos-bins-amd64.tar.gz
+            SHA256SUMS

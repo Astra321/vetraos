@@ -7,8 +7,17 @@ set -euo pipefail
 WORK="/var/tmp/vibeos-work"
 OUT="/var/tmp/vibeos-out"
 STAGE="/var/tmp/vibeos-iso-stage"
-ISO_TMP="/var/tmp/vetraos-2.2-universal-amd64.iso"
-ISO_FINAL="/workspace/build/vetraos-2.2-universal-amd64.iso"
+ISO_TMP="/var/tmp/vetraos-2.6-universal-amd64.iso"
+ISO_FINAL="/workspace/build/vetraos-2.6-universal-amd64.iso"
+XORRISO_WRAP="$(mktemp /tmp/xorriso-lvl3.XXXXXX.sh)"
+trap 'rm -rf "$WORK" "$STAGE" "$ISO_TMP" "$XORRISO_WRAP"' EXIT
+
+for req_bin in mkosi mksquashfs grub-mkrescue xorriso mformat; do
+  if ! command -v "$req_bin" >/dev/null 2>&1; then
+    echo "ERROR: Missing required ISO build tool: $req_bin"
+    exit 1
+  fi
+done
 
 echo "═══════════════════════════════════════════════════════════════"
 echo "  [1/4] Staging VetraOS 2.2 Universal OS recipe & UI Vault..."
@@ -28,7 +37,11 @@ if [ -f /workspace/os/build-ui-vault.py ]; then
 fi
 
 cd "$WORK"
-find . -type f \( -name "*.sh" -o -path "*/usr/local/bin/*" -o -name "mkosi.*" \) -exec sed -i 's/\r$//' {} + 2>/dev/null || true
+# Strip CR from text scripts/configs ONLY — NEVER corrupt compiled ELF binaries in usr/local/bin!
+while IFS= read -r -d '' f; do
+  [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] && continue
+  sed -i 's/\r$//' "$f"
+done < <(find . -type f \( -name "*.sh" -o -name "*.py" -o -name "*.conf" -o -name "*.service" -o -name "*.timer" -o -name "*.rules" -o -name "*.desktop" -o -name "*.xml" -o -name ".bashrc" -o -name ".profile" -o -name "mkosi.*" -o -path "*/usr/local/bin/*" \) -print0)
 chmod +x mkosi.postinst.chroot mkosi.extra/usr/local/bin/* 2>/dev/null || true
 
 echo "═══════════════════════════════════════════════════════════════"
@@ -63,8 +76,8 @@ cat > "${STAGE}/boot/grub/grub.cfg" <<'EOF'
 set default=0
 set timeout=6
 
-menuentry "  VetraOS 2.2 (Obsidian) — Universal Live & Install [UEFI + Legacy BIOS]" {
-    linux /live/vmlinuz boot=live components quiet loglevel=3 rd.udev.log_level=3 acpi_backlight=native nvidia-drm.modeset=1
+menuentry "  VetraOS 2.6 (Obsidian) — Universal Live & Install [UEFI + Legacy BIOS]" {
+    linux /live/vmlinuz boot=live components quiet loglevel=3 rd.udev.log_level=3 nvidia-drm.modeset=1
     initrd /live/initrd
 }
 
@@ -87,7 +100,7 @@ EOF
 echo "═══════════════════════════════════════════════════════════════"
 echo "  [4/4] Creating Hybrid UEFI + Legacy BIOS ISO -> ${ISO_FINAL}"
 echo "═══════════════════════════════════════════════════════════════"
-cat > /tmp/xorriso-lvl3.sh <<'XEOF'
+cat > "$XORRISO_WRAP" <<'XEOF'
 #!/bin/sh
 if [ "${1:-}" = "-as" ] && [ "${2:-}" = "mkisofs" ]; then
   shift 2
@@ -96,10 +109,9 @@ else
   exec xorriso -compliance iso_9660_level=3 "$@"
 fi
 XEOF
-chmod +x /tmp/xorriso-lvl3.sh
-grub-mkrescue --xorriso=/tmp/xorriso-lvl3.sh -o "$ISO_TMP" "$STAGE" -- -volid "VETRAOS_2_2"
+chmod +x "$XORRISO_WRAP"
+grub-mkrescue --xorriso="$XORRISO_WRAP" -o "$ISO_TMP" "$STAGE" -- -volid "VETRAOS_2_6"
 cp "$ISO_TMP" "$ISO_FINAL"
 
-rm -rf "$WORK" "$STAGE" "$ISO_TMP" /tmp/xorriso-lvl3.sh
 ls -lh "$ISO_FINAL"
-echo "✓ Universal Hybrid UEFI + Legacy BIOS VetraOS 2.2 ISO ready at ${ISO_FINAL}"
+echo "✓ Universal Hybrid UEFI + Legacy BIOS VetraOS 2.6 ISO ready at ${ISO_FINAL}"

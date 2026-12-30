@@ -2,23 +2,44 @@
 # Vibe Recorder (Win+Shift+R) — Toggle 60fps Wayland demo clip recording into ~/Videos/VibeClips/
 set -euo pipefail
 
-PID_FILE="/tmp/vibe-record.pid"
+RT_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+PID_FILE="${RT_DIR}/vibe-record.pid"
 OUT_DIR="${HOME}/Videos/VibeClips"
 mkdir -p "$OUT_DIR"
 
-if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-  kill -INT "$(cat "$PID_FILE")"
+if [ -f "$PID_FILE" ]; then
+  REC_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+  if [[ "$REC_PID" =~ ^[0-9]+$ ]] && grep -q 'wf-recorder' "/proc/${REC_PID}/comm" 2>/dev/null; then
+    kill -INT "$REC_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8; do
+      kill -0 "$REC_PID" 2>/dev/null || break
+      sleep 0.2
+    done
+    rm -f "$PID_FILE"
+    notify-send -a "Vetra Recorder" "Recording Saved" "Saved demo clip to $OUT_DIR" 2>/dev/null || true
+    echo "[vibe-record] Saved demo clip to $OUT_DIR"
+    exit 0
+  fi
   rm -f "$PID_FILE"
-  echo "[vibe-record] Saved demo clip to $OUT_DIR"
-  exit 0
+fi
+
+if ! command -v wf-recorder >/dev/null 2>&1; then
+  notify-send -a "Vetra Recorder" "wf-recorder not installed" 2>/dev/null || true
+  command -v vetra-log >/dev/null 2>&1 && vetra-log vibe-record RECORDER_MISSING "wf-recorder binary not found" ""
+  exit 1
 fi
 
 OUT_FILE="${OUT_DIR}/vibe-$(date +%Y%m%d-%H%M%S).mp4"
-REGION="$(slurp 2>/dev/null || true)"
-if [ -n "$REGION" ]; then
-  wf-recorder -g "$REGION" -f "$OUT_FILE" >/dev/null 2>&1 &
+if [ "${1:-}" = "--full" ]; then
+  wf-recorder -f "$OUT_FILE" </dev/null >/dev/null 2>&1 &
 else
-  wf-recorder -f "$OUT_FILE" >/dev/null 2>&1 &
+  # Pressing Esc in slurp cleanly cancels instead of silently recording the full screen!
+  REGION="$(slurp 2>/dev/null)" || {
+    echo "[vibe-record] Selection cancelled."
+    exit 0
+  }
+  wf-recorder -g "$REGION" -f "$OUT_FILE" </dev/null >/dev/null 2>&1 &
 fi
 echo $! > "$PID_FILE"
+notify-send -a "Vetra Recorder" "Recording Started" "Press Win+Shift+R again to save clip" 2>/dev/null || true
 echo "[vibe-record] Recording to $OUT_FILE (press Win+Shift+R again to stop)"

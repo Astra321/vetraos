@@ -330,29 +330,31 @@ fn run_wayland_loop(shared: Arc<Mutex<SharedWindows>>) {
     while queue.blocking_dispatch(&mut state).is_ok() {}
 }
 
-/// Smart matching between a pinned KodaOS dock app ID and a Wayland window's `app_id` / `title`.
+/// Smart matching between a pinned VetraOS dock app ID and a Wayland window's `app_id` / `title`.
+/// Avoids browser tabs (e.g. claude.ai in Chromium) hijacking native desktop app dock icons.
 pub fn window_matches_pinned(pinned_id: &str, win: &WindowInfo) -> bool {
     let aid = win.app_id.to_lowercase();
     let title = win.title.to_lowercase();
+    let is_browser = aid.contains("chrom") || aid.contains("firefox") || aid.contains("brave");
     match pinned_id {
-        "chromium" => aid.contains("chrom") || title.contains("chromium"),
-        "antigravity" => aid.contains("antigravity") || title.contains("antigravity"),
+        "chromium" => aid.contains("chrom") || (aid.is_empty() && title.contains("chromium")),
+        "antigravity" => aid.contains("antigravity") || (!is_browser && title.contains("antigravity")),
         "ai-studio" => aid.contains("ai-studio") || title.contains("vetra ai studio"),
-        "claude-desktop" => aid.contains("claude") || title.contains("claude"),
+        "claude-desktop" => aid.contains("claude") || (!is_browser && aid.is_empty() && title.contains("claude")),
         "vscode" => {
             aid == "code"
                 || aid.contains("code-url-handler")
                 || aid.contains("visual studio code")
-                || title.contains("visual studio code")
+                || (!is_browser && title.contains("visual studio code"))
         }
-        "zed" => aid.contains("zed") || title.ends_with("— zed") || title.ends_with("- zed"),
+        "zed" => aid.contains("zed") || (!is_browser && (title.ends_with("— zed") || title.ends_with("- zed"))),
         "files" => {
             aid.contains("vetra-files")
                 || title.contains("vetra files")
                 || aid.contains("thunar")
                 || aid.contains("cosmic-files")
                 || aid.contains("file-manager")
-                || title.contains("thunar")
+                || (!is_browser && title.contains("thunar"))
         }
         "terminal" => aid.contains("alacritty"),
         _ => aid == pinned_id,

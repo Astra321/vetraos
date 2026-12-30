@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# VetraOS 2.0 — Zero-Failure Display Backlight Controller (ASUS TUF A15 AMD+NVIDIA aware)
-# Explicitly prioritizes the real eDP-1 panel backlight (amdgpu_bl*) over dummy acpi_video0/nvidia nodes!
+# VetraOS 2.6 — Zero-Failure Display Backlight Controller (AMD, Intel & NVIDIA MUX aware)
 set -u
 
-SAVED_FILE="/tmp/vetra-brightness.saved"
+RT_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+SAVED_FILE="${RT_DIR}/vetra-brightness.saved"
 
 pick_device() {
   local base="/sys/class/backlight"
   [ -d "$base" ] || return 1
   local d
-  # 1. Real AMD Renoir eDP-1 internal display backlight (ASUS TUF A15!)
   for d in "$base"/amdgpu_bl* "$base"/intel_backlight "$base"/radeon_bl* "$base"/nvidia_wmi_ec_backlight "$base"/nvidia_* "$base"/*; do
     if [ -d "$d" ] && [ -r "$d/max_brightness" ] && [ -r "$d/brightness" ]; then
       echo "$d"
@@ -36,37 +35,65 @@ write_raw() {
   return 1
 }
 
+sanitize_int() {
+  local v="${1//%/}"
+  v="${v%%.*}"
+  if [[ "$v" =~ ^-?[0-9]+$ ]]; then
+    echo "$v"
+  else
+    echo "$2"
+  fi
+}
+
 DEV="$(pick_device || true)"
 if [ -z "$DEV" ]; then
-  # Pure fallback if no sysfs backlight node exists
   case "${1:-get}" in
-    get) brightnessctl -c backlight -m 2>/dev/null | cut -d, -f4 | tr -d '%' || echo 80 ;;
-    set) brightnessctl -c backlight set "${2:-80}%" >/dev/null 2>&1 || true ;;
-    up) brightnessctl -c backlight set "+${2:-10}%" >/dev/null 2>&1 || true ;;
-    down) brightnessctl -c backlight set "${2:-10}%-" >/dev/null 2>&1 || true ;;
+    get)
+      val="$(brightnessctl -c backlight -m 2>/dev/null | cut -d, -f4 | tr -d '%' || true)"
+      echo "$(sanitize_int "${val:-80}" 80)"
+      ;;
+    set)
+      p="$(sanitize_int "${2:-80}" 80)"
+      brightnessctl -c backlight set "${p}%" >/dev/null 2>&1 || true
+      ;;
+    up)
+      s="$(sanitize_int "${2:-10}" 10)"
+      brightnessctl -c backlight set "+${s}%" >/dev/null 2>&1 || true
+      ;;
+    down)
+      s="$(sanitize_int "${2:-10}" 10)"
+      brightnessctl -c backlight set "${s}%-" >/dev/null 2>&1 || true
+      ;;
   esac
   exit 0
 fi
 
-MAX="$(cat "$DEV/max_brightness" 2>/dev/null || echo 255)"
-CUR="$(cat "$DEV/brightness" 2>/dev/null || echo "$MAX")"
-[ "$MAX" -gt 0 ] 2>/dev/null || MAX=255
+MAX="$(sanitize_int "$(cat "$DEV/max_brightness" 2>/dev/null || echo 255)" 255)"
+[ "$MAX" -gt 0 ] || MAX=255
+CUR="$(sanitize_int "$(cat "$DEV/brightness" 2>/dev/null || echo "$MAX")" "$MAX")"
 CUR_PCT=$(( (CUR * 100 + MAX / 2) / MAX ))
 
 set_pct() {
-  local pct="$1"
+  local pct
+  pct="$(sanitize_int "$1" 80)"
   [ "$pct" -lt 5 ] && pct=5
   [ "$pct" -gt 100 ] && pct=100
   local target=$(( (pct * MAX + 50) / 100 ))
   [ "$target" -lt 1 ] && target=1
   [ "$target" -gt "$MAX" ] && target="$MAX"
-  write_raw "$DEV/brightness" "$target" || true
-  # Also keep any secondary nvidia_wmi_ec_backlight synced if present on MUX-switched configs
+  if ! write_raw "$DEV/brightness" "$target"; then
+    command -v vetra-log >/dev/null 2>&1 && vetra-log vetra-brightness BRIGHTNESS_WRITE_FAIL "Cannot write $target to $DEV/brightness" "pct=$pct"
+    return 1
+  fi
+  # Sync secondary MUX backlight (explicitly skip dummy acpi_video* nodes to prevent flicker!)
   for other in /sys/class/backlight/*; do
+    local bname
+    bname="$(basename "$other")"
+    case "$bname" in acpi_video*) continue ;; esac
     if [ -d "$other" ] && [ "$other" != "$DEV" ] && [ -r "$other/max_brightness" ]; then
       local omax otarget
-      omax="$(cat "$other/max_brightness" 2>/dev/null || echo 0)"
-      if [ "$omax" -gt 0 ] 2>/dev/null; then
+      omax="$(sanitize_int "$(cat "$other/max_brightness" 2>/dev/null || echo 0)" 0)"
+      if [ "$omax" -gt 0 ]; then
         otarget=$(( (pct * omax + 50) / 100 ))
         [ "$otarget" -lt 1 ] && otarget=1
         write_raw "$other/brightness" "$otarget" || true
@@ -84,26 +111,29 @@ case "${1:-get}" in
     set_pct "${2:-80}" >/dev/null
     ;;
   up)
-    STEP="${2:-10}"
+    STEP="$(sanitize_int "${2:-10}" 10)"
     set_pct $(( CUR_PCT + STEP )) >/dev/null
     ;;
   down)
-    STEP="${2:-10}"
+    STEP="$(sanitize_int "${2:-10}" 10)"
     set_pct $(( CUR_PCT - STEP )) >/dev/null
     ;;
   save)
-    echo "$CUR_PCT" > "$SAVED_FILE"
+    # Never overwrite an already-saved brightness while dimmed <= 10%!
+    if [ ! -f "$SAVED_FILE" ] && [ "$CUR_PCT" -gt 10 ]; then
+      echo "$CUR_PCT" > "$SAVED_FILE"
+    fi
     ;;
   restore)
     if [ -f "$SAVED_FILE" ]; then
-      PREV="$(cat "$SAVED_FILE" 2>/dev/null || echo 80)"
+      PREV="$(sanitize_int "$(cat "$SAVED_FILE" 2>/dev/null || echo 80)" 80)"
+      rm -f "$SAVED_FILE"
       set_pct "$PREV" >/dev/null
     elif [ "$CUR_PCT" -lt 15 ]; then
       set_pct 75 >/dev/null
     fi
     ;;
   init)
-    # Ensure video group can write to all backlight sysfs nodes without needing sudo every frame
     if command -v sudo >/dev/null 2>&1; then
       sudo -n chgrp video /sys/class/backlight/*/brightness /sys/class/leds/*kbd_backlight*/brightness 2>/dev/null || true
       sudo -n chmod g+w /sys/class/backlight/*/brightness /sys/class/leds/*kbd_backlight*/brightness 2>/dev/null || true

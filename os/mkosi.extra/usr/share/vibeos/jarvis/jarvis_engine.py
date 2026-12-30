@@ -24,29 +24,52 @@ import wave
 from datetime import datetime
 from pathlib import Path
 
+_RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+if not _RT_DIR.is_dir():
+    _RT_DIR = Path("/tmp")
+
 VIBE_HOME = Path.home() / ".vibeos"
 HARNESS_PATH = VIBE_HOME / "ai-harness.json"
 JARVIS_CFG_PATH = VIBE_HOME / "jarvis.json"
 SESSIONS_DIR = VIBE_HOME / "ai-sessions"
 SERVERS_PATH = Path("/tmp/vetra-agent-servers.json")
-SPEAK_PID_FILE = Path("/tmp/vetra-jarvis-speak.pid")
-LIVE_STATE_FILE = Path("/tmp/vetra-jarvis-state.json")
+SPEAK_PID_FILE = _RT_DIR / "vetra-jarvis-speak.pid"
+LIVE_STATE_FILE = _RT_DIR / "vetra-jarvis-state.json"
 MEMORY_VAULT = Path(os.environ.get("VETRA_MEMORY_VAULT") or (Path.home() / "VetraMemory"))
 ERROR_LOG_FILE = VIBE_HOME / "logs" / "vetra-errors.jsonl"
 OLLAMA_URL = "http://127.0.0.1:11434"
 
 
+def _scrub_secret_text(txt: str) -> str:
+    clean = re.sub(
+        r"(sk-ant-|sk-proj-|sk-or-|sk_live_|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-.]{8,}",
+        "[REDACTED_SECRET]",
+        str(txt),
+    )
+    clean = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{10,}", r"\1[REDACTED_SECRET]", clean)
+    clean = re.sub(r"(?i)([?&](?:api_?key|key)=)[A-Za-z0-9._\-]{8,}", r"\1[REDACTED_SECRET]", clean)
+    home_s = str(Path.home())
+    if len(home_s) > 2:
+        clean = clean.replace(home_s, "$HOME")
+    return clean
+
+
 def log_vetra_error(component: str, code: str, message: str, context: str = "") -> None:
     """Logs scrubbed structured errors to ~/.vibeos/logs/vetra-errors.jsonl for VetraOS Telemetry."""
     try:
+        tel_cfg = VIBE_HOME / "telemetry.json"
+        if tel_cfg.exists():
+            try:
+                if not json.loads(tel_cfg.read_text(encoding="utf-8")).get("enabled", True):
+                    return
+            except Exception:
+                pass
         import hashlib
         ERROR_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        clean_msg = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-]{8,}", "[REDACTED_SECRET]", str(message))
-        clean_ctx = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-]{8,}", "[REDACTED_SECRET]", str(context))
-        home_s = str(Path.home())
-        if len(home_s) > 2:
-            clean_msg = clean_msg.replace(home_s, "$HOME")
-            clean_ctx = clean_ctx.replace(home_s, "$HOME")
+        if ERROR_LOG_FILE.exists() and ERROR_LOG_FILE.stat().st_size > 512 * 1024:
+            ERROR_LOG_FILE.replace(ERROR_LOG_FILE.with_suffix(".jsonl.prev"))
+        clean_msg = _scrub_secret_text(message)
+        clean_ctx = _scrub_secret_text(context)
         fp = hashlib.sha256(f"{component}:{code}:{clean_msg[:80]}".encode()).hexdigest()[:16]
         rec = {
             "ts": datetime.now().isoformat(timespec="seconds"),
@@ -74,11 +97,17 @@ sys.excepthook = _jarvis_excepthook
 
 
 def publish_live_state(mode: str, level: float = 0.0, **extra) -> None:
-    """Publishes real-time mic amplitude & AI status for the 60 FPS Rust Jarvis Arc-Reactor HUD."""
+    """Publishes real-time mic amplitude & AI status atomically for the 60 FPS Rust Jarvis HUD."""
     try:
-        payload = {"mode": mode, "level": round(max(0.0, min(1.0, float(level))), 3)}
+        lvl = float(level)
+        if lvl != lvl or lvl < 0.0:
+            lvl = 0.0
+        payload = {"mode": mode, "level": round(min(1.0, lvl), 3)}
         payload.update(extra)
-        LIVE_STATE_FILE.write_text(json.dumps(payload), encoding="utf-8")
+        raw = json.dumps(payload)
+        tmp = LIVE_STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(raw, encoding="utf-8")
+        os.replace(tmp, LIVE_STATE_FILE)
     except Exception:
         pass
 
@@ -373,24 +402,27 @@ def split_sentences(text: str) -> list[str]:
 
 
 def stop_speech() -> None:
+    my_pid = os.getpid()
     try:
         if SPEAK_PID_FILE.exists():
             pid = int(SPEAK_PID_FILE.read_text().strip())
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            if pid > 1 and pid != my_pid:
+                cmdline = ""
+                try:
+                    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if any(k in cmdline for k in ("jarvis_engine.py", "mpv", "ffplay", "mpg123", "gst-play", "espeak-ng")):
+                    os.kill(pid, signal.SIGTERM)
     except Exception:
-        try:
-            if SPEAK_PID_FILE.exists():
-                pid = int(SPEAK_PID_FILE.read_text().strip())
-                os.kill(pid, signal.SIGTERM)
-        except Exception:
-            pass
+        pass
     try:
         SPEAK_PID_FILE.unlink(missing_ok=True)
     except Exception:
         pass
-    # Also stop any lingering jarvis mpv/ffplay audio clips
+    # Also stop any lingering jarvis mpv/ffplay audio clips owned by current user
     subprocess.run(
-        ["pkill", "-f", "vetra-jarvis-tts-"],
+        ["pkill", "-u", str(os.getuid()), "-f", "vetra-jarvis-tts-"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -421,7 +453,7 @@ async def _synth_edge_chunk(text: str, voice: str, rate: str, pitch: str, out_pa
         import edge_tts
 
         comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
-        await comm.save(out_path)
+        await asyncio.wait_for(comm.save(out_path), timeout=12.0)
         return os.path.exists(out_path) and os.path.getsize(out_path) > 100
     except Exception:
         return False
@@ -429,15 +461,18 @@ async def _synth_edge_chunk(text: str, voice: str, rate: str, pitch: str, out_pa
 
 def _fallback_offline_tts(text: str) -> None:
     """Offline fallback only if internet is disconnected."""
+    if not text.strip():
+        return
+    is_ar = len(re.findall(r"[\u0600-\u06FF]", text)) >= 3
     if shutil.which("espeak-ng"):
         subprocess.run(
-            ["espeak-ng", "-v", "en-gb", "-s", "165", text],
+            ["espeak-ng", "-v", "ar" if is_ar else "en-gb", "-s", "165", "--", text],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
     elif shutil.which("spd-say"):
         subprocess.run(
-            ["spd-say", "-w", text],
+            ["spd-say", "-w", "--", text],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -460,20 +495,15 @@ async def speak_streaming(
     if not clean:
         return True
 
-    # Auto-switch to Egyptian Arabic neural voice if reply is predominantly Arabic
+    # Auto-switch to Egyptian Arabic neural voice if reply is predominantly Arabic (even short replies!)
     arabic_chars = len(re.findall(r"[\u0600-\u06FF]", clean))
-    if arabic_chars > max(8, len(clean) // 4) and not voice.startswith("ar-") and "Multilingual" not in voice:
+    if arabic_chars >= 3 and arabic_chars >= len(clean) * 0.25 and not voice.startswith("ar-") and "Multilingual" not in voice:
         voice = "ar-EG-ShakirNeural"
 
     stop_speech()
-    try:
-        SPEAK_PID_FILE.write_text(str(os.getpid()))
-    except Exception:
-        pass
-
     chunks = split_sentences(clean)
     tmp_dir = tempfile.mkdtemp(prefix="vetra-jarvis-tts-")
-    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=2)
+    queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue(maxsize=2)
     any_ok = False
 
     async def producer() -> None:
@@ -483,9 +513,9 @@ async def speak_streaming(
             ok = await _synth_edge_chunk(sentence, voice, rate, pitch, out)
             if ok:
                 any_ok = True
-                await queue.put(out)
+                await queue.put((idx, out))
             else:
-                await queue.put("")
+                await queue.put((idx, ""))
                 break
         await queue.put(None)
 
@@ -494,19 +524,29 @@ async def speak_streaming(
             item = await queue.get()
             if item is None:
                 break
-            if item == "":
-                _fallback_offline_tts(clean)
+            idx, mp3_file = item
+            if mp3_file == "":
+                rem_text = " ".join(chunks[idx:])
+                await asyncio.to_thread(_fallback_offline_tts, rem_text)
                 break
-            cmd = _find_audio_player(item)
+            cmd = _find_audio_player(mp3_file)
             if cmd:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
+                try:
+                    SPEAK_PID_FILE.write_text(str(proc.pid))
+                except Exception:
+                    pass
                 await proc.wait()
+            else:
+                rem_text = " ".join(chunks[idx:])
+                await asyncio.to_thread(_fallback_offline_tts, rem_text)
+                break
             try:
-                os.unlink(item)
+                os.unlink(mp3_file)
             except Exception:
                 pass
 
@@ -711,6 +751,7 @@ def record_voice_vad(
     max_sec: float = 16.0,
     silence_sec: float = 1.35,
     start_timeout: float = 7.0,
+    log_silence: bool = True,
 ) -> tuple[bool, str, int]:
     """
     Records pure 16kHz mono RAW PCM from the real hardware microphone (explicitly skipping .monitor sinks),
@@ -733,10 +774,18 @@ def record_voice_vad(
         log_vetra_error("jarvis-mic", "NO_RECORDER", err)
         return False, err, 0
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    try:
+        os.set_blocking(fd, False)
+    except Exception:
+        pass
+
+    import select
 
     chunk_bytes = 3200  # 100ms at 16kHz, 16-bit mono
+    buf = bytearray()
     frames: list[bytes] = []
     ambient_samples: list[float] = []
     speech_started = False
@@ -753,31 +802,46 @@ def record_voice_vad(
             if not speech_started and elapsed >= start_timeout:
                 break
 
-            chunk = proc.stdout.read(chunk_bytes)
-            if not chunk:
-                break
-            frames.append(chunk)
-            rms = _pcm_rms(chunk)
-            if rms > peak_rms:
-                peak_rms = rms
-            # Stream live normalized mic level (0.0..1.0) to the 60 FPS Jarvis Arc-Reactor HUD!
-            publish_live_state("listening", min(1.0, rms / 1800.0))
-
-            # Calibrate ambient noise floor over the first 0.3s
-            if len(ambient_samples) < 3:
-                ambient_samples.append(rms)
-                if len(ambient_samples) == 3:
-                    noise_floor = sum(ambient_samples) / 3.0
-                    threshold = max(65.0, min(1400.0, noise_floor * 1.85 + 35.0))
-                continue
-
-            if rms >= threshold:
-                speech_started = True
-                silence_chunks = 0
-            elif speech_started:
-                silence_chunks += 1
-                if silence_chunks * 0.1 >= silence_sec:
+            ready, _, _ = select.select([fd], [], [], 0.15)
+            if not ready:
+                if proc.poll() is not None:
                     break
+                continue
+            try:
+                data = os.read(fd, chunk_bytes)
+            except BlockingIOError:
+                continue
+            if not data:
+                break
+            buf.extend(data)
+            while len(buf) >= chunk_bytes:
+                chunk = bytes(buf[:chunk_bytes])
+                del buf[:chunk_bytes]
+                frames.append(chunk)
+                rms = _pcm_rms(chunk)
+                if rms > peak_rms:
+                    peak_rms = rms
+                publish_live_state("listening", min(1.0, rms / 1800.0))
+
+                # Calibrate ambient noise floor over the first 0.3s
+                if len(ambient_samples) < 3:
+                    ambient_samples.append(rms)
+                    if len(ambient_samples) == 3:
+                        noise_floor = sum(ambient_samples) / 3.0
+                        threshold = max(65.0, min(1400.0, noise_floor * 1.85 + 35.0))
+                    continue
+
+                if rms >= threshold:
+                    speech_started = True
+                    silence_chunks = 0
+                elif speech_started:
+                    silence_chunks += 1
+                    if silence_chunks * 0.1 >= silence_sec:
+                        break
+            if speech_started and silence_chunks * 0.1 >= silence_sec:
+                break
+        if len(buf) >= 2:
+            frames.append(bytes(buf[: len(buf) - (len(buf) % 2)]))
     finally:
         proc.terminate()
         try:
@@ -790,13 +854,9 @@ def record_voice_vad(
 
     # Even if RMS stayed below dynamic threshold (soft laptop mic!), keep audio whenever peak_rms > 15
     if dur_ms < 250 or peak_rms < 15.0:
-        stderr_txt = ""
-        try:
-            stderr_txt = (proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else "").strip()
-        except Exception:
-            pass
         msg = f"Mic captured near-zero audio (peak_rms={peak_rms:.1f}, src={rec_name}). Click Fix Mic or check input device."
-        log_vetra_error("jarvis-mic", "MIC_SILENT", msg, stderr_txt or f"threshold={threshold:.1f}, dur_ms={dur_ms}")
+        if log_silence:
+            log_vetra_error("jarvis-mic", "MIC_SILENT", msg, f"threshold={threshold:.1f}, dur_ms={dur_ms}")
         return False, msg, dur_ms
 
     norm_pcm = _normalize_pcm16(raw_pcm)
@@ -808,23 +868,24 @@ def record_voice_vad(
     return True, "ok", dur_ms
 
 
-_WHISPER_MODEL_CACHE = None
+_WHISPER_MODEL_CACHE: dict[str, object] = {}
 
 
 def transcribe_wav(wav_path: str, model_size: str = "base") -> tuple[bool, str]:
     """Transcribes speech locally using faster-whisper int8 on CPU (leaves GPU VRAM free for Ollama)."""
-    global _WHISPER_MODEL_CACHE
     try:
         from faster_whisper import WhisperModel
 
-        if _WHISPER_MODEL_CACHE is None:
-            _WHISPER_MODEL_CACHE = WhisperModel(
+        model = _WHISPER_MODEL_CACHE.get(model_size)
+        if model is None:
+            model = WhisperModel(
                 model_size,
                 device="cpu",
                 compute_type="int8",
                 cpu_threads=max(2, (os.cpu_count() or 4) // 2),
             )
-        segments, _info = _WHISPER_MODEL_CACHE.transcribe(
+            _WHISPER_MODEL_CACHE[model_size] = model
+        segments, _info = model.transcribe(
             wav_path,
             beam_size=3,
             vad_filter=True,
@@ -833,7 +894,7 @@ def transcribe_wav(wav_path: str, model_size: str = "base") -> tuple[bool, str]:
         text = " ".join(seg.text.strip() for seg in segments).strip()
         if not text:
             # Retry once with vad_filter=False for soft laptop microphones!
-            segments2, _ = _WHISPER_MODEL_CACHE.transcribe(wav_path, beam_size=3, vad_filter=False)
+            segments2, _ = model.transcribe(wav_path, beam_size=3, vad_filter=False)
             text = " ".join(seg.text.strip() for seg in segments2).strip()
         if not text:
             log_vetra_error("jarvis-stt", "STT_EMPTY", "Whisper returned empty transcript after fallback", wav_path)
@@ -1003,15 +1064,35 @@ def pick_strongest_provider(harness: dict, spoken_hint: str = "") -> tuple[str, 
     return ("ollama", pick_local_model())
 
 
+def _safe_ws_path(workspace: Path, raw_rel: str) -> Path | None:
+    rel = str(raw_rel or "").lstrip("/")
+    if not rel or rel == ".":
+        return workspace.resolve()
+    if ".." in Path(rel).parts or "\x00" in rel:
+        return None
+    ws = workspace.resolve()
+    target = (ws / rel).resolve()
+    try:
+        if not target.is_relative_to(ws):
+            return None
+    except AttributeError:
+        if str(target) != str(ws) and not str(target).startswith(str(ws) + os.sep):
+            return None
+    low = str(target).lower()
+    if any(p in low for p in ("ai-harness.json", "ai-env.sh", "/.ssh", "/.aws", "/.gnupg")):
+        return None
+    return target
+
+
 def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
     """Executes real OS, file, server, browser, and cross-model agentic tools."""
     workspace.mkdir(parents=True, exist_ok=True)
     try:
         if tool == "write_file":
             rel = str(args.get("path", "")).lstrip("/")
-            if ".." in Path(rel).parts:
-                return {"tool": tool, "target": rel, "ok": False, "output": "Blocked path traversal."}
-            dest = workspace / rel
+            dest = _safe_ws_path(workspace, rel)
+            if dest is None or dest == workspace.resolve():
+                return {"tool": tool, "target": rel, "ok": False, "output": "Blocked path traversal or invalid target."}
             dest.parent.mkdir(parents=True, exist_ok=True)
             content = str(args.get("content", ""))
             dest.write_text(content, encoding="utf-8")
@@ -1019,13 +1100,17 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
 
         if tool == "read_file":
             rel = str(args.get("path", "")).lstrip("/")
-            target = workspace / rel
+            target = _safe_ws_path(workspace, rel)
+            if target is None or not target.is_file():
+                return {"tool": tool, "target": rel, "ok": False, "output": "Blocked path outside workspace or file not found."}
             data = target.read_text(encoding="utf-8", errors="ignore")[:4000]
             return {"tool": tool, "target": rel, "ok": True, "output": data}
 
         if tool == "list_files":
             rel = str(args.get("path", ".")).lstrip("/")
-            target = workspace / rel if rel and rel != "." else workspace
+            target = _safe_ws_path(workspace, rel)
+            if target is None or not target.is_dir():
+                return {"tool": tool, "target": rel, "ok": False, "output": "Blocked path outside workspace or directory not found."}
             items = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir())[:80]
             return {"tool": tool, "target": str(target), "ok": True, "output": "\n".join(items) or "(empty)"}
 
@@ -1034,7 +1119,7 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
             if any(bad in cmd for bad in ("rm -rf /", "mkfs", "dd if=", ":(){")):
                 return {"tool": tool, "target": cmd, "ok": False, "output": "Blocked destructive command."}
             res = subprocess.run(
-                ["timeout", "60s", "bash", "-c", cmd],
+                ["timeout", "-k", "5s", "60s", "bash", "-c", cmd],
                 cwd=str(workspace),
                 capture_output=True,
                 text=True,
@@ -1044,17 +1129,21 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
 
         if tool == "start_server":
             cmd = str(args.get("command", "")).strip()
+            if not cmd or any(bad in cmd for bad in ("rm -rf /", "mkfs", "dd if=", ":(){")):
+                return {"tool": tool, "target": cmd, "ok": False, "output": "Invalid or blocked server command."}
             port = int(args.get("port", 8080))
+            if not (1024 <= port <= 65535):
+                return {"tool": tool, "target": f":{port}", "ok": False, "output": "Port must be between 1024 and 65535."}
             log_path = f"/tmp/vetra-agent-srv-{port}.log"
-            lf = open(log_path, "wb")
-            proc = subprocess.Popen(
-                ["bash", "-c", cmd],
-                cwd=str(workspace),
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=lf,
-                start_new_session=True,
-            )
+            with open(log_path, "wb") as lf:
+                proc = subprocess.Popen(
+                    ["bash", "-c", cmd],
+                    cwd=str(workspace),
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    start_new_session=True,
+                )
             url = f"http://localhost:{port}"
             time.sleep(0.8)
             servers = []
@@ -1074,7 +1163,9 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                     "log_path": log_path,
                 }
             )
-            SERVERS_PATH.write_text(json.dumps(servers, indent=2))
+            tmp_srv = SERVERS_PATH.with_suffix(".json.tmp")
+            tmp_srv.write_text(json.dumps(servers, indent=2))
+            os.replace(tmp_srv, SERVERS_PATH)
             return {"tool": tool, "target": url, "ok": True, "output": f"Server LIVE at {url} (PID {proc.pid})"}
 
         if tool == "open_url":
@@ -1098,7 +1189,7 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                 "chromium": ["chromium", "--ozone-platform-hint=auto"],
                 "browser": ["chromium", "--ozone-platform-hint=auto"],
                 "terminal": ["alacritty"],
-                "files": ["cosmic-files"],
+                "files": ["/usr/local/bin/vetra-files-launch"],
                 "ai studio": ["/usr/local/bin/vetra-ai-studio"],
                 "claude": ["claude-desktop"],
                 "zed": ["zed"],
@@ -1120,8 +1211,10 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                 subprocess.run(["/usr/local/bin/vetra-brightness", "set", value], check=False)
                 return {"tool": tool, "target": f"brightness {value}%", "ok": True, "output": f"Brightness set to {value}%"}
             if action == "volume":
-                subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{value}%"], check=False)
-                return {"tool": tool, "target": f"volume {value}%", "ok": True, "output": f"Volume set to {value}%"}
+                clean_v = value.rstrip("%").strip()
+                subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], check=False)
+                subprocess.run(["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", f"{clean_v}%"], check=False)
+                return {"tool": tool, "target": f"volume {clean_v}%", "ok": True, "output": f"Volume set to {clean_v}%"}
             if action == "focus":
                 subprocess.run(["/usr/local/bin/koda-focus", "start", value or "25"], check=False)
                 return {"tool": tool, "target": f"focus {value or '25'}m", "ok": True, "output": "Focus mode started"}
@@ -1162,24 +1255,35 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
 
 
 def extract_tool_calls(text: str) -> list[dict]:
-    """Extracts JSON tool call blocks ```tool ... ``` or inline {"tool": ...}."""
-    calls = []
+    """Extracts JSON tool calls from ```tool``` blocks, <tool_call> tags, or inline JSON objects."""
+    calls: list[dict] = []
+
+    def _collect(obj: object) -> None:
+        if isinstance(obj, dict):
+            if "tool" in obj:
+                calls.append(obj)
+            elif "name" in obj:
+                calls.append({"tool": obj["name"], "args": obj.get("arguments") or obj.get("args") or {}})
+        elif isinstance(obj, list):
+            for item in obj:
+                _collect(item)
+
+    for block in re.findall(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", text):
+        try:
+            _collect(json.loads(block.strip()))
+        except Exception:
+            pass
     for block in re.findall(r"```(?:tool|json)?\s*([\s\S]*?)```", text):
         try:
-            obj = json.loads(block.strip())
-            if isinstance(obj, dict) and "tool" in obj:
-                calls.append(obj)
-            elif isinstance(obj, list):
-                calls.extend(x for x in obj if isinstance(x, dict) and "tool" in x)
+            _collect(json.loads(block.strip()))
         except Exception:
             pass
     if not calls:
-        m = re.search(r'(\{"tool"\s*:[\s\S]*\})', text)
-        if m:
+        decoder = json.JSONDecoder()
+        for m in re.finditer(r'\{\s*"(?:tool|name)"\s*:', text):
             try:
-                obj = json.loads(m.group(1))
-                if isinstance(obj, dict) and "tool" in obj:
-                    calls.append(obj)
+                obj, _ = decoder.raw_decode(text, m.start())
+                _collect(obj)
             except Exception:
                 pass
     return calls
@@ -1402,9 +1506,14 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
             if hands_free:
                 print("\033[90m[Listening for 'Jarvis'... Ctrl+C to pause]\033[0m", flush=True)
                 tmp_wav = str(Path(tempfile.gettempdir()) / f"vetra-wake-{os.getpid()}.wav")
-                ok, _msg, _dur = record_voice_vad(tmp_wav, max_sec=8.0, silence_sec=1.0, start_timeout=10.0)
+                ok, _msg, _dur = record_voice_vad(tmp_wav, max_sec=8.0, silence_sec=1.0, start_timeout=10.0, log_silence=False)
                 if not ok:
                     Path(tmp_wav).unlink(missing_ok=True)
+                    if "No audio recorder" in _msg:
+                        print(f"\033[31m{_msg}\033[0m")
+                        hands_free = False
+                    else:
+                        time.sleep(0.4)
                     continue
                 ok_t, heard = transcribe_wav(tmp_wav, cfg.get("whisper_model", "base"))
                 Path(tmp_wav).unlink(missing_ok=True)

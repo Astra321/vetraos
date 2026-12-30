@@ -49,7 +49,7 @@ fn main() -> iced::Result {
     .run_with(move || JarvisHud::new(hands_free))
 }
 
-fn spawn_bg<T, F>(f: F) -> Task<T>
+fn spawn_bg<T, F>(f: F, on_panic: T) -> Task<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -58,12 +58,18 @@ where
         async move {
             let (tx, rx) = iced::futures::channel::oneshot::channel();
             thread::spawn(move || {
-                let _ = tx.send(f());
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                    .unwrap_or(on_panic);
+                let _ = tx.send(res);
             });
-            rx.await.expect("background task dropped")
+            rx.await.ok()
         },
-        |val| val,
+        |opt| opt,
     )
+    .then(|opt| match opt {
+        Some(v) => Task::done(v),
+        None => Task::none(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -72,11 +78,13 @@ enum Message {
     LoadedInit(MicStatus, VaultStats),
     StartListen,
     ListenDone(ListenResult),
+    SpeechDone(Result<(), String>),
     ToggleHandsFree,
     ToggleSwarm,
     InputChanged(String),
     SubmitPrompt,
     TurnDone(ChatSession, Vec<String>, VaultStats),
+    TurnError(String),
     StopSpeech,
     FixMic,
     MicUpdated(MicStatus),
@@ -103,6 +111,8 @@ struct JarvisHud {
     input: String,
     quick_mem: String,
     busy: bool,
+    mic_fixing: bool,
+    consecutive_listen_errors: u8,
 }
 
 impl JarvisHud {
@@ -119,6 +129,7 @@ impl JarvisHud {
                 Some(default_workspace()),
             );
             s.title = "Jarvis · Live Voice Session".into();
+            let _ = vibe_core::agent::save_session(&s);
             s
         };
 
@@ -139,14 +150,18 @@ impl JarvisHud {
             input: String::new(),
             quick_mem: String::new(),
             busy: false,
+            mic_fixing: false,
+            consecutive_listen_errors: 0,
         };
 
-        let init = spawn_bg(|| Message::LoadedInit(check_microphone(), vault_stats()));
+        let init = spawn_bg(
+            || Message::LoadedInit(check_microphone(), vault_stats()),
+            Message::LoadedInit(MicStatus::default(), VaultStats::default()),
+        );
         (hud, init)
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        // ~33 FPS smooth animation tick (zero heavy CPU, silky glass motion)
         iced::time::every(Duration::from_millis(30)).map(|_| Message::Tick)
     }
 
@@ -190,23 +205,31 @@ impl JarvisHud {
             memories: recalled.clone(),
         });
 
-        spawn_bg(move || {
-            let updated = run_chat_turn(sess, clean);
-            Message::TurnDone(updated, recalled, vault_stats())
-        })
+        spawn_bg(
+            move || {
+                let updated = run_chat_turn(sess, clean);
+                Message::TurnDone(updated, recalled, vault_stats())
+            },
+            Message::TurnError("AI turn crashed unexpectedly (error logged to telemetry).".into()),
+        )
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Tick => {
                 self.phase = (self.phase + 0.045) % 628.0;
-                // Poll real-time mic RMS amplitude from /tmp/vetra-jarvis-state.json while listening!
                 if self.orb_mode == OrbMode::Listening || self.orb_mode == OrbMode::Speaking {
                     let live = read_jarvis_live_state();
-                    if live.level > 0.01 {
-                        self.audio_level = self.audio_level * 0.55 + live.level * 0.45;
-                    } else if self.orb_mode == OrbMode::Speaking {
-                        self.audio_level = 0.32 + 0.28 * (self.phase * 5.0).sin().abs();
+                    let safe_lvl = if live.level.is_finite() {
+                        live.level.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if self.orb_mode == OrbMode::Speaking {
+                        let synth = 0.30 + 0.32 * (self.phase * 5.0).sin().abs();
+                        self.audio_level = self.audio_level * 0.55 + synth.max(safe_lvl) * 0.45;
+                    } else if safe_lvl > 0.01 {
+                        self.audio_level = self.audio_level * 0.55 + safe_lvl * 0.45;
                     }
                 } else {
                     self.audio_level = self.audio_level * 0.85 + 0.10 * 0.15;
@@ -228,7 +251,6 @@ impl JarvisHud {
                 if self.busy {
                     return Task::none();
                 }
-                stop_speaking();
                 self.busy = true;
                 self.orb_mode = OrbMode::Listening;
                 self.status_line = "Listening on PipeWire Mic... speak naturally (auto-stops on pause)".into();
@@ -237,15 +259,29 @@ impl JarvisHud {
                     level: 0.25,
                     ..Default::default()
                 });
-                return spawn_bg(|| Message::ListenDone(listen_once()));
+                return spawn_bg(
+                    || {
+                        vibe_core::jarvis::stop_speaking_sync();
+                        Message::ListenDone(listen_once())
+                    },
+                    Message::ListenDone(ListenResult {
+                        ok: false,
+                        text: String::new(),
+                        error: "Voice capture worker crashed.".into(),
+                        duration_ms: 0,
+                    }),
+                );
             }
             Message::ListenDone(res) => {
                 self.busy = false;
                 if res.ok && !res.text.trim().is_empty() {
+                    self.consecutive_listen_errors = 0;
                     let heard = res.text.trim().to_string();
-                    if heard.to_lowercase().contains("stop listening")
-                        || heard.to_lowercase() == "cancel"
-                    {
+                    let norm = heard
+                        .to_lowercase()
+                        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+                        .to_string();
+                    if norm.contains("stop listening") || norm == "cancel" {
                         self.hands_free = false;
                         self.orb_mode = OrbMode::Idle;
                         self.status_line = "Hands-free paused.".into();
@@ -254,18 +290,61 @@ impl JarvisHud {
                     return self.dispatch_prompt(heard);
                 } else {
                     self.orb_mode = OrbMode::Idle;
-                    self.status_line = if res.error.is_empty() {
+                    write_jarvis_live_state(&JarvisLiveState {
+                        mode: "idle".into(),
+                        level: 0.0,
+                        ..Default::default()
+                    });
+                    let err_txt = if res.error.is_empty() {
                         "No voice heard — click Fix Mic if needed.".into()
                     } else {
                         res.error
                     };
+                    self.status_line = err_txt.clone();
                     if self.hands_free {
-                        return self.update(Message::StartListen);
+                        self.consecutive_listen_errors = self.consecutive_listen_errors.saturating_add(1);
+                        let fatal = err_txt.contains("unavailable")
+                            || err_txt.contains("not installed")
+                            || err_txt.contains("No audio recorder");
+                        if fatal || self.consecutive_listen_errors >= 3 {
+                            self.hands_free = false;
+                            self.status_line = format!("Hands-Free paused: {err_txt}");
+                        } else {
+                            // Cool down briefly instead of spinning in a tight fork-loop
+                            return spawn_bg(
+                                || {
+                                    thread::sleep(Duration::from_millis(900));
+                                    Message::StartListen
+                                },
+                                Message::StopSpeech,
+                            );
+                        }
                     }
+                }
+            }
+            Message::SpeechDone(res) => {
+                self.orb_mode = OrbMode::Idle;
+                write_jarvis_live_state(&JarvisLiveState {
+                    mode: "idle".into(),
+                    level: 0.0,
+                    ..Default::default()
+                });
+                if let Err(e) = res {
+                    self.status_line = format!("TTS note: {e}");
+                }
+                if self.hands_free && !self.busy {
+                    return spawn_bg(
+                        || {
+                            thread::sleep(Duration::from_millis(450));
+                            Message::StartListen
+                        },
+                        Message::StopSpeech,
+                    );
                 }
             }
             Message::ToggleHandsFree => {
                 self.hands_free = !self.hands_free;
+                self.consecutive_listen_errors = 0;
                 if self.hands_free && !self.busy {
                     return self.update(Message::StartListen);
                 } else if !self.hands_free {
@@ -282,8 +361,21 @@ impl JarvisHud {
             }
             Message::InputChanged(v) => self.input = v,
             Message::SubmitPrompt => {
+                if self.busy || self.input.trim().is_empty() {
+                    return Task::none();
+                }
                 let text = std::mem::take(&mut self.input);
                 return self.dispatch_prompt(text);
+            }
+            Message::TurnError(e) => {
+                self.busy = false;
+                self.orb_mode = OrbMode::Idle;
+                self.status_line = e;
+                write_jarvis_live_state(&JarvisLiveState {
+                    mode: "idle".into(),
+                    level: 0.0,
+                    ..Default::default()
+                });
             }
             Message::TurnDone(updated, recalled, vault) => {
                 self.busy = false;
@@ -308,19 +400,34 @@ impl JarvisHud {
                     "Speaking via {} · {} tool(s) · {} memories",
                     self.jarvis_cfg.voice, tools_n, self.vault.total_notes
                 );
-                speak_async(&reply, &self.jarvis_cfg.voice, &self.jarvis_cfg.rate);
+                let voice = self.jarvis_cfg.voice.clone();
+                let rate = self.jarvis_cfg.rate.clone();
+                return spawn_bg(
+                    move || Message::SpeechDone(vibe_core::jarvis::speak_blocking(&reply, &voice, &rate)),
+                    Message::SpeechDone(Err("Speech worker crashed.".into())),
+                );
             }
             Message::StopSpeech => {
                 stop_speaking();
                 self.hands_free = false;
-                self.orb_mode = OrbMode::Idle;
+                if self.orb_mode == OrbMode::Speaking {
+                    self.orb_mode = OrbMode::Idle;
+                }
                 self.status_line = "Speech muted · Standing by".into();
             }
             Message::FixMic => {
+                if self.mic_fixing || self.orb_mode == OrbMode::Listening {
+                    return Task::none();
+                }
+                self.mic_fixing = true;
                 self.status_line = "Auto-fixing PipeWire microphone gain & mute...".into();
-                return spawn_bg(|| Message::MicUpdated(fix_microphone()));
+                return spawn_bg(
+                    || Message::MicUpdated(fix_microphone()),
+                    Message::MicUpdated(MicStatus::default()),
+                );
             }
             Message::MicUpdated(mic) => {
+                self.mic_fixing = false;
                 self.status_line = format!("Mic: {}", mic.detail);
                 self.mic = mic;
             }
@@ -343,11 +450,14 @@ impl JarvisHud {
                 self.status_line = open_vault_in_obsidian();
             }
             Message::OpenAiStudio => {
-                let _ = Command::new("/usr/local/bin/vetra-ai-studio")
+                if let Ok(mut child) = Command::new("/usr/local/bin/vetra-ai-studio")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    .spawn()
+                {
+                    thread::spawn(move || { let _ = child.wait(); });
+                }
             }
         }
         Task::none()

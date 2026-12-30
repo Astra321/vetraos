@@ -81,6 +81,18 @@ fn main() -> Result<()> {
 fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
     let target = dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let abs_dir = fs::canonicalize(&target).unwrap_or(target);
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/vibe"));
+    let canon_home = fs::canonicalize(&home).unwrap_or(home);
+    let dir_root = rewind_dir();
+    let canon_rewind = fs::canonicalize(&dir_root).unwrap_or_else(|_| dir_root.clone());
+
+    if abs_dir == PathBuf::from("/") || abs_dir == canon_home || canon_rewind.starts_with(&abs_dir) {
+        bail!(
+            "Refusing to snapshot '{}' (cannot snapshot /, $HOME, or an ancestor of ~/.vibeos/rewind).",
+            abs_dir.display()
+        );
+    }
+
     let folder_name = abs_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -90,13 +102,13 @@ fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
         .collect::<String>();
 
     let now = Local::now();
-    let id = format!("{}-{}", now.format("%Y%m%d-%H%M%S"), folder_name);
-    let dir_root = rewind_dir();
+    let id = format!("{}-{}", now.format("%Y%m%d-%H%M%S-%3f"), folder_name);
     fs::create_dir_all(&dir_root)?;
     let archive = dir_root.join(format!("{id}.tar.gz"));
 
     let status = Command::new("tar")
         .args([
+            "--force-local",
             "--exclude=node_modules",
             "--exclude=target",
             "--exclude=.git",
@@ -104,6 +116,7 @@ fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
             "--exclude=.next",
             "--exclude=__pycache__",
             "--exclude=.venv",
+            "--exclude=.vibeos",
             "-czf",
             &archive.to_string_lossy(),
             "-C",
@@ -114,6 +127,7 @@ fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
         .context("Failed to create rewind archive via tar")?;
 
     if !status.success() {
+        let _ = fs::remove_file(&archive);
         bail!("tar exited with status {status}");
     }
 
@@ -158,6 +172,10 @@ fn cmd_restore(id: &str) -> Result<()> {
         bail!("Checkpoint '{id}' not found. Run `koda-rewind list` to view checkpoints.");
     };
 
+    let archive = PathBuf::from(&entry.archive_path);
+    if !archive.is_file() {
+        bail!("Checkpoint archive is missing on disk: {}", archive.display());
+    }
     let dest = PathBuf::from(&entry.project_dir);
     fs::create_dir_all(&dest)?;
     println!(
@@ -168,7 +186,15 @@ fn cmd_restore(id: &str) -> Result<()> {
     );
 
     let status = Command::new("tar")
-        .args(["-xzf", &entry.archive_path, "-C", &entry.project_dir])
+        .args([
+            "--force-local",
+            "--no-same-owner",
+            "--overwrite",
+            "-xzf",
+            &entry.archive_path,
+            "-C",
+            &entry.project_dir,
+        ])
         .status()
         .context("Failed to extract rewind checkpoint")?;
     if !status.success() {

@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# VetraOS 2.2 — 1-Command Rootless Podman Local Database Stack (0 MB idle RAM!)
+# VetraOS 2.6 — 1-Command Rootless Podman Local Database Stack (127.0.0.1-only + persistent volumes!)
 set -euo pipefail
+
+if ! command -v podman >/dev/null 2>&1; then
+  echo "ERROR: podman is not installed."
+  command -v vetra-log >/dev/null 2>&1 && vetra-log vetra-db PODMAN_MISSING "podman binary not found" ""
+  exit 1
+fi
 
 CMD="${1:-status}"
 DB="${2:-all}"
@@ -8,32 +14,36 @@ DB="${2:-all}"
 case "$CMD" in
   start)
     if [ "$DB" = "postgres" ] || [ "$DB" = "all" ]; then
+      podman volume exists vetra-pgdata >/dev/null 2>&1 || podman volume create vetra-pgdata >/dev/null
       podman rm -f vetra-postgres >/dev/null 2>&1 || true
-      podman run -d --name vetra-postgres -p 5432:5432 \
+      podman run -d --name vetra-postgres -p 127.0.0.1:5432:5432 \
+        -v vetra-pgdata:/var/lib/postgresql/data:Z \
         -e POSTGRES_USER=vibe -e POSTGRES_PASSWORD=vibe -e POSTGRES_DB=app \
         docker.io/library/postgres:16-alpine >/dev/null
-      echo "✓ Postgres 16 LIVE -> postgresql://vibe:vibe@localhost:5432/app"
+      echo "✓ Postgres 16 LIVE (persistent volume vetra-pgdata) -> postgresql://vibe:vibe@127.0.0.1:5432/app"
     fi
     if [ "$DB" = "redis" ] || [ "$DB" = "all" ]; then
+      podman volume exists vetra-redisdata >/dev/null 2>&1 || podman volume create vetra-redisdata >/dev/null
       podman rm -f vetra-redis >/dev/null 2>&1 || true
-      podman run -d --name vetra-redis -p 6379:6379 \
-        docker.io/library/redis:7-alpine >/dev/null
-      echo "✓ Redis 7 LIVE     -> redis://localhost:6379"
+      podman run -d --name vetra-redis -p 127.0.0.1:6379:6379 \
+        -v vetra-redisdata:/data:Z \
+        docker.io/library/redis:7-alpine redis-server --appendonly yes >/dev/null
+      echo "✓ Redis 7 LIVE (persistent volume vetra-redisdata)  -> redis://127.0.0.1:6379"
     fi
     ;;
   stop)
     [ "$DB" = "postgres" ] || [ "$DB" = "all" ] && podman rm -f vetra-postgres >/dev/null 2>&1 || true
     [ "$DB" = "redis" ] || [ "$DB" = "all" ] && podman rm -f vetra-redis >/dev/null 2>&1 || true
-    echo "✓ Stopped local DB container(s) (0 MB RAM used)."
+    echo "✓ Stopped local DB container(s) — data safely preserved in Podman volumes (0 MB RAM used)."
     ;;
   status|*)
-    echo "VetraOS Local Dev Databases (Rootless Podman):"
+    echo "VetraOS Local Dev Databases (Rootless Podman · localhost-only):"
     podman ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null || echo "  (none running)"
     echo ""
     echo "Usage:"
-    echo "  vetra-db start postgres   # postgresql://vibe:vibe@localhost:5432/app"
-    echo "  vetra-db start redis      # redis://localhost:6379"
+    echo "  vetra-db start postgres   # postgresql://vibe:vibe@127.0.0.1:5432/app"
+    echo "  vetra-db start redis      # redis://127.0.0.1:6379"
     echo "  vetra-db start all        # start both"
-    echo "  vetra-db stop all         # stop & free RAM"
+    echo "  vetra-db stop all         # stop & free RAM (data persists)"
     ;;
 esac

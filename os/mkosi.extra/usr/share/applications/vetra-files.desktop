@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Vetra Files
+Comment=Native Rust Wayland File Explorer with Code Preview & Wine .exe Launch
+Exec=/usr/local/bin/vetra-files-launch %f
+Icon=/usr/share/kodaos/icons/files.png
+Terminal=false
+Type=Application
+MimeType=inode/directory;
+Categories=System;FileTools;FileManager;

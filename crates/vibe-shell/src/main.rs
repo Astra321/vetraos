@@ -535,7 +535,7 @@ impl KodaShell {
             self.status_toast = "Switched wallpaper to Obsidian Flow".into();
         } else if lower == "doctor" {
             let _ = Command::new("alacritty")
-                .args(["-e", "bash", "-c", "koda-doctor; read -p 'Press Enter...'"])
+                .args(["-e", "bash", "-c", "vibe-doctor; read -p 'Press Enter...'"])
                 .spawn();
             self.panel = ActivePanel::None;
         } else if lower == "rewind" {

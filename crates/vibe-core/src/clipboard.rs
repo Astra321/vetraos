@@ -90,8 +90,12 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         }
-        let _ = child.wait();
-        Ok(())
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("wl-copy exited with status {status}"))
+        }
     }
     #[cfg(windows)]
     {
@@ -102,23 +106,35 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         }
-        let _ = child.wait();
-        Ok(())
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("clip exited with status {status}"))
+        }
     }
 }
 
 fn read_system_clipboard() -> Option<String> {
     #[cfg(unix)]
     {
-        let out = Command::new("wl-paste")
-            .args(["--no-newline", "--type", "text/plain"])
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+        // Try UTF-8 MIME type first (used by Chromium, VS Code, Electron, GTK4), then fallback to text/plain
+        for mime in ["text/plain;charset=utf-8", "text/plain"] {
+            if let Ok(out) = Command::new("wl-paste")
+                .args(["--no-newline", "--type", mime])
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(txt) = String::from_utf8(out.stdout) {
+                        if !txt.is_empty() {
+                            return Some(txt);
+                        }
+                    }
+                }
+            }
         }
-        String::from_utf8(out.stdout).ok()
+        None
     }
     #[cfg(windows)]
     {

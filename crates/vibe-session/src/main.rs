@@ -16,8 +16,12 @@ fn main() -> Result<()> {
 
     load_vibe_env();
 
-    // Ensure XDG_RUNTIME_DIR always exists (safety belt if pam_systemd didn't create it)
-    if std::env::var("XDG_RUNTIME_DIR").is_err() {
+    // Ensure XDG_RUNTIME_DIR always exists and is non-empty
+    let needs_rt = match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(v) => v.trim().is_empty() || !Path::new(v.trim()).is_dir(),
+        Err(_) => true,
+    };
+    if needs_rt {
         let uid = Command::new("id")
             .arg("-u")
             .output()
@@ -25,13 +29,19 @@ fn main() -> Result<()> {
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| "1000".to_string());
-        let runtime_dir = format!("/tmp/koda-runtime-{uid}");
-        let _ = fs::create_dir_all(&runtime_dir);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700));
-        }
+        let run_user = format!("/run/user/{uid}");
+        let runtime_dir = if Path::new(&run_user).is_dir() {
+            run_user
+        } else {
+            let fallback = format!("/tmp/vetra-runtime-{uid}");
+            let _ = fs::create_dir_all(&fallback);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700));
+            }
+            fallback
+        };
         std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
     }
 
@@ -45,12 +55,17 @@ fn main() -> Result<()> {
         if snap.wine_available { "READY" } else { "missing" }
     );
 
-    // Sync unified Agent Skills vault in background
-    let _ = Command::new("vibe-skills")
+    // Sync unified Agent Skills vault in background (reaped so no zombie lingers)
+    if let Ok(mut child) = Command::new("vibe-skills")
         .arg("sync")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 
     // Configure Wayland + Wine + Electron + Hybrid AMD/NVIDIA + EN/AR keyboard layout
     std::env::set_var("XDG_CURRENT_DESKTOP", "VetraOS:wlroots");
@@ -67,19 +82,37 @@ fn main() -> Result<()> {
         std::env::set_var("PROTON_USE_NTSYNC", "1");
     }
 
-    // Prefer labwc with `-s /usr/local/bin/koda-desktop-start` so WAYLAND_DISPLAY & DISPLAY
-    // are guaranteed to be set inside koda-shell, swaybg, Chromium, VS Code, Antigravity, and Wine!
-    let status = if Path::new("/usr/bin/labwc").exists() {
+    // Prefer labwc (on PATH or /usr/bin) with `-s /usr/local/bin/koda-desktop-start`
+    let has_labwc = Path::new("/usr/bin/labwc").exists()
+        || Path::new("/usr/local/bin/labwc").exists()
+        || Command::new("which")
+            .arg("labwc")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    let status = if has_labwc {
         println!("[vetra-session] Launching labwc Wayland compositor...");
-        Command::new("labwc")
+        match Command::new("labwc")
             .args(["-s", "/usr/local/bin/koda-desktop-start"])
             .status()
-            .context("Failed to execute labwc")?
+        {
+            Ok(s) => s,
+            Err(e) => {
+                vibe_core::diagnostics::log_error("vibe-session", "LABWC_SPAWN_ERR", &e.to_string(), "");
+                return Err(e).context("Failed to execute labwc");
+            }
+        }
     } else {
         println!("[vetra-session] Launching cosmic-comp Wayland compositor...");
-        Command::new("cosmic-comp")
-            .status()
-            .context("Neither labwc nor cosmic-comp could be launched")?
+        match Command::new("cosmic-comp").status() {
+            Ok(s) => s,
+            Err(e) => {
+                vibe_core::diagnostics::log_error("vibe-session", "COMPOSITOR_MISSING", &e.to_string(), "");
+                return Err(e).context("Neither labwc nor cosmic-comp could be launched");
+            }
+        }
     };
 
     println!(
@@ -87,7 +120,9 @@ fn main() -> Result<()> {
         started.elapsed().as_secs_f32()
     );
     if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+        let code = status.code().unwrap_or(1);
+        vibe_core::diagnostics::log_error("vibe-session", "COMPOSITOR_EXIT", &format!("Compositor exited with code {code}"), "");
+        std::process::exit(code);
     }
     Ok(())
 }
@@ -102,8 +137,11 @@ fn load_vibe_env() {
             }
             let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed);
             if let Some((k, v)) = cleaned.split_once('=') {
+                let key = k.trim();
                 let val = v.trim().trim_matches('"').trim_matches('\'');
-                std::env::set_var(k.trim(), val);
+                if !key.is_empty() && !key.contains('=') && !key.contains('\0') && !val.contains('\0') {
+                    std::env::set_var(key, val);
+                }
             }
         }
     }

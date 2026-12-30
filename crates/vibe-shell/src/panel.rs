@@ -236,10 +236,20 @@ fn main() -> Result<(), iced_layershell::Error> {
     })
 }
 
-fn exit_panel(is_osd: bool) -> ! {
-    if !is_osd {
+fn remove_own_pid_files() {
+    let my_pid = std::process::id().to_string();
+    let owned = fs::read_to_string(PANEL_PID_FILE)
+        .map(|s| s.trim() == my_pid)
+        .unwrap_or(true);
+    if owned {
         let _ = fs::remove_file(PANEL_PID_FILE);
         let _ = fs::remove_file(PANEL_MODE_FILE);
+    }
+}
+
+fn exit_panel(is_osd: bool) -> ! {
+    if !is_osd {
+        remove_own_pid_files();
     }
     std::process::exit(0);
 }
@@ -253,12 +263,18 @@ where
         async move {
             let (tx, rx) = iced::futures::channel::oneshot::channel();
             thread::spawn(move || {
-                let _ = tx.send(f());
+                if let Ok(val) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                    let _ = tx.send(val);
+                }
             });
-            rx.await.expect("background loader dropped")
+            rx.await.ok()
         },
-        |val| val,
+        |opt| opt,
     )
+    .then(|opt| match opt {
+        Some(v) => Task::done(v),
+        None => Task::none(),
+    })
 }
 
 fn slim_scrollable<'a>(
@@ -411,6 +427,7 @@ enum Message {
     ExplainClip(String),
     RewindSnapNow,
     RewindRestore(String),
+    RewindDone(String, Vec<RewindItem>),
     VolumeSlide(u8),
     ToggleMute,
     BrightnessSlide(u8),
@@ -424,6 +441,7 @@ enum Message {
     SelectWifi(String, String),
     WifiPassChanged(String),
     SubmitWifiConnect,
+    WifiConnectFinished(String, Result<(), String>, SystemControlsState, SystemSnapshot),
     CancelWifiPass,
     SwitchWallpaper(String),
     SetDisplayMode(String, String),
@@ -699,13 +717,17 @@ impl Application for KodaPanel {
         match message {
             Message::Dismiss => exit_panel(is_osd),
             Message::SwitchPanelMode(next_mode) => {
+                // Remove our own PID file BEFORE spawning the replacement panel so we never delete the new PID!
+                if !is_osd {
+                    remove_own_pid_files();
+                }
                 let _ = Command::new("/usr/local/bin/koda-toggle-panel")
                     .arg(&next_mode)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn();
-                exit_panel(is_osd);
+                std::process::exit(0);
             }
             Message::LoadedExes(exes) => {
                 let mut apps = default_apps();
@@ -985,8 +1007,20 @@ impl Application for KodaPanel {
                 self.ai_chat_answer = ans;
             }
             Message::CopyClip(txt) => {
-                let _ = copy_to_clipboard(&txt);
-                exit_panel(is_osd);
+                if txt.trim().is_empty() {
+                    self.toast = "Nothing to copy yet.".into();
+                } else {
+                    let keep_open = !matches!(self.mode, PanelMode::Clip);
+                    let res = copy_to_clipboard(&txt);
+                    if keep_open {
+                        self.toast = match res {
+                            Ok(_) => "Copied to clipboard!".into(),
+                            Err(e) => format!("Clipboard error: {e}"),
+                        };
+                    } else {
+                        exit_panel(is_osd);
+                    }
+                }
             }
             Message::ExplainClip(txt) => {
                 let _ = copy_to_clipboard(&txt);
@@ -994,29 +1028,50 @@ impl Application for KodaPanel {
                 exit_panel(is_osd);
             }
             Message::RewindSnapNow => {
-                let projects = dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("/home/vibe"))
-                    .join("Projects");
-                let target = if projects.exists() {
-                    projects
-                } else {
-                    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/vibe"))
-                };
-                let _ = Command::new("koda-rewind")
-                    .args([
-                        "snap",
-                        "--dir",
-                        &target.to_string_lossy(),
-                        "--note",
-                        "manual checkpoint",
-                    ])
-                    .status();
-                self.rewind_items = load_rewind_items();
-                self.toast = "Checkpoint saved".into();
+                self.toast = "Creating workspace checkpoint...".into();
+                return spawn_bg(|| {
+                    let projects = dirs::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("/home/vibe"))
+                        .join("Projects");
+                    let _ = fs::create_dir_all(&projects);
+                    let ok = Command::new("koda-rewind")
+                        .args([
+                            "snap",
+                            "--dir",
+                            &projects.to_string_lossy(),
+                            "--note",
+                            "manual checkpoint",
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let msg = if ok {
+                        "Checkpoint saved cleanly!".to_string()
+                    } else {
+                        "Checkpoint failed (see logs).".to_string()
+                    };
+                    Message::RewindDone(msg, load_rewind_items())
+                });
             }
             Message::RewindRestore(id) => {
-                let _ = Command::new("koda-rewind").args(["restore", &id]).status();
-                self.toast = format!("Restored {id}");
+                self.toast = format!("Restoring checkpoint {id}...");
+                return spawn_bg(move || {
+                    let ok = Command::new("koda-rewind")
+                        .args(["restore", &id])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let msg = if ok {
+                        format!("Restored {id}")
+                    } else {
+                        format!("Failed to restore {id}")
+                    };
+                    Message::RewindDone(msg, load_rewind_items())
+                });
+            }
+            Message::RewindDone(msg, items) => {
+                self.rewind_items = items;
+                self.toast = msg;
             }
             Message::VolumeSlide(val) => {
                 self.sys_controls.volume_percent = val;
@@ -1077,21 +1132,34 @@ impl Application for KodaPanel {
                 });
             }
             Message::SelectWifi(ssid, security) => {
-                // Auto-connect immediately if open OR already saved in NetworkManager (never re-prompt!)
                 let is_open = security.trim().is_empty() || security.trim() == "--";
-                if is_open || has_saved_wifi_profile(&ssid) {
-                    self.toast = format!("Connecting to {ssid}...");
-                    let s = ssid.clone();
+                self.toast = format!("Checking saved Wi-Fi profile for {ssid}...");
+                let s = ssid.clone();
+                if is_open {
                     return spawn_bg(move || {
-                        let _ = connect_wifi_with_password(&s, None);
+                        let res = connect_wifi_with_password(&s, None);
                         let controls = read_system_controls();
                         let mut tel = TelemetryMonitor::new();
-                        Message::LoadedQs(controls, tel.sample())
+                        Message::WifiConnectFinished(s, res, controls, tel.sample())
                     });
-                } else {
-                    self.wifi_prompt_ssid = Some(ssid);
-                    self.wifi_password.clear();
                 }
+                return spawn_bg(move || {
+                    if has_saved_wifi_profile(&s) {
+                        let res = connect_wifi_with_password(&s, None);
+                        let controls = read_system_controls();
+                        let mut tel = TelemetryMonitor::new();
+                        Message::WifiConnectFinished(s, res, controls, tel.sample())
+                    } else {
+                        let controls = read_system_controls();
+                        let mut tel = TelemetryMonitor::new();
+                        Message::WifiConnectFinished(
+                            s,
+                            Err("NEED_PASSWORD".into()),
+                            controls,
+                            tel.sample(),
+                        )
+                    }
+                });
             }
             Message::WifiPassChanged(p) => self.wifi_password = p,
             Message::CancelWifiPass => {
@@ -1105,11 +1173,32 @@ impl Application for KodaPanel {
                     self.toast = format!("Connecting to {ssid}...");
                     return spawn_bg(move || {
                         let opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
-                        let _ = connect_wifi_with_password(&ssid, opt);
+                        let res = connect_wifi_with_password(&ssid, opt);
                         let controls = read_system_controls();
                         let mut tel = TelemetryMonitor::new();
-                        Message::LoadedQs(controls, tel.sample())
+                        Message::WifiConnectFinished(ssid, res, controls, tel.sample())
                     });
+                }
+            }
+            Message::WifiConnectFinished(ssid, res, controls, snap) => {
+                self.sys_controls = controls;
+                self.snapshot = snap;
+                match res {
+                    Ok(()) => {
+                        self.wifi_prompt_ssid = None;
+                        self.toast = format!("Connected & saved Wi-Fi: {ssid}");
+                    }
+                    Err(e) if e == "NEED_PASSWORD" => {
+                        self.wifi_prompt_ssid = Some(ssid.clone());
+                        self.wifi_password.clear();
+                        self.toast = format!("Enter Wi-Fi password for {ssid}");
+                    }
+                    Err(e) => {
+                        // Re-open password prompt so changed/mistyped passwords are always recoverable!
+                        self.wifi_prompt_ssid = Some(ssid.clone());
+                        self.wifi_password.clear();
+                        self.toast = format!("Wi-Fi error ({ssid}): {e}");
+                    }
                 }
             }
             Message::SwitchWallpaper(name) => {
@@ -1151,9 +1240,14 @@ impl Application for KodaPanel {
                 exit_panel(is_osd);
             }
             Message::SnipCopyImage(img) => {
-                let _ = Command::new("bash")
-                    .args(["-c", &format!("wl-copy < '{}'", img)])
-                    .spawn();
+                if let Ok(file) = fs::File::open(&img) {
+                    let _ = Command::new("wl-copy")
+                        .args(["--type", "image/png"])
+                        .stdin(Stdio::from(file))
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
                 exit_panel(is_osd);
             }
             Message::SnipAskAi => {
@@ -1231,14 +1325,15 @@ impl Application for KodaPanel {
                 }
             }
             Message::UpdatePollTick => {
-                let prog = read_update_progress();
-                let just_finished = self.update_progress.running && !prog.running;
-                self.update_progress = prog;
-                if just_finished {
-                    if let Some(st) = load_cached_update_status() {
-                        self.update_status = st;
+                if let Some(prog) = vibe_core::updater::read_update_progress_opt() {
+                    let just_finished = self.update_progress.running && !prog.running;
+                    self.update_progress = prog;
+                    if just_finished {
+                        if let Some(st) = load_cached_update_status() {
+                            self.update_status = st;
+                        }
+                        self.toast = self.update_progress.label.clone();
                     }
-                    self.toast = self.update_progress.label.clone();
                 }
             }
             Message::ToggleUpdaterAutoCheck => {
@@ -2039,9 +2134,21 @@ impl KodaPanel {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    container(text("ACTIVE").size(10).color(ACCENT_EMERALD))
-                        .padding([4, 9])
-                        .style(badge_chip_style),
+                    container(
+                        text(if self.sys_controls.firewall_active {
+                            "ACTIVE"
+                        } else {
+                            "INACTIVE"
+                        })
+                        .size(10)
+                        .color(if self.sys_controls.firewall_active {
+                            ACCENT_EMERALD
+                        } else {
+                            ACCENT_AMBER
+                        }),
+                    )
+                    .padding([4, 9])
+                    .style(badge_chip_style),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -2056,7 +2163,11 @@ impl KodaPanel {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    button(text("Tailscale Up").size(11))
+                    button(text(if self.sys_controls.tailscale_ready {
+                        "Tailscale Up"
+                    } else {
+                        "Install Tailscale"
+                    }).size(11))
                         .padding([5, 10])
                         .style(|t, s| pill_button_style(t, s, false))
                         .on_press(Message::LaunchApp(
@@ -2065,7 +2176,11 @@ impl KodaPanel {
                                 "-e".into(),
                                 "bash".into(),
                                 "-c".into(),
-                                "sudo tailscale up; read -p 'Press Enter...'".into(),
+                                if self.sys_controls.tailscale_ready {
+                                    "sudo tailscale up; read -r -p 'Press Enter...'".into()
+                                } else {
+                                    "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up; read -r -p 'Press Enter...'".into()
+                                },
                             ],
                         )),
                     button(text("LAN Drop").size(11))
@@ -3855,8 +3970,16 @@ impl KodaPanel {
                             horizontal_space(),
                             text(if locked { "WPA" } else { "Open" })
                                 .size(9)
-                                .color(TEXT_MUTED),
-                            text(&net.signal).size(10).color(TEXT_MUTED),
+                                .color(if active {
+                                    Color::from_rgba(0.05, 0.05, 0.07, 0.72)
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                            text(&net.signal).size(10).color(if active {
+                                Color::from_rgba(0.05, 0.05, 0.07, 0.85)
+                            } else {
+                                TEXT_MUTED
+                            }),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -3901,9 +4024,8 @@ impl KodaPanel {
         .padding(9)
         .style(bento_card_style);
 
-        // 6. Optional Now Playing Media Strip
-        let mut main_col = column![
-            self.header_bar("Control Center", "VetraOS 2.0 Obsidian".into()),
+        // 6. Scrollable middle cards (so Now Playing or Wi-Fi password prompt NEVER clips the bottom footer!)
+        let mut body_col = column![
             sliders_card,
             quick_toggles,
             power_bar,
@@ -3913,7 +4035,7 @@ impl KodaPanel {
         .spacing(7);
 
         if let Some(np) = &self.sys_controls.now_playing {
-            main_col = main_col.push(
+            body_col = body_col.push(
                 container(
                     row![
                         column![
@@ -3955,7 +4077,7 @@ impl KodaPanel {
             "AMD Radeon iGPU · PRIME Ready".into()
         };
 
-        main_col = main_col.push(
+        body_col = body_col.push(
             container(
                 row![
                     column![
@@ -3985,6 +4107,12 @@ impl KodaPanel {
             .style(bento_card_style),
         );
 
+        let mut main_col = column![
+            self.header_bar("Control Center", "VetraOS 2.6 Obsidian".into()),
+            slim_scrollable(body_col).height(Length::Fill),
+        ]
+        .spacing(7);
+
         // 8. Footer
         let upd_txt = if self.update_status.has_any_update() {
             "Update ●"
@@ -3998,7 +4126,7 @@ impl KodaPanel {
                     .style(|t, s| pill_button_style(t, s, true))
                     .on_press(Message::SwitchPanelMode("settings".into())),
                 button(text(upd_txt).size(10).color(if self.update_status.has_any_update() {
-                    ACCENT_AMBER
+                    Color::from_rgb(0.05, 0.05, 0.07)
                 } else {
                     ACCENT_SKY
                 }))

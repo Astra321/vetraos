@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# VetraOS Clean Launcher for Native File Explorer (with Thunar fallback)
+set -u
+if [ -x /usr/local/bin/vetra-files ]; then
+  exec /usr/local/bin/vetra-files "$@"
+fi
+if command -v thunar >/dev/null 2>&1; then
+  exec thunar "$@"
+fi
+exec xdg-open "${1:-$HOME}"

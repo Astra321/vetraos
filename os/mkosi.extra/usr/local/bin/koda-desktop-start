@@ -1,74 +1,104 @@
 #!/usr/bin/env bash
-# VetraOS 2.0 (Obsidian) Complete Wayland Desktop Autostart
+# VetraOS 2.6 (Obsidian) Complete Wayland Desktop Autostart
 # Launched directly by `labwc -s` WITH WAYLAND_DISPLAY and XWayland DISPLAY already exported!
 set -u
 
-# 0. Export Wayland session env to systemd --user & D-Bus so portals, PipeWire, and keyring work!
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR 2>/dev/null || true
-fi
-if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-  dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP 2>/dev/null || true
-fi
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-VetraOS:wlroots}"
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+export GDK_BACKEND="${GDK_BACKEND:-wayland,x11}"
+export MOZ_ENABLE_WAYLAND="${MOZ_ENABLE_WAYLAND:-1}"
+export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-auto}"
+[ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 
-# 1. Secret Keyring (persists VS Code, Antigravity, Claude Desktop, Chromium & gh logins!)
+# 0. Start Secret Keyring FIRST so SSH_AUTH_SOCK is imported into systemd --user & D-Bus!
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
   eval "$(gnome-keyring-daemon --start --components=secrets,ssh 2>/dev/null || true)"
   export SSH_AUTH_SOCK
 fi
 
-# 2. Polkit GUI Privilege Agent (allows GUI mounting, GParted, installs, admin prompts)
-if command -v lxpolkit >/dev/null 2>&1; then
-  lxpolkit >/dev/null 2>&1 &
+# 1. Export Wayland session env to systemd --user & D-Bus so portals, PipeWire, and keyring work!
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user import-environment \
+    WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR \
+    QT_QPA_PLATFORM GDK_BACKEND MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT SSH_AUTH_SOCK 2>/dev/null || true
+  systemctl --user enable --now vetra-telemetry.timer vetra-update-check.timer >/dev/null 2>&1 || true
+fi
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment --systemd \
+    WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR SSH_AUTH_SOCK 2>/dev/null || true
+fi
+systemctl --user restart xdg-desktop-portal xdg-desktop-portal-wlr >/dev/null 2>&1 || true
+
+# 2. Polkit GUI Privilege Agent (deduplicated, with fallbacks)
+if ! pgrep -u "$USER" -f 'polkit' >/dev/null 2>&1; then
+  for agent in /usr/bin/lxpolkit /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 /usr/lib/x86_64-linux-gnu/libexec/polkit-kde-authentication-agent-1; do
+    if [ -x "$agent" ]; then
+      "$agent" </dev/null >/dev/null 2>&1 &
+      break
+    fi
+  done
 fi
 
-# 3. Audio Stack (PipeWire + pipewire-pulse + WirePlumber — NEVER fight systemd --user!)
-if systemctl --user is-system-running >/dev/null 2>&1 || systemctl --user list-units >/dev/null 2>&1; then
+# 3. Audio Stack (PipeWire + pipewire-pulse + WirePlumber)
+if systemctl --user is-system-running >/dev/null 2>&1; then
   systemctl --user start pipewire.socket pipewire-pulse.socket pipewire.service pipewire-pulse.service wireplumber.service >/dev/null 2>&1 || true
 else
-  pgrep -x pipewire >/dev/null 2>&1 || pipewire >/dev/null 2>&1 &
+  pgrep -u "$USER" -x pipewire >/dev/null 2>&1 || (pipewire </dev/null >/dev/null 2>&1 &)
   sleep 0.4
-  pgrep -x pipewire-pulse >/dev/null 2>&1 || pipewire-pulse >/dev/null 2>&1 &
-  pgrep -x wireplumber >/dev/null 2>&1 || wireplumber >/dev/null 2>&1 &
-fi
-# Auto-unmute ALSA ALC256 speakers & select Analog Stereo over unplugged HDMI
-if [ -x /usr/local/bin/vetra-audio-init ]; then
-  /usr/local/bin/vetra-audio-init >/tmp/vetra-audio.log 2>&1 &
-fi
-# Grant instant write permission to ASUS TUF A15 eDP-1 amdgpu_bl* backlight sysfs node
-if [ -x /usr/local/bin/vetra-brightness ]; then
-  /usr/local/bin/vetra-brightness init >/dev/null 2>&1 &
+  pgrep -u "$USER" -x pipewire-pulse >/dev/null 2>&1 || (pipewire-pulse </dev/null >/dev/null 2>&1 &)
+  pgrep -u "$USER" -x wireplumber >/dev/null 2>&1 || (wireplumber </dev/null >/dev/null 2>&1 &)
 fi
 
-# 4. Obsidian Glass Desktop Notifications (mako) & Wayland Clipboard Persistence
-if command -v mako >/dev/null 2>&1; then
-  mako >/dev/null 2>&1 &
+# Auto-unmute speakers + microphone & select real analog/active audio devices
+if [ -x /usr/local/bin/vetra-audio-init ]; then
+  /usr/local/bin/vetra-audio-init </dev/null >/tmp/vetra-audio.log 2>&1 &
 fi
-if command -v wl-clip-persist >/dev/null 2>&1; then
-  wl-clip-persist --clipboard regular >/dev/null 2>&1 &
+# Grant instant write permission to internal display backlight sysfs node
+if [ -x /usr/local/bin/vetra-brightness ]; then
+  /usr/local/bin/vetra-brightness init </dev/null >/dev/null 2>&1 &
+fi
+
+# 4. Obsidian Glass Desktop Notifications (mako) & Clipboard Persistence
+if command -v mako >/dev/null 2>&1 && ! pgrep -u "$USER" -x mako >/dev/null 2>&1; then
+  mako </dev/null >/dev/null 2>&1 &
+fi
+if command -v wl-clip-persist >/dev/null 2>&1 && ! pgrep -u "$USER" -x wl-clip-persist >/dev/null 2>&1; then
+  wl-clip-persist --clipboard regular </dev/null >/dev/null 2>&1 &
 fi
 
 # 5. Idle & Power Management (safe dim at 15m, Obsidian lock screen at 20m, lock on lid sleep)
-# Note: Uses vetra-brightness dim/restore instead of wlopm --off to guarantee instant wake on hybrid AMD+NVIDIA laptops.
-if command -v swayidle >/dev/null 2>&1; then
+if command -v swayidle >/dev/null 2>&1 && ! pgrep -u "$USER" -x swayidle >/dev/null 2>&1; then
   swayidle -w \
     timeout 900 '/usr/local/bin/vetra-brightness save; /usr/local/bin/vetra-brightness set 8' \
     resume '/usr/local/bin/vetra-brightness restore' \
-    timeout 1200 '/usr/local/bin/koda-lock' \
+    timeout 1200 '/usr/local/bin/koda-lock --idle' \
     resume '/usr/local/bin/vetra-brightness restore' \
-    before-sleep '/usr/local/bin/koda-lock' \
-    after-resume '/usr/local/bin/vetra-brightness restore' >/dev/null 2>&1 &
+    before-sleep '/usr/local/bin/koda-lock --sleep' \
+    after-resume '/usr/local/bin/vetra-brightness restore' </dev/null >/dev/null 2>&1 &
 fi
 
 # 6. Multi-monitor auto-profiles (kanshi)
-if command -v kanshi >/dev/null 2>&1; then
-  kanshi >/dev/null 2>&1 &
+if command -v kanshi >/dev/null 2>&1 && ! pgrep -u "$USER" -x kanshi >/dev/null 2>&1; then
+  kanshi </dev/null >/dev/null 2>&1 &
 fi
 
 # 7. Render 4K VetraOS Obsidian Flow wallpaper edge-to-edge
 if [ -x /usr/local/bin/koda-wallpaper ]; then
-  /usr/local/bin/koda-wallpaper obsidian &
+  /usr/local/bin/koda-wallpaper obsidian </dev/null >/dev/null 2>&1 &
 fi
 
-# 8. Launch native Wayland wlr-layer-shell Smooth bottom taskbar (koda-bar)
-/usr/local/bin/koda-bar >/tmp/koda-bar.log 2>&1 &
+# 8. Launch supervised native Wayland bottom dock (koda-bar) with automatic crash logging & respawn
+if ! pgrep -u "$USER" -x koda-bar >/dev/null 2>&1; then
+  (
+    restarts=0
+    while [ "$restarts" -lt 6 ]; do
+      /usr/local/bin/koda-bar >>/tmp/koda-bar.log 2>&1
+      ec=$?
+      [ "$ec" -eq 0 ] && break
+      command -v vetra-log >/dev/null 2>&1 && vetra-log koda-bar BAR_CRASH "koda-bar exited with code $ec (restart #$restarts)" "/tmp/koda-bar.log"
+      restarts=$((restarts + 1))
+      sleep 1
+    done
+  ) </dev/null >/dev/null 2>&1 &
+fi

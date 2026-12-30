@@ -35,7 +35,7 @@ fn main() -> iced::Result {
     .run_with(InstallerApp::new)
 }
 
-fn spawn_bg<T, F>(f: F) -> Task<T>
+fn spawn_bg<T, F>(f: F, on_panic: T) -> Task<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -44,12 +44,18 @@ where
         async move {
             let (tx, rx) = iced::futures::channel::oneshot::channel();
             thread::spawn(move || {
-                let _ = tx.send(f());
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                    .unwrap_or(on_panic);
+                let _ = tx.send(res);
             });
-            rx.await.expect("background probe dropped")
+            rx.await.ok()
         },
-        |val| val,
+        |opt| opt,
     )
+    .then(|opt| match opt {
+        Some(v) => Task::done(v),
+        None => Task::none(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +81,7 @@ struct PartEntry {
 
 #[derive(Debug, Clone)]
 enum Message {
-    LoadedDisks(Vec<PartEntry>),
+    LoadedDisks(Result<Vec<PartEntry>, String>),
     RefreshDisks,
     GoStep(Step),
     SelectRoot(String),
@@ -88,11 +94,14 @@ enum Message {
     SetFsType(String),
     SetTimezone(String),
     LaunchInstall,
+    InstallFinished(Result<(), String>),
 }
 
 struct InstallerApp {
     step: Step,
     is_live_boot: bool,
+    is_uefi: bool,
+    installing: bool,
     partitions: Vec<PartEntry>,
     selected_root: String,
     selected_efi: String,
@@ -104,24 +113,24 @@ struct InstallerApp {
     status: String,
 }
 
-fn scan_partitions() -> Vec<PartEntry> {
-    let Ok(out) = Command::new("lsblk")
+fn scan_partitions() -> Result<Vec<PartEntry>, String> {
+    let out = Command::new("lsblk")
         .args([
             "-J",
             "-b",
             "-o",
-            "NAME,PATH,SIZE,FSTYPE,LABEL,MOUNTPOINT,PARTTYPENAME,TYPE",
+            "NAME,PATH,SIZE,FSTYPE,LABEL,MOUNTPOINT,MOUNTPOINTS,PARTTYPE,PARTTYPENAME,TYPE,RM",
         ])
         .output()
-    else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return Vec::new();
-    };
+        .map_err(|e| format!("Failed running lsblk: {e}"))?;
+    if !out.status.success() {
+        return Err("lsblk returned an error.".into());
+    }
+    let json = serde_json::from_slice::<Value>(&out.stdout)
+        .map_err(|e| format!("Failed parsing lsblk output: {e}"))?;
     let mut results = Vec::new();
     let Some(devices) = json.get("blockdevices").and_then(|v| v.as_array()) else {
-        return results;
+        return Ok(results);
     };
 
     fn walk(dev: &Value, out: &mut Vec<PartEntry>) {
@@ -131,7 +140,10 @@ fn scan_partitions() -> Vec<PartEntry> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let size_bytes = dev.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let size_bytes = dev
+                .get("size")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+                .unwrap_or(0);
             let size_gb = (size_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             let fstype = dev
                 .get("fstype")
@@ -143,23 +155,55 @@ fn scan_partitions() -> Vec<PartEntry> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let mountpoint = dev
-                .get("mountpoint")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let mut mountpoints: Vec<String> = Vec::new();
+            if let Some(mp) = dev.get("mountpoint").and_then(|v| v.as_str()) {
+                if !mp.is_empty() {
+                    mountpoints.push(mp.to_string());
+                }
+            }
+            if let Some(mps) = dev.get("mountpoints").and_then(|v| v.as_array()) {
+                for m in mps {
+                    if let Some(s) = m.as_str() {
+                        if !s.is_empty() && !mountpoints.iter().any(|x| x == s) {
+                            mountpoints.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            let mountpoint = mountpoints.join(", ");
             let parttype = dev
                 .get("parttypename")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let part_guid = dev
+                .get("parttype")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let fs_low = fstype.to_ascii_lowercase();
+            let pt_low = parttype.to_ascii_lowercase();
 
-            let is_efi = parttype.to_ascii_lowercase().contains("efi")
-                || (fstype == "vfat" && size_gb < 1.5);
-            let is_windows = fstype == "ntfs"
-                || parttype.to_ascii_lowercase().contains("microsoft reserved")
-                || parttype.to_ascii_lowercase().contains("recovery");
-            let is_live_medium = mountpoint.contains("/run/live/medium");
+            let is_efi = part_guid == "c12a7328-f81f-11d2-ba4b-00a0c93bc93b"
+                || pt_low.contains("efi")
+                || (fs_low == "vfat" && size_gb < 1.5 && mountpoint.contains("/boot/efi"));
+            // Protect Windows NTFS, BitLocker Device Encryption, ReFS, MSR & WinRE recovery!
+            let is_windows = matches!(fs_low.as_str(), "ntfs" | "ntfs3" | "bitlocker" | "refs")
+                || pt_low.contains("microsoft reserved")
+                || pt_low.contains("recovery")
+                || pt_low.contains("ldm")
+                || part_guid == "e3c9e316-0b5c-4db8-817d-f92df00215ae"
+                || part_guid == "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
+            let is_live_medium = mountpoints.iter().any(|m| {
+                m == "/"
+                    || m == "/home"
+                    || m == "/boot"
+                    || m == "/boot/efi"
+                    || m == "[SWAP]"
+                    || m.contains("/run/live/medium")
+                    || m.contains("/lib/live/mount/medium")
+                    || m.contains("/cdrom")
+            });
 
             if !path.is_empty() && size_gb >= 0.08 {
                 out.push(PartEntry {
@@ -185,15 +229,36 @@ fn scan_partitions() -> Vec<PartEntry> {
     for d in devices {
         walk(d, &mut results);
     }
-    results
+    Ok(results)
+}
+
+fn is_valid_unix_user(u: &str) -> bool {
+    if u.is_empty() || u.len() > 32 || u == "root" {
+        return false;
+    }
+    let mut chars = u.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_lowercase() || first == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn is_valid_hostname(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 63
+        && !h.starts_with('-')
+        && !h.ends_with('-')
+        && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 impl InstallerApp {
     fn new() -> (Self, Task<Message>) {
         let is_live_boot = Path::new("/run/live/medium").exists();
+        let is_uefi = Path::new("/sys/firmware/efi").exists();
         let app = Self {
             step: Step::Welcome,
             is_live_boot,
+            is_uefi,
+            installing: false,
             partitions: Vec::new(),
             selected_root: String::new(),
             selected_efi: String::new(),
@@ -202,32 +267,61 @@ impl InstallerApp {
             hostname: "vetraos".into(),
             fs_type: "btrfs".into(),
             timezone: "Africa/Cairo".into(),
-            status: "Scanning NVMe partitions...".into(),
+            status: "Scanning storage partitions...".into(),
         };
-        (app, spawn_bg(|| Message::LoadedDisks(scan_partitions())))
+        (
+            app,
+            spawn_bg(
+                || Message::LoadedDisks(scan_partitions()),
+                Message::LoadedDisks(Err("Disk scan crashed unexpectedly.".into())),
+            ),
+        )
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::LoadedDisks(parts) => {
-                if self.selected_efi.is_empty() {
-                    if let Some(efi) = parts.iter().find(|p| p.is_efi) {
-                        self.selected_efi = efi.path.clone();
+            Message::LoadedDisks(res) => match res {
+                Ok(parts) => {
+                    // Revalidate existing selections so deleted/renumbered partitions are never kept!
+                    if !parts.iter().any(|p| p.path == self.selected_efi && p.is_efi) {
+                        self.selected_efi.clear();
                     }
-                }
-                if self.selected_root.is_empty() {
-                    if let Some(cand) = parts.iter().find(|p| {
-                        !p.is_windows && !p.is_efi && !p.is_live_medium && p.size_gb >= 18.0
+                    if !parts.iter().any(|p| {
+                        p.path == self.selected_root
+                            && !p.is_windows
+                            && !p.is_efi
+                            && !p.is_live_medium
+                            && p.size_gb >= 18.0
                     }) {
-                        self.selected_root = cand.path.clone();
+                        self.selected_root.clear();
                     }
+                    if self.is_uefi && self.selected_efi.is_empty() {
+                        if let Some(efi) = parts.iter().find(|p| p.is_efi) {
+                            self.selected_efi = efi.path.clone();
+                        }
+                    }
+                    if self.selected_root.is_empty() {
+                        if let Some(cand) = parts.iter().find(|p| {
+                            !p.is_windows && !p.is_efi && !p.is_live_medium && p.size_gb >= 18.0
+                        }) {
+                            self.selected_root = cand.path.clone();
+                        }
+                    }
+                    self.status = format!(
+                        "Detected {} partition(s) ({})",
+                        parts.len(),
+                        if self.is_uefi { "UEFI" } else { "Legacy BIOS" }
+                    );
+                    self.partitions = parts;
                 }
-                self.status = format!("Detected {} partition(s)", parts.len());
-                self.partitions = parts;
-            }
+                Err(e) => self.status = format!("Disk scan error: {e}"),
+            },
             Message::RefreshDisks => {
                 self.status = "Rescanning disks...".into();
-                return spawn_bg(|| Message::LoadedDisks(scan_partitions()));
+                return spawn_bg(
+                    || Message::LoadedDisks(scan_partitions()),
+                    Message::LoadedDisks(Err("Disk scan crashed.".into())),
+                );
             }
             Message::GoStep(s) => self.step = s,
             Message::SelectRoot(p) => {
@@ -239,48 +333,142 @@ impl InstallerApp {
                 self.status = format!("UEFI ESP: {p}");
             }
             Message::OpenGParted => {
-                let _ = Command::new("/usr/local/bin/vetra-gparted").spawn();
-                self.status = "Opened GParted — create a 38+ GB btrfs partition, then click Refresh.".into();
+                if let Ok(mut child) = Command::new("/usr/local/bin/vetra-gparted").spawn() {
+                    thread::spawn(move || { let _ = child.wait(); });
+                    self.status = "Opened GParted — create a 38+ GB btrfs partition, then click Refresh.".into();
+                } else {
+                    self.status = "Could not launch GParted.".into();
+                }
             }
             Message::AutoPrepDisk => {
-                let _ = Command::new("alacritty")
+                if let Ok(mut child) = Command::new("alacritty")
                     .args(["-e", "/usr/local/bin/vetra-prep-disk", "38"])
-                    .spawn();
-                self.status = "Launched Safe 1-Click 38 GB NVMe Partition Prep — click Refresh when done!".into();
+                    .spawn()
+                {
+                    thread::spawn(move || { let _ = child.wait(); });
+                    self.status = "Launched Safe 1-Click 38 GB NVMe Partition Prep — click Refresh when done!".into();
+                } else {
+                    self.status = "Could not launch Alacritty for disk prep.".into();
+                }
             }
             Message::UsernameChanged(v) => self.username = v,
             Message::PasswordChanged(v) => self.password = v,
             Message::HostnameChanged(v) => self.hostname = v,
             Message::SetFsType(v) => self.fs_type = v,
             Message::SetTimezone(v) => self.timezone = v,
+            Message::InstallFinished(res) => {
+                self.installing = false;
+                self.status = match res {
+                    Ok(_) => "Installer finished — review terminal output and reboot when ready!".into(),
+                    Err(e) => format!("Installer error: {e}"),
+                };
+            }
             Message::LaunchInstall => {
-                if self.selected_root.is_empty() || self.selected_efi.is_empty() {
-                    self.status = "Select both a target root partition and UEFI EFI partition first.".into();
+                if self.installing {
                     return Task::none();
                 }
-                let user = if self.username.trim().is_empty() {
-                    "vibe".to_string()
-                } else {
-                    self.username.trim().to_lowercase()
-                };
-                let pass = if self.password.is_empty() {
-                    "vibe".to_string()
-                } else {
-                    self.password.clone()
-                };
-                let host = if self.hostname.trim().is_empty() {
-                    "vetraos".to_string()
-                } else {
-                    self.hostname.trim().to_string()
-                };
-                let cmd = format!(
-                    "sudo /usr/local/bin/koda-installer --auto --root '{}' --efi '{}' --user '{}' --password '{}' --hostname '{}' --fs '{}' --tz '{}'; echo ''; read -r -p 'Press Enter to close...'",
-                    self.selected_root, self.selected_efi, user, pass, host, self.fs_type, self.timezone
+                if self.selected_root.is_empty() || (self.is_uefi && self.selected_efi.is_empty()) {
+                    self.status = if self.is_uefi {
+                        "Select both a target root partition and UEFI EFI partition first.".into()
+                    } else {
+                        "Select a target root partition first.".into()
+                    };
+                    return Task::none();
+                }
+                let user = self.username.trim().to_lowercase();
+                if !is_valid_unix_user(&user) {
+                    self.status = "Username must be lowercase letters/digits/_/- (not 'root').".into();
+                    return Task::none();
+                }
+                let host = self.hostname.trim().to_string();
+                if !is_valid_hostname(&host) {
+                    self.status = "Hostname must contain only letters, digits, and hyphens.".into();
+                    return Task::none();
+                }
+                if self.password.is_empty() || self.password.contains('\n') || self.password.contains('\0') {
+                    self.status = "Enter a valid non-empty password without line breaks.".into();
+                    return Task::none();
+                }
+                if self.fs_type != "btrfs" && self.fs_type != "ext4" {
+                    self.status = "Invalid filesystem type.".into();
+                    return Task::none();
+                }
+                // Write password to a private 0600 temp file so it NEVER appears in /proc/cmdline or shell quotes!
+                let pw_file = format!("/tmp/vetra-install-pw-{}.tmp", std::process::id());
+                #[cfg(unix)]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&pw_file)
+                    {
+                        if f.write_all(self.password.as_bytes()).is_err() {
+                            self.status = "Failed writing secure temporary credential file.".into();
+                            return Task::none();
+                        }
+                    } else {
+                        self.status = "Failed creating secure temporary credential file.".into();
+                        return Task::none();
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = std::fs::write(&pw_file, &self.password);
+                }
+
+                self.installing = true;
+                self.status = "Installer terminal launched — follow live installation progress!".into();
+                let root = self.selected_root.clone();
+                let efi = if self.is_uefi { self.selected_efi.clone() } else { String::new() };
+                let fs_type = self.fs_type.clone();
+                let tz = self.timezone.clone();
+
+                return spawn_bg(
+                    move || {
+                        let script = r#"
+trap 'rm -f "$7"' EXIT
+if [ -n "$2" ]; then
+  sudo /usr/local/bin/koda-installer --auto --root "$1" --efi "$2" --user "$3" --password-file "$7" --hostname "$4" --fs "$5" --tz "$6"
+else
+  sudo /usr/local/bin/koda-installer --auto --root "$1" --user "$3" --password-file "$7" --hostname "$4" --fs "$5" --tz "$6"
+fi
+ec=$?
+echo ""
+read -r -p "Press Enter to close..."
+exit "$ec"
+"#;
+                        let st = Command::new("alacritty")
+                            .args([
+                                "-e",
+                                "bash",
+                                "-c",
+                                script,
+                                "--",
+                                &root,
+                                &efi,
+                                &user,
+                                &host,
+                                &fs_type,
+                                &tz,
+                                &pw_file,
+                            ])
+                            .status();
+                        let _ = std::fs::remove_file(&pw_file);
+                        match st {
+                            Ok(s) if s.success() => Message::InstallFinished(Ok(())),
+                            Ok(s) => Message::InstallFinished(Err(format!(
+                                "Exited with code {:?}",
+                                s.code()
+                            ))),
+                            Err(e) => Message::InstallFinished(Err(format!("Failed launching Alacritty: {e}"))),
+                        }
+                    },
+                    Message::InstallFinished(Err("Installer background thread crashed.".into())),
                 );
-                let _ = Command::new("alacritty")
-                    .args(["-e", "bash", "-c", &cmd])
-                    .spawn();
-                self.status = "Installer terminal launched — follow live NVMe installation progress!".into();
             }
         }
         Task::none()
@@ -628,16 +816,26 @@ impl InstallerApp {
     }
 
     fn view_confirm(&self) -> Element<'_, Message> {
-        let ready = !self.selected_root.is_empty() && !self.selected_efi.is_empty();
+        let ready = !self.installing
+            && !self.selected_root.is_empty()
+            && (!self.is_uefi || !self.selected_efi.is_empty());
+        let boot_line = if self.is_uefi {
+            format!(
+                "UEFI EFI Partition (mounted read/write, NEVER formatted):  {}",
+                if self.selected_efi.is_empty() { "NOT SELECTED" } else { &self.selected_efi }
+            )
+        } else {
+            "Boot Mode:  Legacy BIOS (MBR) GRUB2 — no UEFI ESP required".into()
+        };
         column![
-            text("Ready to Install VetraOS 2.0 to NVMe").size(18).color(TEXT_PRIMARY),
+            text("Ready to Install VetraOS to Disk").size(18).color(TEXT_PRIMARY),
             container(
                 column![
                     text(format!("Target Root Partition (will be formatted {}):  {}", self.fs_type, if self.selected_root.is_empty() { "NOT SELECTED" } else { &self.selected_root })).size(12).color(ACCENT_AMBER),
-                    text(format!("UEFI EFI Partition (mounted read/write, NEVER formatted):  {}", if self.selected_efi.is_empty() { "NOT SELECTED" } else { &self.selected_efi })).size(12).color(ACCENT_SKY),
+                    text(boot_line).size(12).color(ACCENT_SKY),
                     text(format!("Account:  {}@{}  (Timezone: {})", self.username, self.hostname, self.timezone)).size(12).color(TEXT_PRIMARY),
-                    text("Dual-Boot Menu:  UEFI GRUB2 -> [1] VetraOS 2.0 (Persistent NVMe)  |  [2] Windows 11").size(12).color(ACCENT_EMERALD),
-                    text("Windows 11 NTFS C: and \\EFI\\Microsoft\\ will NOT be touched.").size(11).color(TEXT_SECONDARY),
+                    text("Dual-Boot Menu:  GRUB2 -> [1] VetraOS (Persistent Disk)  |  [2] Windows 11").size(12).color(ACCENT_EMERALD),
+                    text("Windows 11 NTFS/BitLocker C: and \\EFI\\Microsoft\\ will NOT be touched.").size(11).color(TEXT_SECONDARY),
                 ]
                 .spacing(8),
             )
@@ -654,10 +852,10 @@ impl InstallerApp {
                     .style(|t, s| pill_button_style(t, s, false))
                     .on_press(Message::GoStep(Step::Account)),
                 horizontal_space(),
-                button(text("Install VetraOS 2.0 to Disk Now").size(13))
+                button(text(if self.installing { "Installing..." } else { "Install VetraOS to Disk Now" }).size(13))
                     .padding([11, 22])
                     .style(move |t, s| pill_button_style(t, s, ready))
-                    .on_press(Message::LaunchInstall),
+                    .on_press_maybe(ready.then_some(Message::LaunchInstall)),
             ],
         ]
         .spacing(12)

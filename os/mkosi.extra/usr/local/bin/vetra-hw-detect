@@ -49,9 +49,9 @@ echo "$GPU_LINES" | sed 's/^/  /'
 HAS_NVIDIA=0
 HAS_AMD=0
 HAS_INTEL=0
-echo "$GPU_LINES" | grep -qi "nvidia\|10de:" && HAS_NVIDIA=1
-echo "$GPU_LINES" | grep -qi "amd\|ati\|1002:" && HAS_AMD=1
-echo "$GPU_LINES" | grep -qi "intel\|8086:" && HAS_INTEL=1
+echo "$GPU_LINES" | grep -qiE '\bnvidia\b|10de:' && HAS_NVIDIA=1
+echo "$GPU_LINES" | grep -qiE '\b(amd|ati|radeon)\b|1002:' && HAS_AMD=1
+echo "$GPU_LINES" | grep -qiE '\bintel\b|8086:' && HAS_INTEL=1
 
 if [ "$HAS_AMD" -eq 1 ]; then
   dpkg -s firmware-amd-graphics >/dev/null 2>&1 || PKGS+=(firmware-amd-graphics)
@@ -66,12 +66,15 @@ fi
 
 if [ "$HAS_NVIDIA" -eq 1 ] && [ "$VIRT" = "none" ]; then
   echo "→ NVIDIA GPU detected!"
-  for p in nvidia-driver nvidia-vulkan-icd libcuda1 nvidia-smi; do
+  for p in "linux-headers-$(uname -r)" nvidia-driver nvidia-vulkan-icd libcuda1 nvidia-smi; do
     dpkg -s "$p" >/dev/null 2>&1 || PKGS+=("$p")
   done
-  cat > /etc/modprobe.d/vetra-nvidia.conf <<'EOF'
-options nvidia-drm modeset=1 fbdev=1
-EOF
+  NV_MOD_MAJOR="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 || echo 0)"
+  if [ "${NV_MOD_MAJOR:-0}" -ge 545 ] 2>/dev/null; then
+    printf "options nvidia-drm modeset=1 fbdev=1\n" > /etc/modprobe.d/vetra-nvidia.conf
+  else
+    printf "options nvidia-drm modeset=1\n" > /etc/modprobe.d/vetra-nvidia.conf
+  fi
 fi
 
 # 3. Wi-Fi & Bluetooth Chipset Detection
@@ -89,9 +92,17 @@ echo "$NET_LINES" | grep -qi "broadcom\|14e4:" && { dpkg -s firmware-brcm80211 >
 dpkg -s alsa-ucm-conf >/dev/null 2>&1 || PKGS+=(alsa-ucm-conf)
 dpkg -s firmware-sof-signed >/dev/null 2>&1 || PKGS+=(firmware-sof-signed)
 
-# 5. Laptop Vendor WMI / Hotkeys
+# 5. Laptop Vendor WMI / Hardware-Specific Quirks (strictly scoped by DMI!)
 case "${DMI_VENDOR,,}" in
-  *asus*)      modprobe asus-nb-wmi 2>/dev/null || true ;;
+  *asus*)
+    modprobe asus-nb-wmi 2>/dev/null || true
+    if echo "${DMI_PRODUCT,,}" | grep -q "tuf"; then
+      cat > /etc/modprobe.d/vetra-asus-tuf.conf <<'EOF'
+options mt7921e disable_aspm=1
+options snd-hda-intel power_save=0 power_save_controller=N
+EOF
+    fi
+    ;;
   *lenovo*)    modprobe thinkpad_acpi 2>/dev/null || true ;;
   *dell*)      modprobe dell-wmi 2>/dev/null || true ;;
   *hp*|*hewlett*) modprobe hp-wmi 2>/dev/null || true ;;
@@ -101,20 +112,31 @@ esac
 # 6. Virtual Machine Optimization (QEMU / VirtualBox / VMware / Hyper-V)
 if [ "$VIRT" != "none" ]; then
   echo "→ Virtual Machine (${VIRT}) detected — enabling Wayland software cursor safety..."
-  mkdir -p /etc/environment.d
+  mkdir -p /etc/environment.d /etc/profile.d
   printf "WLR_NO_HARDWARE_CURSORS=1\n" > /etc/environment.d/90-vetra-vm.conf
+  printf "export WLR_NO_HARDWARE_CURSORS=1\n" > /etc/profile.d/90-vetra-vm.sh
   [ "$VIRT" = "kvm" ] || [ "$VIRT" = "qemu" ] && { dpkg -s qemu-guest-agent >/dev/null 2>&1 || PKGS+=(qemu-guest-agent); }
   [ "$VIRT" = "vmware" ] && { dpkg -s open-vm-tools >/dev/null 2>&1 || PKGS+=(open-vm-tools); }
 fi
 
-# Install any missing detected hardware packages if online
+# Install any missing detected hardware packages if online — ONLY mark complete if installed cleanly!
+ALL_INSTALLED=1
 if [ ${#PKGS[@]} -gt 0 ]; then
   echo "→ Missing hardware packages detected: ${PKGS[*]}"
   if ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 || curl -sf --max-time 3 https://deb.debian.org >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq && apt-get install -y --no-install-recommends "${PKGS[@]}" || true
+    if apt-get update -qq && apt-get install -y --no-install-recommends "${PKGS[@]}"; then
+      if [ "$HAS_NVIDIA" -eq 1 ]; then
+        printf "nvidia-uvm\n" > /etc/modules-load.d/vetra-nvidia-cuda.conf
+        update-initramfs -u >/dev/null 2>&1 || true
+      fi
+    else
+      ALL_INSTALLED=0
+      command -v vetra-log >/dev/null 2>&1 && vetra-log vetra-hw-detect HW_APT_FAIL "apt-get install failed for: ${PKGS[*]}" "$LOG"
+    fi
   else
-    echo "  (Offline right now — connect Wi-Fi and run 'sudo vetra-hw-detect' to install these packages.)"
+    ALL_INSTALLED=0
+    echo "  (Offline right now — will retry automatically on next boot once Wi-Fi connects, or run 'sudo vetra-hw-detect'.)"
   fi
 else
   echo "✓ All detected hardware drivers & firmware are already installed!"
@@ -158,9 +180,10 @@ rm -f /etc/systemd/system/ollama.service.d/vetra-tuf-a15.conf
 systemctl daemon-reload 2>/dev/null || true
 systemctl restart ollama 2>/dev/null || true
 
-# 8. Refresh Backlight permissions & Audio sink routing
+# 8. Refresh Backlight permissions (audio init runs inside user PipeWire session)
 [ -x /usr/local/bin/vetra-brightness ] && /usr/local/bin/vetra-brightness init 2>/dev/null || true
-[ -x /usr/local/bin/vetra-audio-init ] && /usr/local/bin/vetra-audio-init 2>/dev/null || true
 
-touch /var/lib/vetra-hw-detected
+if [ "$ALL_INSTALLED" -eq 1 ]; then
+  touch /var/lib/vetra-hw-detected
+fi
 echo "✓ VetraOS Universal Hardware Auto-Detection complete! (Log: ${LOG})"

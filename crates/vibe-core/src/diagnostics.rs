@@ -1,8 +1,7 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
+use std::cell::Cell;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -13,7 +12,22 @@ use crate::vibe_home;
 pub const DEFAULT_TELEMETRY_REPO: &str = "Astra321/vetraos";
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 const AUTO_REPORT_COOLDOWN_SECS: u64 = 300; // debounce bursts to 1 push per 5 min
-const AUTO_REPORT_STAMP: &str = "/tmp/vetra-report.last";
+
+thread_local! {
+    static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+fn auto_report_stamp_path() -> PathBuf {
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = rt.trim();
+        if !trimmed.is_empty() && PathBuf::from(trimmed).is_dir() {
+            return PathBuf::from(trimmed).join("vetra-report.last");
+        }
+    }
+    let dir = vibe_home().join("logs");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("vetra-report.last")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryConfig {
@@ -81,33 +95,118 @@ pub fn save_telemetry_config(cfg: &TelemetryConfig) -> Result<(), String> {
     fs::write(telemetry_config_path(), raw).map_err(|e| e.to_string())
 }
 
-/// Scrubs API keys, Bearer tokens, and personal home paths before writing or sending any log.
+/// Scrubs API keys (anywhere in text, URLs, JSON, or headers), Bearer tokens, and personal home paths
+/// while preserving line breaks.
 pub fn scrub_secrets(input: &str) -> String {
-    let mut s = input.to_string();
-    // Redact known token prefixes word-by-word
     let prefixes = [
         "sk-ant-",
         "sk-proj-",
         "sk-or-",
+        "sk_live_",
         "sk-",
         "AIza",
         "ghp_",
         "github_pat_",
         "gsk_",
     ];
-    let mut out_words = Vec::new();
-    for token in s.split_whitespace() {
-        let clean_tok = token.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
-        if prefixes
-            .iter()
-            .any(|p| clean_tok.starts_with(p) && clean_tok.len() > p.len() + 8)
-        {
-            out_words.push("[REDACTED_SECRET]");
+
+    fn is_secret_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
+    }
+
+    let mut s = input.to_string();
+
+    // 1. Redact known token prefixes anywhere inside URLs, JSON, or text
+    for p in prefixes {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if s[i..].starts_with(p) {
+                let mut j = i + p.len();
+                while j < bytes.len() && is_secret_char(bytes[j]) {
+                    j += 1;
+                }
+                if j >= i + p.len() + 8 {
+                    out.push_str("[REDACTED_SECRET]");
+                    i = j;
+                    continue;
+                }
+            }
+            if let Some(ch) = s[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        s = out;
+    }
+
+    // 2. Redact "Bearer <token>"
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rem = &s[i..];
+        if rem.len() >= 7 && rem[..7].eq_ignore_ascii_case("bearer ") {
+            out.push_str(&rem[..7]);
+            let mut j = i + 7;
+            let bytes = s.as_bytes();
+            while j < bytes.len() && bytes[j] == b' ' {
+                out.push(' ');
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && is_secret_char(bytes[j]) {
+                j += 1;
+            }
+            if j >= start + 10 {
+                out.push_str("[REDACTED_SECRET]");
+            } else {
+                out.push_str(&s[start..j]);
+            }
+            i = j;
+            continue;
+        }
+        if let Some(ch) = rem.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            out_words.push(token);
+            break;
         }
     }
-    s = out_words.join(" ");
+    s = out;
+
+    // 3. Redact query-string "?key=..." or "&key=..." or "api_key=..."
+    for kv in ["?key=", "&key=", "api_key=", "apikey="] {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if s[i..].len() >= kv.len() && s[i..i + kv.len()].eq_ignore_ascii_case(kv) {
+                out.push_str(&s[i..i + kv.len()]);
+                let mut j = i + kv.len();
+                let start = j;
+                while j < bytes.len() && is_secret_char(bytes[j]) {
+                    j += 1;
+                }
+                if j >= start + 8 {
+                    out.push_str("[REDACTED_SECRET]");
+                } else {
+                    out.push_str(&s[start..j]);
+                }
+                i = j;
+                continue;
+            }
+            if let Some(ch) = s[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        s = out;
+    }
 
     if let Some(home) = dirs::home_dir() {
         let home_str = home.to_string_lossy().to_string();
@@ -118,13 +217,16 @@ pub fn scrub_secrets(input: &str) -> String {
     s
 }
 
+/// Stable FNV-1a 64-bit fingerprint (consistent across all Rust compiler versions).
 pub fn compute_fingerprint(component: &str, code: &str, message: &str) -> String {
-    let mut h = DefaultHasher::new();
-    component.hash(&mut h);
-    code.hash(&mut h);
     let prefix: String = message.chars().take(80).collect();
-    prefix.hash(&mut h);
-    format!("{:016x}", h.finish())
+    let payload = format!("{component}:{code}:{prefix}");
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in payload.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// Records a structured, secret-scrubbed error event into `~/.vibeos/logs/vetra-errors.jsonl`
@@ -138,29 +240,39 @@ pub fn log_warn(component: &str, code: &str, message: &str, context: &str) {
     log_event(component, "warn", code, message, context);
 }
 
-/// Installs a global panic hook for any VetraOS binary so uncaught crashes are logged
-/// with file:line + message and automatically reported on the next debounced sweep.
+/// Installs a re-entrancy-safe global panic hook for any VetraOS binary so uncaught crashes
+/// are logged with file:line + message and automatically reported on the next debounced sweep.
 pub fn install_panic_hook(component: &'static str) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown".into());
-        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "non-string panic payload".into()
-        };
-        log_event(component, "error", "RUST_PANIC", &payload, &loc);
-        trigger_auto_report_debounced();
+        let already_in = IN_PANIC_HOOK.with(|flag| {
+            let v = flag.get();
+            flag.set(true);
+            v
+        });
+        if !already_in {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let loc = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "unknown".into());
+                let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".into()
+                };
+                log_event(component, "error", "RUST_PANIC", &payload, &loc);
+                trigger_auto_report_debounced();
+            }));
+            IN_PANIC_HOOK.with(|flag| flag.set(false));
+        }
         prev(info);
     }));
 }
 
-/// Fires `vetra-report --auto` in the background, rate-limited via `/tmp/vetra-report.last`.
+/// Fires `vetra-report --auto` in the background, rate-limited per-user to 1 run per 5 minutes.
 pub fn trigger_auto_report_debounced() {
     let cfg = load_telemetry_config();
     if !cfg.enabled || !cfg.auto_send {
@@ -170,25 +282,31 @@ pub fn trigger_auto_report_debounced() {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(raw) = fs::read_to_string(AUTO_REPORT_STAMP) {
+    let stamp = auto_report_stamp_path();
+    if let Ok(raw) = fs::read_to_string(&stamp) {
         if let Ok(last) = raw.trim().parse::<u64>() {
             if now.saturating_sub(last) < AUTO_REPORT_COOLDOWN_SECS {
                 return;
             }
         }
     }
-    let _ = fs::write(AUTO_REPORT_STAMP, now.to_string());
+    let _ = fs::write(&stamp, now.to_string());
     let bin = if PathBuf::from("/usr/local/bin/vetra-report").exists() {
         "/usr/local/bin/vetra-report"
     } else {
         "vetra-report"
     };
-    let _ = Command::new(bin)
+    if let Ok(mut child) = Command::new(bin)
         .arg("--auto")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 fn log_event(component: &str, severity: &str, code: &str, message: &str, context: &str) {
@@ -246,9 +364,10 @@ pub fn send_diagnostics_report() -> Result<String, String> {
     } else {
         "vetra-report"
     };
-    let out = Command::new(bin)
-        .arg("--send")
+    let out = Command::new("timeout")
+        .args(["25s", bin, "--send"])
         .output()
+        .or_else(|_| Command::new(bin).arg("--send").output())
         .map_err(|e| format!("vetra-report unavailable: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();

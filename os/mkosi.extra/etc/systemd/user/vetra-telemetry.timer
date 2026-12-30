@@ -4,7 +4,6 @@ Description=Sweep all VetraOS system logs & send scrubbed error diagnostics ever
 [Timer]
 OnStartupSec=2min
 OnUnitActiveSec=10min
-Persistent=true
 
 [Install]
 WantedBy=timers.target

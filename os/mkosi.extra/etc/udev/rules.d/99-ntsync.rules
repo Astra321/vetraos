@@ -1,2 +1,2 @@
-# Allow desktop users to access /dev/ntsync for Wine/Proton .exe execution
-KERNEL=="ntsync", MODE="0666"
+# Grant desktop users access to Linux 6.14+ /dev/ntsync for native-speed Wine/Proton
+SUBSYSTEM=="misc", KERNEL=="ntsync", MODE="0660", GROUP="plugdev", TAG+="uaccess"

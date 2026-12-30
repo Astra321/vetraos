@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VetraOS Global Error Logger CLI — usable from any shell script or desktop app
+# VetraOS Global Error Logger CLI — usable from any shell script, root service, or desktop app
 # Usage: vetra-log <component> <code_name> "<message>" [context]
 set -uo pipefail
 
@@ -8,38 +8,68 @@ CODE="${2:-SCRIPT_ERR}"
 MSG="${3:-Unknown error}"
 CTX="${4:-}"
 
-python3 - "$COMP" "$CODE" "$MSG" "$CTX" <<'PY' 2>/dev/null || true
-import hashlib, json, re, sys
+# Resolve target user's log path even when invoked via sudo, and mirror root errors to /var/log/vetra-errors.jsonl
+TARGET_HOME="$HOME"
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+  SUDO_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+  [ -d "$SUDO_HOME" ] && TARGET_HOME="$SUDO_HOME"
+fi
+
+python3 - "$COMP" "$CODE" "$MSG" "$CTX" "$TARGET_HOME" "$(id -u)" <<'PY' 2>/dev/null || true
+import hashlib, json, os, re, sys
 from datetime import datetime
 from pathlib import Path
 
-comp, code, msg, ctx = sys.argv[1:5]
+comp, code, msg, ctx, target_home, uid = sys.argv[1:7]
+
 def scrub(t):
-    t = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-]{8,}", "[REDACTED_SECRET]", t)
-    h = str(Path.home())
-    return t.replace(h, "$HOME") if len(h) > 2 else t
+    t = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk_live_|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-.]{8,}", "[REDACTED_SECRET]", str(t))
+    t = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{10,}", r"\1[REDACTED_SECRET]", t)
+    t = re.sub(r"(?i)([?&](?:api_?key|key)=)[A-Za-z0-9._\-]{8,}", r"\1[REDACTED_SECRET]", t)
+    for h in {str(Path.home()), target_home}:
+        if len(h) > 2:
+            t = t.replace(h, "$HOME")
+    return t
 
 msg, ctx = scrub(msg), scrub(ctx)
 fp = hashlib.sha256(f"{comp}:{code}:{msg[:80]}".encode()).hexdigest()[:16]
-log_file = Path.home() / ".vibeos" / "logs" / "vetra-errors.jsonl"
-log_file.parent.mkdir(parents=True, exist_ok=True)
-with open(log_file, "a", encoding="utf-8") as f:
-    f.write(json.dumps({
-        "ts": datetime.now().isoformat(timespec="seconds"),
-        "component": comp,
-        "severity": "error",
-        "code": code,
-        "message": msg,
-        "context": ctx,
-        "fingerprint": fp,
-    }) + "\n")
+rec = json.dumps({
+    "ts": datetime.now().isoformat(timespec="seconds"),
+    "component": comp,
+    "severity": "error",
+    "code": code,
+    "message": msg,
+    "context": ctx,
+    "fingerprint": fp,
+}) + "\n"
+
+targets = [Path(target_home) / ".vibeos" / "logs" / "vetra-errors.jsonl"]
+if uid == "0":
+    targets.append(Path("/var/log/vetra-errors.jsonl"))
+
+for lf in targets:
+    try:
+        lf.parent.mkdir(parents=True, exist_ok=True)
+        if lf.exists() and lf.stat().st_size > 512 * 1024:
+            lf.replace(lf.with_suffix(".jsonl.prev"))
+        with open(lf, "a", encoding="utf-8") as f:
+            f.write(rec)
+        if uid == "0" and lf == Path("/var/log/vetra-errors.jsonl"):
+            os.chmod(lf, 0o644)
+    except Exception:
+        pass
 PY
 
-# Trigger debounced background auto-report (at most once every 5 minutes)
-STAMP="/tmp/vetra-report.last"
-NOW="$(date +%s 2>/dev/null || echo 0)"
-LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
-if [ $((NOW - LAST)) -ge 300 ] && command -v vetra-report >/dev/null 2>&1; then
-  printf '%s' "$NOW" > "$STAMP" 2>/dev/null || true
-  nohup vetra-report --auto >/dev/null 2>&1 &
+# Trigger debounced background auto-report (per-user stamp, at most once every 5 minutes)
+if [ "$(id -u)" -ne 0 ]; then
+  STAMP_DIR="${XDG_RUNTIME_DIR:-$HOME/.vibeos/logs}"
+  mkdir -p "$STAMP_DIR" 2>/dev/null || true
+  STAMP="${STAMP_DIR}/vetra-report.last"
+  NOW="$(date +%s 2>/dev/null || echo 0)"
+  LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
+  [[ "$LAST" =~ ^[0-9]+$ ]] || LAST=0
+  if [ $((NOW - LAST)) -ge 300 ] && command -v vetra-report >/dev/null 2>&1; then
+    printf '%s' "$NOW" > "$STAMP" 2>/dev/null || true
+    nohup vetra-report --auto </dev/null >/dev/null 2>&1 &
+  fi
 fi

@@ -47,6 +47,7 @@ struct FileRow {
     name: String,
     path: PathBuf,
     is_dir: bool,
+    is_symlink: bool,
     size_bytes: u64,
     ext: String,
 }
@@ -68,7 +69,9 @@ enum Message {
     ToggleNewFolder,
     NewFolderNameChanged(String),
     CreateNewFolder,
-    DeleteSelected,
+    RequestDelete,
+    CancelDelete,
+    ConfirmDelete,
 }
 
 struct VetraFiles {
@@ -76,6 +79,7 @@ struct VetraFiles {
     history: Vec<PathBuf>,
     entries: Vec<FileRow>,
     selected: Option<FileRow>,
+    confirm_delete: Option<PathBuf>,
     preview_text: String,
     show_hidden: bool,
     search: String,
@@ -84,45 +88,64 @@ struct VetraFiles {
     status: String,
 }
 
-fn read_dir_entries(dir: &Path, show_hidden: bool) -> Vec<FileRow> {
+fn spawn_reaped(mut cmd: Command) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn read_dir_entries(dir: &Path, show_hidden: bool) -> Result<Vec<FileRow>, String> {
     let mut rows = Vec::new();
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !show_hidden && name.starts_with('.') {
-                continue;
-            }
-            let meta = entry.metadata().ok();
-            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            let size_bytes = if is_dir {
-                0
-            } else {
-                meta.as_ref().map(|m| m.len()).unwrap_or(0)
-            };
-            let ext = if is_dir {
-                String::new()
-            } else {
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-            };
-            rows.push(FileRow {
-                name,
-                path,
-                is_dir,
-                size_bytes,
-                ext,
-            });
+    let rd = fs::read_dir(dir).map_err(|e| e.to_string())?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !show_hidden && name.starts_with('.') {
+            continue;
         }
+        let sym_meta = entry.metadata().ok();
+        let is_symlink = sym_meta
+            .as_ref()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        // Follow symlinks via fs::metadata so ~/Windows-C and ~/C-Drive open as directories!
+        let meta = fs::metadata(&path).ok().or(sym_meta);
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size_bytes = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        rows.push(FileRow {
+            name,
+            path,
+            is_dir,
+            is_symlink,
+            size_bytes,
+            ext,
+        });
     }
     rows.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
-    rows
+    Ok(rows)
 }
 
 fn format_bytes(b: u64) -> String {
@@ -157,14 +180,28 @@ fn badge_for_entry(row: &FileRow) -> (&'static str, Color) {
 
 fn load_preview(entry: &FileRow) -> String {
     if entry.is_dir {
-        let count = fs::read_dir(&entry.path).map(|rd| rd.count()).unwrap_or(0);
-        return format!("Folder · {count} item(s)\n\nDouble-click or press Open to enter.");
+        let count_str = match fs::read_dir(&entry.path) {
+            Ok(rd) => {
+                let n = rd.take(1001).count();
+                if n > 1000 { "1000+".to_string() } else { n.to_string() }
+            }
+            Err(e) => return format!("Folder unavailable: {e}"),
+        };
+        return format!("Folder · {count_str} item(s)\n\nDouble-click or press Open to enter.");
     }
     if entry.ext == "exe" || entry.ext == "msi" {
         return format!(
             "Windows Executable ({})\n\nClick Open to launch via Vetra Wine 12 + /dev/ntsync + DXVK.",
             format_bytes(entry.size_bytes)
         );
+    }
+    // Safety: NEVER open device nodes, sockets, or FIFOs (/dev/zero, /dev/random) on preview!
+    let meta = match fs::metadata(&entry.path) {
+        Ok(m) => m,
+        Err(e) => return format!("Cannot inspect file: {e}"),
+    };
+    if !meta.file_type().is_file() {
+        return "Special system node (device / socket / FIFO) — preview disabled for safety.".into();
     }
     let text_like = matches!(
         entry.ext.as_str(),
@@ -196,52 +233,64 @@ fn load_preview(entry: &FileRow) -> String {
             if entry.ext.is_empty() { "bin" } else { &entry.ext }
         );
     }
-    match fs::read_to_string(&entry.path) {
-        Ok(raw) => {
-            let clip: String = raw.chars().take(2400).collect();
-            if raw.chars().count() > 2400 {
-                format!("{clip}\n\n… [preview truncated]")
-            } else {
-                clip
+    use std::io::Read;
+    match fs::File::open(&entry.path) {
+        Ok(f) => {
+            let mut buf = Vec::new();
+            if f.take(8192).read_to_end(&mut buf).is_err() {
+                return format!("Unreadable file ({})", format_bytes(entry.size_bytes));
+            }
+            if buf.contains(&0) {
+                return format!("Binary file ({})", format_bytes(entry.size_bytes));
+            }
+            match String::from_utf8(buf) {
+                Ok(raw) => {
+                    let clip: String = raw.chars().take(2400).collect();
+                    if raw.chars().count() > 2400 || entry.size_bytes > 8192 {
+                        format!("{clip}\n\n… [preview truncated]")
+                    } else {
+                        clip
+                    }
+                }
+                Err(_) => format!("Binary file ({})", format_bytes(entry.size_bytes)),
             }
         }
-        Err(_) => format!("Binary file ({})", format_bytes(entry.size_bytes)),
+        Err(e) => format!("Cannot read file: {e}"),
     }
 }
 
-fn launch_path(path: &Path) {
+fn launch_path(path: &Path) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "exe" || ext == "msi" {
-        let _ = Command::new("/usr/local/bin/vibe-exe")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        return;
+        let mut cmd = Command::new("/usr/local/bin/vibe-exe");
+        cmd.arg("run").arg(path);
+        return spawn_reaped(cmd);
     }
-    let _ = Command::new("xdg-open")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(path);
+    spawn_reaped(cmd)
 }
 
 impl VetraFiles {
     fn new(start_dir: PathBuf) -> (Self, Task<Message>) {
-        let entries = read_dir_entries(&start_dir, false);
-        let status = format!("{} items", entries.len());
+        let (entries, status) = match read_dir_entries(&start_dir, false) {
+            Ok(rows) => {
+                let st = format!("{} items", rows.len());
+                (rows, st)
+            }
+            Err(e) => (Vec::new(), format!("Error reading {}: {e}", start_dir.display())),
+        };
         (
             Self {
                 cwd: start_dir,
                 history: Vec::new(),
                 entries,
                 selected: None,
+                confirm_delete: None,
                 preview_text: "Select a file or folder to inspect, preview code, or launch directly."
                     .into(),
                 show_hidden: false,
@@ -255,8 +304,17 @@ impl VetraFiles {
     }
 
     fn reload(&mut self) {
-        self.entries = read_dir_entries(&self.cwd, self.show_hidden);
-        self.status = format!("{} items · {}", self.entries.len(), self.cwd.display());
+        self.confirm_delete = None;
+        match read_dir_entries(&self.cwd, self.show_hidden) {
+            Ok(rows) => {
+                self.status = format!("{} items · {}", rows.len(), self.cwd.display());
+                self.entries = rows;
+            }
+            Err(e) => {
+                self.entries.clear();
+                self.status = format!("Cannot open {}: {e}", self.cwd.display());
+            }
+        }
     }
 
     fn go_to(&mut self, next: PathBuf) {
@@ -266,10 +324,13 @@ impl VetraFiles {
             }
             self.cwd = next;
             self.selected = None;
+            self.confirm_delete = None;
             self.search.clear();
             self.creating_folder = false;
             self.preview_text = "Select a file to preview or open.".into();
             self.reload();
+        } else {
+            self.status = format!("Folder not found: {}", next.display());
         }
     }
 
@@ -277,10 +338,17 @@ impl VetraFiles {
         match msg {
             Message::Navigate(dir) => self.go_to(dir),
             Message::GoBack => {
-                if let Some(prev) = self.history.pop() {
-                    self.cwd = prev;
-                    self.selected = None;
-                    self.reload();
+                while let Some(prev) = self.history.pop() {
+                    if prev.is_dir() {
+                        self.cwd = prev;
+                        self.selected = None;
+                        self.confirm_delete = None;
+                        self.search.clear();
+                        self.creating_folder = false;
+                        self.preview_text = "Select a file to preview or open.".into();
+                        self.reload();
+                        break;
+                    }
                 }
             }
             Message::GoUp => {
@@ -295,6 +363,7 @@ impl VetraFiles {
             }
             Message::SearchChanged(q) => self.search = q,
             Message::SelectEntry(path) => {
+                self.confirm_delete = None;
                 if let Some(found) = self.entries.iter().find(|e| e.path == path).cloned() {
                     // Clicking an already-selected folder enters it smoothly
                     if self.selected.as_ref().map(|s| &s.path) == Some(&found.path) {
@@ -302,8 +371,10 @@ impl VetraFiles {
                             self.go_to(found.path);
                             return Task::none();
                         } else {
-                            launch_path(&found.path);
-                            self.status = format!("Opened {}", found.name);
+                            match launch_path(&found.path) {
+                                Ok(_) => self.status = format!("Opened {}", found.name),
+                                Err(e) => self.status = format!("Open failed: {e}"),
+                            }
                             return Task::none();
                         }
                     }
@@ -315,53 +386,54 @@ impl VetraFiles {
                 if path.is_dir() {
                     self.go_to(path);
                 } else {
-                    launch_path(&path);
-                    self.status = format!("Launched {}", path.display());
+                    match launch_path(&path) {
+                        Ok(_) => self.status = format!("Launched {}", path.display()),
+                        Err(e) => self.status = format!("Launch failed: {e}"),
+                    }
                 }
             }
             Message::OpenInEditor(bin, path) => {
-                let _ = Command::new(bin)
-                    .arg(&path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                self.status = format!("Opened in {bin}");
+                let mut cmd = Command::new(bin);
+                cmd.arg(&path);
+                match spawn_reaped(cmd) {
+                    Ok(_) => self.status = format!("Opened in {bin}"),
+                    Err(e) => self.status = format!("Failed opening {bin}: {e}"),
+                }
             }
             Message::OpenTerminalHere => {
-                let _ = Command::new("alacritty")
-                    .args(["--working-directory", &self.cwd.to_string_lossy()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                let mut cmd = Command::new("alacritty");
+                cmd.args(["--working-directory", &self.cwd.to_string_lossy()]);
+                if let Err(e) = spawn_reaped(cmd) {
+                    self.status = format!("Terminal launch failed: {e}");
+                }
             }
             Message::OpenYaziHere => {
-                let cmd = format!(
+                let cmd_str = format!(
                     "cd '{}' && (yazi || bash)",
                     self.cwd.to_string_lossy().replace('\'', "'\\''")
                 );
-                let _ = Command::new("alacritty")
-                    .args(["--title", "Yazi · Rust TUI Explorer", "-e", "bash", "-c", &cmd])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                let mut cmd = Command::new("alacritty");
+                cmd.args(["--title", "Yazi · Rust TUI Explorer", "-e", "bash", "-c", &cmd_str]);
+                if let Err(e) = spawn_reaped(cmd) {
+                    self.status = format!("Yazi launch failed: {e}");
+                }
             }
-            Message::CopyPath(p) => {
-                let _ = copy_to_clipboard(&p.to_string_lossy());
-                self.status = format!("Copied path: {}", p.display());
-            }
+            Message::CopyPath(p) => match copy_to_clipboard(&p.to_string_lossy()) {
+                Ok(_) => self.status = format!("Copied path: {}", p.display()),
+                Err(e) => self.status = format!("Clipboard copy failed: {e}"),
+            },
             Message::ToggleNewFolder => {
                 self.creating_folder = !self.creating_folder;
                 self.new_folder_name.clear();
             }
             Message::NewFolderNameChanged(v) => self.new_folder_name = v,
             Message::CreateNewFolder => {
-                let name = self.new_folder_name.trim().replace('/', "");
-                if !name.is_empty() {
+                let name = self.new_folder_name.trim().to_string();
+                if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+                    self.status = "Invalid folder name.".into();
+                } else {
                     let target = self.cwd.join(&name);
-                    match fs::create_dir_all(&target) {
+                    match fs::create_dir(&target) {
                         Ok(_) => {
                             self.creating_folder = false;
                             self.new_folder_name.clear();
@@ -372,17 +444,40 @@ impl VetraFiles {
                     }
                 }
             }
-            Message::DeleteSelected => {
+            Message::RequestDelete => {
+                if let Some(sel) = self.selected.as_ref() {
+                    self.confirm_delete = Some(sel.path.clone());
+                    self.status = format!("Click 'Confirm Trash' to remove '{}'", sel.name);
+                }
+            }
+            Message::CancelDelete => {
+                self.confirm_delete = None;
+                self.status = "Delete cancelled.".into();
+            }
+            Message::ConfirmDelete => {
                 if let Some(sel) = self.selected.clone() {
-                    let res = if sel.is_dir {
-                        fs::remove_dir_all(&sel.path)
-                    } else {
+                    if self.confirm_delete.as_ref() != Some(&sel.path) {
+                        return Task::none();
+                    }
+                    // Prefer FreeDesktop Trash (`gio trash`) so deletion is recoverable!
+                    let trashed = Command::new("gio")
+                        .arg("trash")
+                        .arg(&sel.path)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let res = if trashed {
+                        Ok(())
+                    } else if sel.is_symlink || !sel.is_dir {
                         fs::remove_file(&sel.path)
+                    } else {
+                        fs::remove_dir_all(&sel.path)
                     };
                     match res {
                         Ok(_) => {
                             self.selected = None;
-                            self.preview_text = "Deleted.".into();
+                            self.confirm_delete = None;
+                            self.preview_text = if trashed { "Moved to Trash." } else { "Deleted." }.into();
                             self.reload();
                         }
                         Err(e) => self.status = format!("Delete failed: {e}"),
@@ -622,10 +717,26 @@ impl VetraFiles {
                             .style(|t, s| ghost_pill_style(t, s, false))
                             .on_press(Message::CopyPath(sel.path.clone())),
                         horizontal_space(),
-                        button(text("Delete").size(10))
-                            .padding([5, 9])
-                            .style(danger_close_style)
-                            .on_press(Message::DeleteSelected),
+                        if self.confirm_delete.as_ref() == Some(&sel.path) {
+                            row![
+                                button(text("Cancel").size(10))
+                                    .padding([5, 8])
+                                    .style(|t, s| ghost_pill_style(t, s, false))
+                                    .on_press(Message::CancelDelete),
+                                button(text("Confirm Trash").size(10))
+                                    .padding([5, 9])
+                                    .style(danger_close_style)
+                                    .on_press(Message::ConfirmDelete),
+                            ]
+                            .spacing(4)
+                        } else {
+                            row![
+                                button(text("Trash").size(10))
+                                    .padding([5, 9])
+                                    .style(danger_close_style)
+                                    .on_press(Message::RequestDelete),
+                            ]
+                        },
                     ]
                     .align_y(Alignment::Center),
                 );

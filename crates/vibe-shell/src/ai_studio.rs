@@ -362,13 +362,17 @@ impl AiStudio {
             Message::OrbTick => {
                 self.orb_phase = (self.orb_phase + 0.05) % 628.0;
                 let live = read_jarvis_live_state();
-                if live.level > 0.01 {
-                    self.orb_level = self.orb_level * 0.55 + live.level * 0.45;
+                let lvl = if live.level.is_finite() { live.level.clamp(0.0, 1.0) } else { 0.0 };
+                if lvl > 0.01 {
+                    self.orb_level = self.orb_level * 0.55 + lvl * 0.45;
                 } else {
                     self.orb_level = self.orb_level * 0.85 + 0.14 * 0.15;
                 }
             }
             Message::NewSession => {
+                if self.busy {
+                    return Task::none();
+                }
                 let (prov, model, mode, ws, stg) = self
                     .active_session()
                     .map(|s| {
@@ -389,12 +393,13 @@ impl AiStudio {
                             false,
                         )
                     });
-                let mut sess = new_session(model, mode, Some(ws));
+                let mut sess = new_session(model, mode, Some(ws.clone()));
                 sess.provider = prov;
                 sess.staging_enabled = stg;
                 let _ = save_session(&sess);
                 self.active_id = sess.id.clone();
                 self.sessions.insert(0, sess);
+                self.staged_files = list_staged_files(&ws);
                 self.show_harness = false;
                 self.show_jarvis = false;
                 self.show_memory = false;
@@ -428,8 +433,14 @@ impl AiStudio {
                 } else if self.active_id == id {
                     self.active_id = self.sessions[0].id.clone();
                 }
+                if let Some(s) = self.active_session() {
+                    self.staged_files = list_staged_files(&s.workspace);
+                }
             }
             Message::SetMode(mode) => {
+                if self.busy {
+                    return Task::none();
+                }
                 if let Some(sess) = self.active_session_mut() {
                     sess.mode = mode;
                     let _ = save_session(sess);
@@ -439,6 +450,9 @@ impl AiStudio {
                 self.show_memory = false;
             }
             Message::ToggleStaging => {
+                if self.busy {
+                    return Task::none();
+                }
                 if let Some(sess) = self.active_session_mut() {
                     sess.staging_enabled = !sess.staging_enabled;
                     let on = sess.staging_enabled;
@@ -451,6 +465,9 @@ impl AiStudio {
                 }
             }
             Message::ApplyStaging => {
+                if self.busy {
+                    return Task::none();
+                }
                 if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
                     match apply_staged_files(&ws) {
                         Ok(n) => {
@@ -462,6 +479,9 @@ impl AiStudio {
                 }
             }
             Message::DiscardStaging => {
+                if self.busy {
+                    return Task::none();
+                }
                 if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
                     discard_staged_files(&ws);
                     self.staged_files.clear();
@@ -469,6 +489,9 @@ impl AiStudio {
                 }
             }
             Message::SelectHarnessModel(prov, model) => {
+                if self.busy {
+                    return Task::none();
+                }
                 if let Some(sess) = self.active_session_mut() {
                     sess.provider = prov.clone();
                     sess.model = model.clone();
@@ -477,24 +500,32 @@ impl AiStudio {
                 }
             }
             Message::WorkspaceChanged(ws) => {
-                if let Some(sess) = self.active_session_mut() {
-                    sess.workspace = ws.clone();
-                    let _ = save_session(sess);
+                if self.busy {
+                    return Task::none();
                 }
-                self.staged_files = list_staged_files(&ws);
+                // Keep typing instantaneous: update in-memory only (persisted when prompt runs or mode changes)
+                if let Some(sess) = self.active_session_mut() {
+                    sess.workspace = ws;
+                }
             }
             Message::OpenWorkspace => {
                 if let Some(sess) = self.active_session() {
-                    let _ = Command::new("cosmic-files")
+                    if let Ok(mut child) = Command::new("/usr/local/bin/vetra-files-launch")
                         .arg(&sess.workspace)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn()
+                    {
+                        thread::spawn(move || { let _ = child.wait(); });
+                    }
                 }
             }
             Message::InputChanged(val) => self.input = val,
             Message::QuickPrompt(prompt) => {
+                if self.busy || self.listening {
+                    return Task::none();
+                }
                 self.input = prompt;
                 self.show_harness = false;
                 self.show_jarvis = false;
@@ -503,8 +534,11 @@ impl AiStudio {
             }
             Message::SendPrompt => {
                 let prompt = self.input.trim().to_string();
-                if prompt.is_empty() || self.busy {
+                if prompt.is_empty() || self.busy || self.listening {
                     return Task::none();
+                }
+                if let Some(sess) = self.active_session() {
+                    let _ = save_session(sess);
                 }
                 let Some(sess) = self.active_session().cloned() else {
                     return Task::none();

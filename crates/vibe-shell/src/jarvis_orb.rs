@@ -80,12 +80,23 @@ impl<Message> canvas::Program<Message> for JarvisOrb {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        if !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width <= 1.0
+            || bounds.height <= 1.0
+        {
+            return Vec::new();
+        }
         let mut frame = Frame::new(renderer, bounds.size());
         let center = frame.center();
-        let base_r = (bounds.width.min(bounds.height) * 0.43).max(20.0);
+        let base_r = (bounds.width.min(bounds.height) * 0.40).max(8.0);
         let accent = self.mode.accent();
-        let level = self.audio_level.clamp(0.0, 1.0);
-        let t = self.phase;
+        let level = if self.audio_level.is_finite() {
+            self.audio_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let t = if self.phase.is_finite() { self.phase } else { 0.0 };
 
         let speed = match self.mode {
             OrbMode::Idle => 0.45,

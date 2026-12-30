@@ -1,6 +1,5 @@
 [Unit]
-Description=VetraOS Opt-In Automatic Error Telemetry Reporter
-After=network-online.target graphical-session.target
+Description=VetraOS Automatic Error Telemetry & System Log Harvester
 
 [Service]
 Type=oneshot

@@ -144,8 +144,12 @@ fn cmd_sync() -> Result<()> {
                 }
                 continue;
             }
-            if link_path.exists() || link_path.symlink_metadata().is_ok() {
+            if link_path.exists() {
                 continue;
+            }
+            // Repair dangling symlinks cleanly
+            if link_path.symlink_metadata().is_ok() {
+                let _ = remove_link(&link_path);
             }
             if create_dir_link(&skill.path, &link_path).is_ok() {
                 linked += 1;
@@ -178,16 +182,33 @@ fn cmd_pull_curated(dest_override: Option<PathBuf>) -> Result<()> {
     );
 
     for repo in &manifest.repos {
+        if repo.id.contains('/') || repo.id.contains('\\') || repo.id.contains("..") {
+            eprintln!("    ! Skipping invalid repo id: {}", repo.id);
+            continue;
+        }
         let target = dest.join(&repo.id);
         let url = format!("https://github.com/{}.git", repo.repo);
         if target.join(".git").exists() {
             println!("  ↻ Updating {} ({})...", repo.name, repo.repo);
-            let _ = Command::new("git")
+            match Command::new("git")
                 .args(["-C", &target.to_string_lossy(), "pull", "--ff-only"])
-                .status();
+                .status()
+            {
+                Ok(st) if st.success() => {}
+                Ok(st) => {
+                    let msg = format!("git pull failed for {} (exit {:?})", repo.repo, st.code());
+                    eprintln!("    ! {msg}");
+                    vibe_core::diagnostics::log_error("vibe-skills", "GIT_PULL_FAIL", &msg, &repo.repo);
+                }
+                Err(err) => {
+                    let msg = format!("Failed to update {}: {err}", repo.repo);
+                    eprintln!("    ! {msg}");
+                    vibe_core::diagnostics::log_error("vibe-skills", "GIT_PULL_ERR", &msg, &repo.repo);
+                }
+            }
         } else {
             println!("  ↓ Cloning {} ({}) [{}]...", repo.name, repo.repo, repo.stars_hint);
-            let status = Command::new("git")
+            match Command::new("git")
                 .args([
                     "clone",
                     "--depth",
@@ -195,9 +216,19 @@ fn cmd_pull_curated(dest_override: Option<PathBuf>) -> Result<()> {
                     &url,
                     &target.to_string_lossy(),
                 ])
-                .status();
-            if let Err(err) = status {
-                eprintln!("    ! Failed to clone {}: {err}", repo.repo);
+                .status()
+            {
+                Ok(st) if st.success() => {}
+                Ok(st) => {
+                    let msg = format!("git clone failed for {} (exit {:?})", repo.repo, st.code());
+                    eprintln!("    ! {msg}");
+                    vibe_core::diagnostics::log_error("vibe-skills", "GIT_CLONE_FAIL", &msg, &repo.repo);
+                }
+                Err(err) => {
+                    let msg = format!("Failed to clone {}: {err}", repo.repo);
+                    eprintln!("    ! {msg}");
+                    vibe_core::diagnostics::log_error("vibe-skills", "GIT_CLONE_ERR", &msg, &repo.repo);
+                }
             }
         }
     }
@@ -243,10 +274,11 @@ fn create_dir_link(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn remove_link(path: &Path) -> Result<()> {
-    if path.is_dir() && !path.is_symlink() {
-        fs::remove_dir_all(path)?;
-    } else {
-        fs::remove_file(path).or_else(|_| fs::remove_dir(path))?;
+    // Safety: NEVER recursively delete real user directories — only remove symlinks!
+    if let Ok(meta) = path.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(path).or_else(|_| fs::remove_dir(path))?;
+        }
     }
     Ok(())
 }

@@ -158,6 +158,21 @@ pub fn load_all_sessions() -> Vec<ChatSession> {
     items.into_iter().map(|(_, s)| s).collect()
 }
 
+fn is_pid_alive(pid: u32) -> bool {
+    let p = format!("/proc/{pid}");
+    if !Path::new(&p).exists() {
+        return false;
+    }
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(after) = stat.rsplit_once(')').map(|x| x.1.trim_start()) {
+            if after.starts_with('Z') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn list_running_servers() -> Vec<RunningServer> {
     let Ok(raw) = fs::read_to_string(servers_state_path()) else {
         return Vec::new();
@@ -165,20 +180,20 @@ pub fn list_running_servers() -> Vec<RunningServer> {
     let Ok(mut list) = serde_json::from_str::<Vec<RunningServer>>(&raw) else {
         return Vec::new();
     };
-    // Filter out dead PIDs so UI always reflects live processes
-    list.retain(|s| Path::new(&format!("/proc/{}", s.pid)).exists());
-    let _ = fs::write(
-        servers_state_path(),
-        serde_json::to_string_pretty(&list).unwrap_or_default(),
-    );
+    // Filter out dead or zombie PIDs so UI always reflects live processes
+    list.retain(|s| is_pid_alive(s.pid));
+    save_running_servers(&list);
     list
 }
 
 fn save_running_servers(list: &[RunningServer]) {
-    let _ = fs::write(
-        servers_state_path(),
-        serde_json::to_string_pretty(list).unwrap_or_default(),
-    );
+    let p = servers_state_path();
+    let tmp = p.with_extension("json.tmp");
+    if let Ok(raw) = serde_json::to_string_pretty(list) {
+        if fs::write(&tmp, &raw).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
+    }
 }
 
 pub fn stop_agent_server(port: u16) -> String {
@@ -186,6 +201,10 @@ pub fn stop_agent_server(port: u16) -> String {
     let mut stopped = false;
     list.retain(|s| {
         if s.port == port {
+            // Kill entire process group first (-pid), then pid and port owner
+            let _ = Command::new("kill")
+                .args(["-TERM", "--", &format!("-{}", s.pid)])
+                .status();
             let _ = Command::new("kill")
                 .args(["-TERM", &s.pid.to_string()])
                 .status();
@@ -209,44 +228,6 @@ pub fn stop_agent_server(port: u16) -> String {
     }
 }
 
-fn decode_http_body(raw: &str) -> Option<String> {
-    let (headers, body) = raw.split_once("\r\n\r\n")?;
-    let is_chunked = headers.lines().any(|l| {
-        let lo = l.to_ascii_lowercase();
-        lo.contains("transfer-encoding:") && lo.contains("chunked")
-    });
-    if !is_chunked {
-        return Some(body.to_string());
-    }
-    let mut out = String::new();
-    let mut rest = body;
-    while !rest.is_empty() {
-        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
-            break;
-        };
-        let hex_str = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex_str, 16) else {
-            break;
-        };
-        if chunk_len == 0 {
-            break;
-        }
-        if after_size.len() < chunk_len {
-            out.push_str(after_size);
-            break;
-        }
-        out.push_str(&after_size[..chunk_len]);
-        rest = after_size[chunk_len..]
-            .strip_prefix("\r\n")
-            .unwrap_or(&after_size[chunk_len..]);
-    }
-    if out.is_empty() {
-        Some(body.to_string())
-    } else {
-        Some(out)
-    }
-}
-
 fn ensure_ollama_ready() -> bool {
     let addr: SocketAddr = "127.0.0.1:11434".parse().unwrap();
     if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
@@ -256,12 +237,17 @@ fn ensure_ollama_ready() -> bool {
     if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
         return true;
     }
-    let _ = Command::new("ollama")
+    if let Ok(mut child) = Command::new("ollama")
         .arg("serve")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
     for _ in 0..8 {
         std::thread::sleep(Duration::from_millis(300));
         if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
@@ -287,9 +273,9 @@ fn ollama_post_chat(payload: &Value) -> Result<Value, String> {
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("Failed sending chat request: {e}"))?;
-    let mut raw = String::new();
-    let _ = stream.read_to_string(&mut raw);
-    let decoded = decode_http_body(&raw)
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let decoded = crate::ai_monitor::decode_http_bytes(&raw)
         .ok_or_else(|| "Empty response from Ollama (timed out or runner stopped).".to_string())?;
     let start = decoded
         .find('{')
@@ -297,39 +283,66 @@ fn ollama_post_chat(payload: &Value) -> Result<Value, String> {
     let end = decoded
         .rfind('}')
         .ok_or_else(|| "Incomplete JSON returned from Ollama.".to_string())?;
+    if start > end {
+        return Err("Malformed JSON envelope returned from Ollama.".into());
+    }
     serde_json::from_str::<Value>(&decoded[start..=end])
         .map_err(|e| format!("JSON parse error: {e}"))
 }
 
 fn resolve_workspace_path(workspace: &str, raw_path: &str) -> Result<PathBuf, String> {
-    if raw_path.contains("..") {
+    if raw_path.contains("..") || raw_path.contains('\0') {
         return Err(format!("Blocked path traversal outside workspace: {raw_path}"));
     }
     let ws = PathBuf::from(workspace);
     let _ = fs::create_dir_all(&ws);
+    let canon_ws = fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
+
     let candidate = if Path::new(raw_path).is_absolute() {
         PathBuf::from(raw_path)
     } else {
         ws.join(raw_path)
     };
-    let s = candidate.to_string_lossy();
-    let lower = s.to_ascii_lowercase();
-    // Guardrail: protect API credentials & SSH keys from unintended reads/writes
+
+    // Canonicalize the deepest existing ancestor to defeat symlink escapes!
+    let mut existing = candidate.clone();
+    let mut tail_parts = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail_parts.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in tail_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    let lower = resolved.to_string_lossy().to_ascii_lowercase();
+    // Guardrail: protect API credentials, SSH/GPG keys, and Vetra internals
     if lower.contains("ai-harness.json")
         || lower.contains("ai-env.sh")
-        || lower.contains("/.ssh/")
-        || lower.contains("/.aws/")
+        || lower.contains("/.ssh")
+        || lower.contains("/.gnupg")
+        || lower.contains("/.aws")
+        || lower.contains("/.vibeos")
     {
-        return Err(format!("Protected credential path blocked by harness policy: {s}"));
+        return Err(format!("Protected credential path blocked by harness policy: {}", resolved.display()));
     }
-    // Guardrail: never allow writing outside /home or /tmp
-    let allowed = s.starts_with("/home/") || s.starts_with("/tmp/") || s.starts_with(workspace);
-    if !allowed {
+    // Enforce strict confinement inside the active workspace (or /tmp)
+    let tmp_root = Path::new("/tmp");
+    if !resolved.starts_with(&canon_ws) && !resolved.starts_with(tmp_root) {
         return Err(format!(
-            "Blocked path outside user workspace: {s} (use paths inside {workspace})"
+            "Blocked path outside active workspace: {} (must be inside {})",
+            resolved.display(),
+            canon_ws.display()
         ));
     }
-    Ok(candidate)
+    Ok(resolved)
 }
 
 fn is_dangerous_command(cmd: &str) -> bool {
@@ -595,6 +608,14 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let find = args.get("find").and_then(|v| v.as_str()).unwrap_or("");
             let replace = args.get("replace").and_then(|v| v.as_str()).unwrap_or("");
+            if find.is_empty() {
+                return ToolExecution {
+                    tool: "edit_file".into(),
+                    target: rel.into(),
+                    ok: false,
+                    output: "Refused edit_file: 'find' snippet cannot be empty.".into(),
+                };
+            }
             match resolve_workspace_path(workspace, rel) {
                 Ok(live_p) => {
                     let write_p = resolve_write_target(workspace, rel, staging).unwrap_or_else(|_| live_p.clone());
@@ -654,6 +675,14 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
         }
         "delete_file" => {
+            if staging {
+                return ToolExecution {
+                    tool: "delete_file".into(),
+                    target: args.get("path").and_then(|v| v.as_str()).unwrap_or("").into(),
+                    ok: false,
+                    output: "Blocked delete_file while Staging Mode is active (turn off Staging Mode to delete live files).".into(),
+                };
+            }
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             match resolve_workspace_path(workspace, rel) {
                 Ok(p) => {
@@ -705,7 +734,7 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
             let _ = fs::create_dir_all(workspace);
             let res = Command::new("timeout")
-                .args(["45s", "bash", "-c", cmd])
+                .args(["-k", "5s", "45s", "bash", "-c", cmd])
                 .current_dir(workspace)
                 .output();
             match res {
@@ -744,7 +773,16 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
         }
         "start_server" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(8080) as u16;
+            let raw_port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(8080);
+            if !(1024..=65535).contains(&raw_port) {
+                return ToolExecution {
+                    tool: "start_server".into(),
+                    target: format!(":{raw_port}"),
+                    ok: false,
+                    output: "Port must be between 1024 and 65535.".into(),
+                };
+            }
+            let port = raw_port as u16;
             if cmd.trim().is_empty() || is_dangerous_command(cmd) {
                 return ToolExecution {
                     tool: "start_server".into(),
@@ -763,9 +801,9 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
                 .ok();
             let err_file = log_file.as_ref().and_then(|f| f.try_clone().ok());
 
-            let mut proc_cmd = Command::new("bash");
+            let mut proc_cmd = Command::new("setsid");
             proc_cmd
-                .args(["-c", cmd])
+                .args(["bash", "-c", cmd])
                 .current_dir(workspace)
                 .stdin(Stdio::null());
             if let Some(f) = log_file {
@@ -780,8 +818,11 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
 
             match proc_cmd.spawn() {
-                Ok(child) => {
+                Ok(mut child) => {
                     let pid = child.id();
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
                     let url = format!("http://localhost:{port}");
                     // Wait briefly for server port to open
                     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -1399,7 +1440,7 @@ fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
                 continue;
             }
 
-            if matches!(lang.as_str(), "tool" | "json" | "") && body.starts_with('{') || body.starts_with('[') {
+            if matches!(lang.as_str(), "tool" | "json" | "") && (body.starts_with('{') || body.starts_with('[')) {
                 if let Ok(v) = serde_json::from_str::<Value>(&body) {
                     parse_tool_json_value(&v, &mut found);
                     i += 1;
@@ -1569,7 +1610,14 @@ fn run_ollama_agentic_loop(
                     "options": { "num_ctx": 8192 }
                 });
                 match ollama_post_chat(&fallback_payload) {
-                    Ok(fb) => fb,
+                    Ok(fb) => {
+                        if let Some(err2) = fb.get("error").and_then(|e| e.as_str()) {
+                            log_error("ollama-agent", "OLLAMA_FALLBACK_API_ERR", err2, model);
+                            final_reply = format!("Ollama ({model}): {err2}");
+                            break;
+                        }
+                        fb
+                    }
                     Err(e2) => {
                         log_error("ollama-agent", "OLLAMA_FALLBACK_ERR", &e2, model);
                         final_reply = format!("Ollama ({model}): {e2}");
@@ -1664,7 +1712,7 @@ fn run_ollama_agentic_loop(
             };
             api_msgs.push(json!({
                 "role": "tool",
-                "name": exec.tool,
+                "name": tool_name,
                 "content": exec.output
             }));
             all_tools_used.push(exec);

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Vibe Explain (Win+Shift+E) — Takes the copied error from Wayland clipboard and explains it in plain English
-set -euo pipefail
+# Vibe Explain (Win+Shift+E) — Explains copied terminal errors/stack traces in plain English
+set -uo pipefail
 
-CLIP="$(wl-paste 2>/dev/null || true)"
+trap 'ec=$?; if [ "$ec" -ne 0 ] && command -v vetra-log >/dev/null 2>&1; then vetra-log vibe-explain EXPLAIN_FAIL "vibe-explain exited with code $ec" ""; fi; echo ""; read -r -p "Press Enter to close..."' EXIT
+
+CLIP="$(wl-paste --type 'text/plain;charset=utf-8' 2>/dev/null || wl-paste 2>/dev/null || true)"
 if [ -z "$CLIP" ]; then
   echo "Copy any terminal error or stack trace first, then press Win+Shift+E."
-  read -r -p "Press Enter to close..."
   exit 0
 fi
 
@@ -14,21 +15,26 @@ echo "  Vibe Explain — Plain-English Error Diagnosis"
 echo "═══════════════════════════════════════════════════════"
 echo ""
 
-PROMPT="Explain this programming error in plain, beginner-friendly English in 4 short lines, then give the exact command or code fix:\n\n${CLIP}"
+PROMPT="Explain this programming error in plain, beginner-friendly English in 4 short lines, then give the exact command or code fix:
 
-if command -v ollama >/dev/null 2>&1 && ollama list 2>/dev/null | grep -q "coder"; then
-  MODEL="$(ollama list | awk 'NR==2 {print $1}')"
-  printf "%b" "$PROMPT" | ollama run "$MODEL"
-elif command -v claude >/dev/null 2>&1; then
+${CLIP}"
+
+if command -v ollama >/dev/null 2>&1; then
+  MODEL="$(ollama list 2>/dev/null | awk 'NR>1 && tolower($1) ~ /(coder|qwen)/ {print $1; exit}')"
+  [ -n "$MODEL" ] || MODEL="$(ollama list 2>/dev/null | awk 'NR==2 {print $1}')"
+  if [ -n "$MODEL" ]; then
+    printf '%s\n' "$PROMPT" | ollama run "$MODEL"
+    exit $?
+  fi
+fi
+
+if command -v claude >/dev/null 2>&1; then
   claude -p "$PROMPT"
 elif command -v opencode >/dev/null 2>&1; then
   opencode run "$PROMPT"
 else
   echo "Captured error:"
-  echo "$CLIP"
+  printf '%s\n' "$CLIP"
   echo ""
-  echo "Tip: Run 'vibe-wizard' to connect an AI API key or local Ollama model."
+  echo "Tip: Run 'vibe-wizard' or pull a local model in Vetra AI Studio."
 fi
-
-echo ""
-read -r -p "Press Enter to close..."

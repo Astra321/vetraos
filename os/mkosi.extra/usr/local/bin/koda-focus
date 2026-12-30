@@ -1,34 +1,60 @@
 #!/usr/bin/env bash
-# KodaOS 2.0 Deep Vibe Focus Mode (DND + Night Light + 25m Flow Timer)
+# VetraOS 2.6 Deep Vibe Focus Mode (DND + Night Light + Flow Timer)
 set -u
 STATE_FILE="/tmp/koda-focus.end"
 
+stop_focus() {
+  rm -f "$STATE_FILE"
+  makoctl mode -r dnd 2>/dev/null || true
+  pkill -u "$USER" -x wlsunset 2>/dev/null || true
+  notify-send -a "Vetra Focus" "Focus Mode Ended" "Notifications & normal display restored" 2>/dev/null || true
+}
+
+start_focus() {
+  local mins="${1:-25}"
+  [[ "$mins" =~ ^[0-9]+$ ]] || mins=25
+  local end_ts="$(( $(date +%s) + mins * 60 ))"
+  echo "$end_ts" > "$STATE_FILE"
+  notify-send -a "Vetra Focus" "Deep Vibe Focus (${mins}:00)" "Do Not Disturb & Night Light active" 2>/dev/null || true
+  sleep 0.4
+  makoctl mode -a dnd 2>/dev/null || true
+  if command -v wlsunset >/dev/null 2>&1 && ! pgrep -u "$USER" -x wlsunset >/dev/null 2>&1; then
+    nohup wlsunset -T 4200 -t 4000 </dev/null >/dev/null 2>&1 &
+  fi
+}
+
 case "${1:-toggle}" in
+  on|start)
+    start_focus "${2:-25}"
+    ;;
+  off|stop)
+    stop_focus
+    ;;
   toggle)
     if [ -f "$STATE_FILE" ]; then
-      rm -f "$STATE_FILE"
-      makoctl mode -r dnd 2>/dev/null || true
-      pkill -x wlsunset 2>/dev/null || true
-      notify-send -a "Vetra Focus" "Focus Mode Ended" "Notifications & normal display restored" 2>/dev/null || true
-    else
-      END_TS="$(( $(date +%s) + 1500 ))"
-      echo "$END_TS" > "$STATE_FILE"
-      notify-send -a "Vetra Focus" "Deep Vibe Focus (25:00)" "Do Not Disturb & Night Light active" 2>/dev/null || true
-      sleep 0.4
-      makoctl mode -a dnd 2>/dev/null || true
-      if command -v wlsunset >/dev/null 2>&1 && ! pgrep -x wlsunset >/dev/null 2>&1; then
-        nohup wlsunset -T 4200 -t 4000 </dev/null >/dev/null 2>&1 &
+      END_TS="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
+      [[ "$END_TS" =~ ^[0-9]+$ ]] || END_TS=0
+      NOW="$(date +%s)"
+      if [ "$END_TS" -gt "$NOW" ]; then
+        stop_focus
+      else
+        # Expired timer: start a fresh 25-minute focus session!
+        start_focus "${2:-25}"
       fi
+    else
+      start_focus "${2:-25}"
     fi
     ;;
   status)
     if [ -f "$STATE_FILE" ]; then
       END_TS="$(cat "$STATE_FILE" 2>/dev/null || echo 0)"
+      [[ "$END_TS" =~ ^[0-9]+$ ]] || END_TS=0
       NOW="$(date +%s)"
       REM="$(( END_TS - NOW ))"
       if [ "$REM" -le 0 ]; then
         rm -f "$STATE_FILE"
         makoctl mode -r dnd 2>/dev/null || true
+        pkill -u "$USER" -x wlsunset 2>/dev/null || true
         echo "OFF"
       else
         printf "%02d:%02d\n" "$(( REM / 60 ))" "$(( REM % 60 ))"

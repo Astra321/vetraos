@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# Instant, race-free toggle helper for KodaOS native Wayland layer-shell overlays
-# Used by labwc hotkeys (Win+Space, Win+K, Win+V) and synced with KodaBar via PID/mode files.
+# Instant, race-free toggle helper for VetraOS native Wayland layer-shell overlays
 set -u
 
 MODE="${1:-start}"
 PID_FILE="/tmp/koda-panel.pid"
 MODE_FILE="/tmp/koda-panel.mode"
+LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/vetra-toggle-panel.lock"
+
+exec 6>"$LOCK_FILE"
+flock -w 2 6 || true
 
 if [ -f "$PID_FILE" ]; then
   OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
   PREV_MODE="$(cat "$MODE_FILE" 2>/dev/null || true)"
-  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+  if [[ "$OLD_PID" =~ ^[0-9]+$ ]] && [ -r "/proc/${OLD_PID}/comm" ] && grep -q '^koda-panel' "/proc/${OLD_PID}/comm" 2>/dev/null; then
     kill -TERM "$OLD_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      kill -0 "$OLD_PID" 2>/dev/null || break
+      sleep 0.04
+    done
     rm -f "$PID_FILE" "$MODE_FILE"
     if [ "$PREV_MODE" = "$MODE" ]; then
       exit 0
@@ -21,9 +28,18 @@ if [ -f "$PID_FILE" ]; then
   fi
 fi
 
-# Clean up any stray instance just in case
-pkill -x koda-panel 2>/dev/null || true
+# Close any stray non-OSD overlay owned by current user (never kill OSD pills)
+for pid in $(pgrep -u "$USER" -x koda-panel 2>/dev/null || true); do
+  if ! tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q ' osd:'; then
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+done
 
-nohup /usr/local/bin/koda-panel "$MODE" </dev/null >/tmp/koda-panel.log 2>&1 &
+if [ ! -x /usr/local/bin/koda-panel ]; then
+  command -v vetra-log >/dev/null 2>&1 && vetra-log koda-toggle-panel PANEL_MISSING "/usr/local/bin/koda-panel not found" "mode=$MODE"
+  exit 1
+fi
+
+nohup /usr/local/bin/koda-panel "$MODE" </dev/null >/tmp/koda-panel.log 2>&1 6>&- &
 echo "$!" > "$PID_FILE"
 echo "$MODE" > "$MODE_FILE"

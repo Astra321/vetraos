@@ -52,7 +52,12 @@ enum Commands {
 }
 
 fn prefix_path(name: &str) -> PathBuf {
-    vibe_home().join("wine").join(name)
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let final_name = if safe.is_empty() { "default".to_string() } else { safe };
+    vibe_home().join("wine").join(final_name)
 }
 
 fn detect_wine_binary() -> Option<&'static str> {
@@ -84,8 +89,10 @@ fn build_wine_command(wine_bin: &str, prefix: &Path) -> Command {
         cmd.env("WINEESYNC", "1");
     }
 
-    if std::env::var("WAYLAND_DISPLAY").is_ok() {
-        cmd.env("DISPLAY", std::env::var("DISPLAY").unwrap_or_default());
+    if let Ok(disp) = std::env::var("DISPLAY") {
+        if !disp.trim().is_empty() {
+            cmd.env("DISPLAY", disp);
+        }
     }
 
     cmd
@@ -221,35 +228,47 @@ fn run_exe(exe: &Path, prefix_name: &str, isolated: bool, args: &[String]) -> Re
         if ntsync { "ACTIVE" } else { "fallback" }
     );
 
+    let abs_exe = fs::canonicalize(exe)
+        .with_context(|| format!("Windows executable not found: {}", exe.display()))?;
     let mut cmd = build_wine_command(wine_bin, &prefix);
-    if let Some(parent) = exe.parent() {
+    if let Some(parent) = abs_exe.parent() {
         if !parent.as_os_str().is_empty() {
             cmd.current_dir(parent);
         }
     }
 
     if is_msi {
-        cmd.args(["msiexec", "/i"]).arg(exe).args(args);
+        cmd.args(["msiexec", "/i"]).arg(&abs_exe).args(args);
     } else {
-        cmd.arg(exe).args(args);
+        cmd.arg(&abs_exe).args(args);
     }
 
     let status = cmd.status().context("Failed to launch Windows executable")?;
     if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+        let code = status.code().unwrap_or(1);
+        vibe_core::diagnostics::log_error("vibe-exe", "WINE_EXIT", &format!("Exited with code {code}"), &abs_exe.to_string_lossy());
+        std::process::exit(code);
     }
     Ok(())
 }
 
 fn pin_exe(exe: &Path, custom_name: Option<String>) -> Result<()> {
+    if !exe.exists() {
+        bail!("Windows executable not found: {}", exe.display());
+    }
     let abs_exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    let app_name = custom_name.unwrap_or_else(|| {
+    let raw_name = custom_name.unwrap_or_else(|| {
         abs_exe
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("WindowsApp")
             .to_string()
     });
+    let app_name: String = raw_name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
+        .collect();
+    let app_name = if app_name.trim().is_empty() { "WindowsApp".to_string() } else { app_name };
     let slug: String = app_name
         .to_lowercase()
         .chars()
@@ -257,14 +276,21 @@ fn pin_exe(exe: &Path, custom_name: Option<String>) -> Result<()> {
         .collect();
 
     let apps_dir = dirs::data_local_dir()
-        .unwrap_or_else(|| vibe_home().join("applications"))
+        .unwrap_or_else(|| vibe_home().join("local/share"))
         .join("applications");
     fs::create_dir_all(&apps_dir)?;
 
+    let escaped_exe = abs_exe
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+        .replace('%', "%%");
     let desktop_file = apps_dir.join(format!("vibe-exe-{slug}.desktop"));
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName={app_name}\nComment=Windows app via VibeOS ntsync\nExec=vibe-exe run \"{}\"\nTerminal=false\nCategories=Utility;Windows;\n",
-        abs_exe.display()
+        "[Desktop Entry]\nType=Application\nName={app_name}\nComment=Windows app via VetraOS ntsync\nExec=/usr/local/bin/vibe-exe run \"{escaped_exe}\"\nTerminal=false\nCategories=Utility;Windows;\n"
     );
     fs::write(&desktop_file, content)?;
     println!("Pinned '{}' to {}", app_name, desktop_file.display());

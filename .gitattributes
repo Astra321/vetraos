@@ -7,7 +7,25 @@
 *.xml text eol=lf
 *.desktop text eol=lf
 *.service text eol=lf
+*.timer text eol=lf
 *.rules text eol=lf
 *.ps1 text eol=crlf
-os/mkosi.extra/usr/local/bin/* text eol=lf
 os/mkosi.postinst.chroot text eol=lf
+os/mkosi.extra/usr/local/bin/koda-* text eol=lf
+os/mkosi.extra/usr/local/bin/vetra-* text eol=lf
+os/mkosi.extra/usr/local/bin/vibe-* text eol=lf
+# Never apply text EOL transforms to compiled ELF binaries if present
+os/mkosi.extra/usr/local/bin/koda-bar -text
+os/mkosi.extra/usr/local/bin/koda-panel -text
+os/mkosi.extra/usr/local/bin/koda-rewind -text
+os/mkosi.extra/usr/local/bin/vetra-ai-studio -text
+os/mkosi.extra/usr/local/bin/vetra-jarvis-hud -text
+os/mkosi.extra/usr/local/bin/vetra-files -text
+os/mkosi.extra/usr/local/bin/vetra-install-gui -text
+os/mkosi.extra/usr/local/bin/vibe-shell -text
+os/mkosi.extra/usr/local/bin/vibe-session -text
+os/mkosi.extra/usr/local/bin/vibe-skills -text
+os/mkosi.extra/usr/local/bin/vibe-exe -text
+os/mkosi.extra/usr/local/bin/vibe-stack -text
+os/mkosi.extra/usr/local/bin/vibe-box -text
+os/mkosi.extra/usr/local/bin/vibe-wizard -text

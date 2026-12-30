@@ -113,41 +113,111 @@ pub fn read_focus_remaining() -> Option<String> {
     Some(format!("{:02}:{:02}", rem / 60, rem % 60))
 }
 
+fn split_nmcli_escaped(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            } else {
+                cur.push('\\');
+            }
+        } else if c == ':' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+fn is_live_process(exact_name: &str) -> bool {
+    let Ok(out) = Command::new("pgrep").args(["-x", exact_name]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    for pid in String::from_utf8_lossy(&out.stdout).lines() {
+        let p = pid.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{p}/stat")) {
+            if let Some(after_comm) = stat.rsplit_once(')').map(|x| x.1.trim_start()) {
+                if !after_comm.starts_with('Z') {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+fn spawn_reaped(mut cmd: Command) {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 /// Queries live PipeWire volume, brightness, Wi-Fi (--rescan no), battery, power profile,
 /// Night Light, DND, Focus Mode, Now Playing media, firewall, and container status.
 pub fn read_system_controls() -> SystemControlsState {
     let mut state = SystemControlsState::default();
 
-    // Volume via wpctl
+    // Volume via wpctl (with pactl fallback)
     if let Ok(out) = Command::new("wpctl")
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
         .output()
     {
-        let s = String::from_utf8_lossy(&out.stdout);
-        state.muted = s.contains("MUTED");
-        if let Some(num) = s.split_whitespace().nth(1).and_then(|v| v.parse::<f32>().ok()) {
-            state.volume_percent = (num * 100.0).round().clamp(0.0, 150.0) as u8;
-        }
-    }
-
-    // Brightness via vetra-brightness (ASUS TUF A15 amdgpu_bl* aware)
-    if let Ok(out) = Command::new("/usr/local/bin/vetra-brightness")
-        .arg("get")
-        .output()
-    {
-        if let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<u8>() {
-            state.brightness_percent = v.clamp(5, 100);
-        }
-    } else if let Ok(out) = Command::new("brightnessctl").args(["-c", "backlight", "-m"]).output() {
-        let s = String::from_utf8_lossy(&out.stdout);
-        if let Some(pct) = s.split(',').nth(3) {
-            if let Ok(v) = pct.trim_end_matches('%').parse::<u8>() {
-                state.brightness_percent = v;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            state.muted = s.contains("MUTED");
+            if let Some(num) = s.split_whitespace().nth(1).and_then(|v| v.parse::<f32>().ok()) {
+                state.volume_percent = (num * 100.0).round().clamp(0.0, 150.0) as u8;
             }
         }
     }
 
-    // Cached Wi-Fi list (<15ms, never blocks!)
+    // Brightness via vetra-brightness (checking exit status before skipping brightnessctl fallback)
+    let mut got_bright = false;
+    if let Ok(out) = Command::new("/usr/local/bin/vetra-brightness")
+        .arg("get")
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<u8>() {
+                state.brightness_percent = v.clamp(5, 100);
+                got_bright = true;
+            }
+        }
+    }
+    if !got_bright {
+        if let Ok(out) = Command::new("brightnessctl").args(["-c", "backlight", "-m"]).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Some(pct) = s.split(',').nth(3) {
+                    if let Ok(v) = pct.trim_end_matches('%').parse::<u8>() {
+                        state.brightness_percent = v.clamp(5, 100);
+                    }
+                }
+            }
+        }
+    }
+
+    // Cached Wi-Fi list (<15ms, escape-aware, deduplicated by SSID keeping strongest/active!)
     if let Ok(out) = Command::new("nmcli")
         .args([
             "-t",
@@ -162,22 +232,41 @@ pub fn read_system_controls() -> SystemControlsState {
         .output()
     {
         let s = String::from_utf8_lossy(&out.stdout);
-        for line in s.lines().take(10) {
-            let parts: Vec<&str> = line.split(':').collect();
-            if parts.len() >= 3 && !parts[1].is_empty() {
+        let mut dedup: Vec<(u8, WifiNetwork)> = Vec::new();
+        for line in s.lines() {
+            let parts = split_nmcli_escaped(line);
+            if parts.len() >= 3 && !parts[1].trim().is_empty() {
                 let active = parts[0] == "yes";
+                let ssid = parts[1].clone();
+                let sig_num: u8 = parts[2].trim().parse().unwrap_or(0);
+                let security = parts.get(3).cloned().unwrap_or_default();
                 if active {
-                    state.active_wifi = Some(parts[1].to_string());
+                    state.active_wifi = Some(ssid.clone());
                 }
-                let security = parts.get(3).copied().unwrap_or("").to_string();
-                state.networks.push(WifiNetwork {
-                    ssid: parts[1].to_string(),
-                    signal: format!("{}%", parts[2]),
-                    security,
-                    active,
-                });
+                if let Some(existing) = dedup.iter_mut().find(|(_, n)| n.ssid == ssid) {
+                    if active || sig_num > existing.0 {
+                        existing.0 = existing.0.max(sig_num);
+                        existing.1.active = existing.1.active || active;
+                        existing.1.signal = format!("{}%", existing.0);
+                        if !security.is_empty() {
+                            existing.1.security = security;
+                        }
+                    }
+                } else {
+                    dedup.push((
+                        sig_num,
+                        WifiNetwork {
+                            ssid,
+                            signal: format!("{sig_num}%"),
+                            security,
+                            active,
+                        },
+                    ));
+                }
             }
         }
+        dedup.sort_by(|a, b| b.1.active.cmp(&a.1.active).then_with(|| b.0.cmp(&a.0)));
+        state.networks = dedup.into_iter().take(12).map(|(_, n)| n).collect();
     }
 
     // Battery
@@ -191,14 +280,8 @@ pub fn read_system_controls() -> SystemControlsState {
         }
     }
 
-    // Night Light (wlsunset)
-    state.night_light = Command::new("pgrep")
-        .args(["-x", "wlsunset"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    // Night Light (wlsunset) — excludes zombie processes!
+    state.night_light = is_live_process("wlsunset");
 
     // Do Not Disturb (makoctl)
     if let Ok(out) = Command::new("makoctl").arg("mode").output() {
@@ -210,6 +293,16 @@ pub fn read_system_controls() -> SystemControlsState {
 
     // Now Playing media (playerctl)
     state.now_playing = read_now_playing();
+
+    // Real UFW firewall status
+    state.firewall_active = fs::read_to_string("/etc/ufw/ufw.conf")
+        .map(|c| c.lines().any(|l| l.trim() == "ENABLED=yes"))
+        .unwrap_or(false)
+        && Command::new("systemctl")
+            .args(["is-active", "--quiet", "ufw"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
 
     // Containers & Tailscale availability
     state.podman_ready = Path::new("/usr/bin/podman").exists();
@@ -241,11 +334,9 @@ pub fn read_now_playing() -> Option<NowPlaying> {
 }
 
 pub fn media_action(action: &str) {
-    let _ = Command::new("playerctl")
-        .arg(action)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = Command::new("playerctl");
+    cmd.arg(action);
+    spawn_reaped(cmd);
 }
 
 pub fn set_power_profile(profile: &str) {
@@ -257,22 +348,12 @@ pub fn set_power_profile(profile: &str) {
 }
 
 pub fn toggle_night_light() {
-    let running = Command::new("pgrep")
-        .args(["-x", "wlsunset"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if running {
+    if is_live_process("wlsunset") {
         let _ = Command::new("pkill").args(["-x", "wlsunset"]).status();
     } else {
-        let _ = Command::new("wlsunset")
-            .args(["-T", "4200", "-t", "4000"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("wlsunset");
+        cmd.args(["-T", "4200", "-t", "4000"]);
+        spawn_reaped(cmd);
     }
 }
 
@@ -285,12 +366,9 @@ pub fn toggle_dnd() {
 }
 
 pub fn toggle_focus_mode() {
-    let _ = Command::new("/usr/local/bin/koda-focus")
-        .arg("toggle")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = Command::new("/usr/local/bin/koda-focus");
+    cmd.arg("toggle");
+    spawn_reaped(cmd);
 }
 
 pub fn rescan_wifi() {
@@ -300,27 +378,52 @@ pub fn rescan_wifi() {
 }
 
 pub fn set_volume(percent: u8) {
-    let val = format!("{}%", percent.min(150));
-    let _ = Command::new("wpctl")
+    let clamped = percent.min(150);
+    if clamped > 0 {
+        let _ = Command::new("wpctl")
+            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+            .status();
+    }
+    let val = format!("{clamped}%");
+    let ok = Command::new("wpctl")
         .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &val])
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = Command::new("pactl")
+            .args(["set-sink-volume", "@DEFAULT_SINK@", &val])
+            .status();
+    }
 }
 
 pub fn set_brightness(percent: u8) {
     let val = percent.clamp(5, 100).to_string();
-    let _ = Command::new("/usr/local/bin/vetra-brightness")
+    let ok = Command::new("/usr/local/bin/vetra-brightness")
         .args(["set", &val])
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = Command::new("brightnessctl")
+            .args(["-c", "backlight", "set", &format!("{val}%")])
+            .status();
+    }
 }
 
 pub fn adjust_volume(delta_percent: i8) {
+    if delta_percent > 0 {
+        let _ = Command::new("wpctl")
+            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+            .status();
+    }
     let arg = if delta_percent >= 0 {
         format!("{}%+", delta_percent)
     } else {
         format!("{}%-", delta_percent.unsigned_abs())
     };
     let _ = Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &arg])
+        .args(["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", &arg])
         .status();
 }
 
@@ -336,20 +439,53 @@ pub fn adjust_brightness(delta_percent: i8) {
     } else {
         ("down", delta_percent.unsigned_abs().to_string())
     };
-    let _ = Command::new("/usr/local/bin/vetra-brightness")
+    let ok = Command::new("/usr/local/bin/vetra-brightness")
         .args([dir, &step])
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let bc_arg = if delta_percent >= 0 {
+            format!("{step}%+")
+        } else {
+            format!("{step}%-")
+        };
+        let _ = Command::new("brightnessctl")
+            .args(["-c", "backlight", "set", &bc_arg])
+            .status();
+    }
+}
+
+fn find_saved_wifi_uuid(ssid: &str) -> Option<String> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "UUID,TYPE,NAME", "connection", "show"])
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut name_fallback: Option<String> = None;
+    for line in txt.lines() {
+        let parts = split_nmcli_escaped(line);
+        if parts.len() >= 3 && parts[1].contains("wireless") {
+            let uuid = &parts[0];
+            let name = &parts[2];
+            if let Ok(so) = Command::new("nmcli")
+                .args(["-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid])
+                .output()
+            {
+                if String::from_utf8_lossy(&so.stdout).trim() == ssid {
+                    return Some(uuid.clone());
+                }
+            }
+            if name == ssid {
+                name_fallback = Some(uuid.clone());
+            }
+        }
+    }
+    name_fallback
 }
 
 pub fn has_saved_wifi_profile(ssid: &str) -> bool {
-    let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "NAME", "connection", "show"])
-        .output()
-    else {
-        return false;
-    };
-    let txt = String::from_utf8_lossy(&out.stdout);
-    txt.lines().any(|line| line.trim() == ssid)
+    find_saved_wifi_uuid(ssid).is_some()
 }
 
 pub fn connect_wifi(ssid: &str) -> Result<(), String> {
@@ -357,38 +493,80 @@ pub fn connect_wifi(ssid: &str) -> Result<(), String> {
 }
 
 pub fn connect_wifi_with_password(ssid: &str, password: Option<&str>) -> Result<(), String> {
-    // 1. If no new password was provided and a saved NetworkManager profile exists, bring it up immediately
     let has_new_pw = password.map(|p| !p.is_empty()).unwrap_or(false);
-    if !has_new_pw && has_saved_wifi_profile(ssid) {
-        let up = Command::new("nmcli")
-            .args(["connection", "up", ssid])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if up.status.success() {
-            let _ = Command::new("nmcli")
+    let existing_uuid = find_saved_wifi_uuid(ssid);
+
+    // 1. Saved profile with no new password -> bring it up by UUID immediately
+    if !has_new_pw {
+        if let Some(ref uuid) = existing_uuid {
+            let up = Command::new("nmcli")
+                .args(["connection", "up", "uuid", uuid])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if up.status.success() {
+                let _ = Command::new("nmcli")
+                    .args([
+                        "connection",
+                        "modify",
+                        "uuid",
+                        uuid,
+                        "connection.autoconnect",
+                        "yes",
+                        "connection.autoconnect-priority",
+                        "10",
+                    ])
+                    .status();
+                return Ok(());
+            }
+            let err = String::from_utf8_lossy(&up.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("Saved profile for {ssid} failed — enter password to reconnect.")
+            } else {
+                err
+            });
+        }
+    }
+
+    // 2. If updating password on an existing profile, update in-place WITHOUT deleting working profile first!
+    if has_new_pw {
+        if let (Some(ref uuid), Some(pw)) = (&existing_uuid, password) {
+            let mod_ok = Command::new("nmcli")
                 .args([
                     "connection",
                     "modify",
-                    ssid,
+                    "uuid",
+                    uuid,
+                    "wifi-sec.key-mgmt",
+                    "wpa-psk",
+                    "wifi-sec.psk-flags",
+                    "0",
+                    "wifi-sec.psk",
+                    pw,
                     "connection.autoconnect",
                     "yes",
                     "connection.autoconnect-priority",
                     "10",
+                    "connection.permissions",
+                    "",
                 ])
-                .status();
-            return Ok(());
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if mod_ok {
+                let up = Command::new("nmcli")
+                    .args(["connection", "up", "uuid", uuid])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if up.status.success() {
+                    return Ok(());
+                }
+            }
         }
     }
 
-    // 2. Fresh connection (or updated password): remove stale profile if password changed so nmcli saves cleanly
-    if has_new_pw && has_saved_wifi_profile(ssid) {
-        let _ = Command::new("nmcli")
-            .args(["connection", "delete", ssid])
-            .status();
-    }
-
+    // 3. Fresh connection via nmcli dev wifi connect
     let mut cmd = Command::new("nmcli");
-    cmd.args(["dev", "wifi", "connect", ssid]);
+    cmd.args(["dev", "wifi", "connect", ssid, "name", ssid]);
     if let Some(pw) = password {
         if !pw.is_empty() {
             cmd.args(["password", pw]);
@@ -396,32 +574,41 @@ pub fn connect_wifi_with_password(ssid: &str, password: Option<&str>) -> Result<
     }
     let out = cmd.output().map_err(|e| e.to_string())?;
     if out.status.success() {
-        // 3. Persist system-wide (psk-flags=0, autoconnect=yes, all users) so Wi-Fi auto-connects on every boot!
-        let mut mod_args = vec![
-            "connection",
-            "modify",
-            ssid,
-            "connection.autoconnect",
-            "yes",
-            "connection.autoconnect-priority",
-            "10",
-            "connection.permissions",
-            "",
-        ];
-        if let Some(pw) = password {
-            if !pw.is_empty() {
-                mod_args.extend_from_slice(&["wifi-sec.psk-flags", "0", "wifi-sec.psk", pw]);
+        // Persist system-wide (psk-flags=0, autoconnect=yes, all users) on the resolved UUID
+        if let Some(uuid) = find_saved_wifi_uuid(ssid) {
+            let mut mod_args = vec![
+                "connection",
+                "modify",
+                "uuid",
+                &uuid,
+                "connection.autoconnect",
+                "yes",
+                "connection.autoconnect-priority",
+                "10",
+                "connection.permissions",
+                "",
+            ];
+            if let Some(pw) = password {
+                if !pw.is_empty() {
+                    mod_args.extend_from_slice(&["wifi-sec.psk-flags", "0", "wifi-sec.psk", pw]);
+                }
+            }
+            if let Ok(st) = Command::new("nmcli").args(&mod_args).status() {
+                if !st.success() {
+                    crate::diagnostics::log_error("wifi", "NMCLI_PERSIST_FAIL", "Failed persisting Wi-Fi autoconnect", ssid);
+                }
             }
         }
-        let _ = Command::new("nmcli").args(&mod_args).status();
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
+        let msg = if err.is_empty() {
             format!("Password required or failed for {ssid}")
         } else {
             err
-        })
+        };
+        crate::diagnostics::log_error("wifi", "WIFI_CONNECT_FAIL", &msg, ssid);
+        Err(msg)
     }
 }
 
@@ -497,7 +684,7 @@ pub fn search_user_files(query: &str) -> Vec<PathBuf> {
             continue;
         }
         if let Ok(out) = Command::new(bin)
-            .args(["--max-depth", "4", "--max-results", "6", query])
+            .args(["--max-depth", "4", "--max-results", "6", "--", query])
             .arg(&dir)
             .output()
         {
@@ -512,41 +699,6 @@ pub fn search_user_files(query: &str) -> Vec<PathBuf> {
     results
 }
 
-fn decode_http_body(raw: &str) -> Option<String> {
-    let (headers, body) = raw.split_once("\r\n\r\n")?;
-    let is_chunked = headers
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
-    if !is_chunked {
-        return Some(body.to_string());
-    }
-    let mut out = String::new();
-    let mut rest = body;
-    while !rest.is_empty() {
-        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
-            break;
-        };
-        let hex_str = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex_str, 16) else {
-            break;
-        };
-        if chunk_len == 0 {
-            break;
-        }
-        if after_size.len() < chunk_len {
-            out.push_str(after_size);
-            break;
-        }
-        out.push_str(&after_size[..chunk_len]);
-        rest = after_size[chunk_len..].strip_prefix("\r\n").unwrap_or(&after_size[chunk_len..]);
-    }
-    if out.is_empty() {
-        Some(body.to_string())
-    } else {
-        Some(out)
-    }
-}
-
 fn ollama_http_get_json(path: &str) -> Option<serde_json::Value> {
     let addr: SocketAddr = "127.0.0.1:11434".parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600)).ok()?;
@@ -554,11 +706,14 @@ fn ollama_http_get_json(path: &str) -> Option<serde_json::Value> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
-    let mut buf = String::new();
-    let _ = stream.read_to_string(&mut buf);
-    let body = decode_http_body(&buf)?;
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let body = crate::ai_monitor::decode_http_bytes(&buf)?;
     let start = body.find('{')?;
     let end = body.rfind('}')?;
+    if start > end {
+        return None;
+    }
     serde_json::from_str(&body[start..=end]).ok()
 }
 
@@ -665,11 +820,12 @@ pub fn quick_ai_ask_with_model(preferred_model: Option<&str>, question: &str) ->
     if stream.write_all(req.as_bytes()).is_err() {
         return "Failed to send request to local Ollama.".into();
     }
-    let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
-    if let Some(decoded) = decode_http_body(&resp) {
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    if let Some(decoded) = crate::ai_monitor::decode_http_bytes(&resp) {
         if let (Some(start), Some(end)) = (decoded.find('{'), decoded.rfind('}')) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&decoded[start..=end]) {
+            if start <= end {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&decoded[start..=end]) {
                 if let Some(ans) = val.get("response").and_then(|v| v.as_str()) {
                     let trimmed = ans.trim();
                     if !trimmed.is_empty() {
@@ -684,6 +840,7 @@ pub fn quick_ai_ask_with_model(preferred_model: Option<&str>, question: &str) ->
                 }
                 if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
                     return format!("Ollama ({model}): {err}");
+                }
                 }
             }
         }

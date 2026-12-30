@@ -1,3 +1,9 @@
-#!/bin/sh
-# binfmt_misc trampoline so running ./AnyApp.exe directly in terminal invokes vibe-exe run
-exec /usr/local/bin/vibe-exe run "$@"
+#!/usr/bin/env bash
+# Kernel binfmt_misc wrapper so Windows .exe files execute seamlessly via `vibe-exe run`
+if [ ! -x /usr/local/bin/vibe-exe ]; then
+  echo "vibe-exe binary not found at /usr/local/bin/vibe-exe" >&2
+  exit 1
+fi
+EXE="$1"
+shift || true
+exec /usr/local/bin/vibe-exe run "$EXE" -- "$@"

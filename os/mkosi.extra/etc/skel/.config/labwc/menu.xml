@@ -6,7 +6,7 @@
       <action name="Execute" command="alacritty"/>
     </item>
     <item label="Open Files">
-      <action name="Execute" command="cosmic-files"/>
+      <action name="Execute" command="/usr/local/bin/vetra-files-launch"/>
     </item>
     <item label="Spotlight Search (Win+Space)">
       <action name="Execute" command="/usr/local/bin/koda-toggle-panel start"/>
