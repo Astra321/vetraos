@@ -4,6 +4,7 @@ pub mod apps;
 pub mod blueprints;
 pub mod clipboard;
 pub mod devtools;
+pub mod diagnostics;
 pub mod harness;
 pub mod jarvis;
 pub mod memory;

@@ -32,7 +32,35 @@ SERVERS_PATH = Path("/tmp/vetra-agent-servers.json")
 SPEAK_PID_FILE = Path("/tmp/vetra-jarvis-speak.pid")
 LIVE_STATE_FILE = Path("/tmp/vetra-jarvis-state.json")
 MEMORY_VAULT = Path(os.environ.get("VETRA_MEMORY_VAULT") or (Path.home() / "VetraMemory"))
+ERROR_LOG_FILE = VIBE_HOME / "logs" / "vetra-errors.jsonl"
 OLLAMA_URL = "http://127.0.0.1:11434"
+
+
+def log_vetra_error(component: str, code: str, message: str, context: str = "") -> None:
+    """Logs scrubbed structured errors to ~/.vibeos/logs/vetra-errors.jsonl for VetraOS Telemetry."""
+    try:
+        import hashlib
+        ERROR_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        clean_msg = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-]{8,}", "[REDACTED_SECRET]", str(message))
+        clean_ctx = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-]{8,}", "[REDACTED_SECRET]", str(context))
+        home_s = str(Path.home())
+        if len(home_s) > 2:
+            clean_msg = clean_msg.replace(home_s, "$HOME")
+            clean_ctx = clean_ctx.replace(home_s, "$HOME")
+        fp = hashlib.sha256(f"{component}:{code}:{clean_msg[:80]}".encode()).hexdigest()[:16]
+        rec = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "component": component,
+            "severity": "error",
+            "code": code,
+            "message": clean_msg,
+            "context": clean_ctx,
+            "fingerprint": fp,
+        }
+        with open(ERROR_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    except Exception:
+        pass
 
 
 def publish_live_state(mode: str, level: float = 0.0, **extra) -> None:
@@ -495,6 +523,35 @@ def _run_out(cmd: list[str], timeout: float = 4.0) -> str:
         return ""
 
 
+def pick_best_mic_source() -> str:
+    """Finds the best real hardware microphone source (explicitly skipping .monitor loopback sinks!)."""
+    out = _run_out(["pactl", "list", "short", "sources"])
+    if not out:
+        return ""
+    candidates = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name = parts[1].strip()
+        if ".monitor" in name.lower():
+            continue
+        # Score real microphones: prefer USB/Bluetooth/DMIC/ACP/analog-input
+        low = name.lower()
+        score = 10
+        if "bluez_input" in low or "usb" in low:
+            score += 30
+        elif any(k in low for k in ("dmic", "acp", "mic", "input")):
+            score += 20
+        if "running" in line.lower():
+            score += 10
+        candidates.append((score, name))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+
 def check_microphone() -> dict:
     """Inspects PipeWire / PulseAudio / ALSA microphone status and tests capture."""
     info = {
@@ -508,37 +565,35 @@ def check_microphone() -> dict:
         "detail": "",
     }
 
-    for rec in ("pw-record", "parecord", "arecord"):
+    for rec in ("parecord", "pw-cat", "arecord"):
         if shutil.which(rec):
             info["recorder"] = rec
             break
 
-    # 1. Check WirePlumber / PipeWire default source
-    vol_out = _run_out(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
-    if vol_out:
-        info["backend"] = "pipewire"
-        m = re.search(r"Volume:\s*([0-9.]+)", vol_out)
-        if m:
-            info["volume"] = int(round(float(m.group(1)) * 100))
-        info["muted"] = "MUTED" in vol_out.upper()
-        inspect = _run_out(["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"])
-        m_desc = re.search(r'node\.description\s*=\s*"([^"]+)"', inspect)
-        if m_desc:
-            info["device"] = m_desc.group(1)
-        else:
-            info["device"] = "PipeWire Default Mic"
+    real_src = pick_best_mic_source()
+
+    # 1. Check PulseAudio/PipeWire-Pulse real mic source first (avoids .monitor default traps!)
+    if real_src:
+        info["backend"] = "pipewire-pulse"
+        info["device"] = real_src
+        mute_s = _run_out(["pactl", "get-source-mute", real_src])
+        info["muted"] = "yes" in mute_s.lower()
+        v_s = _run_out(["pactl", "get-source-volume", real_src])
+        m_v = re.search(r"(\d+)%", v_s)
+        if m_v:
+            info["volume"] = int(m_v.group(1))
     else:
-        # 2. Check PulseAudio / pactl fallback
-        src = _run_out(["pactl", "get-default-source"])
-        if src:
-            info["backend"] = "pulse"
-            info["device"] = src
-            mute_s = _run_out(["pactl", "get-source-mute", "@DEFAULT_SOURCE@"])
-            info["muted"] = "yes" in mute_s.lower()
-            v_s = _run_out(["pactl", "get-source-volume", "@DEFAULT_SOURCE@"])
-            m_v = re.search(r"(\d+)%", v_s)
-            if m_v:
-                info["volume"] = int(m_v.group(1))
+        # 2. Check WirePlumber / PipeWire default source
+        vol_out = _run_out(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+        if vol_out:
+            info["backend"] = "pipewire"
+            m = re.search(r"Volume:\s*([0-9.]+)", vol_out)
+            if m:
+                info["volume"] = int(round(float(m.group(1)) * 100))
+            info["muted"] = "MUTED" in vol_out.upper()
+            inspect = _run_out(["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"])
+            m_desc = re.search(r'node\.description\s*=\s*"([^"]+)"', inspect)
+            info["device"] = m_desc.group(1) if m_desc else "PipeWire Default Mic"
         else:
             alsa = _run_out(["arecord", "-l"])
             if "card " in alsa:
@@ -547,11 +602,11 @@ def check_microphone() -> dict:
                 info["device"] = first[0] if first else "ALSA Capture"
                 info["volume"] = 80
 
-    # 3. Quick 0.3s real capture smoke test
+    # 3. Quick 0.35s real capture smoke test
     if info["recorder"]:
         test_wav = Path(tempfile.gettempdir()) / f"vetra-mic-test-{os.getpid()}.wav"
         try:
-            cmd = _build_record_cmd(info["recorder"], str(test_wav))
+            cmd = _build_record_cmd(info["recorder"], str(test_wav), real_src)
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(0.35)
             proc.terminate()
@@ -564,6 +619,7 @@ def check_microphone() -> dict:
                 info["ready"] = not info["muted"] and info["volume"] > 5
         except Exception as e:
             info["detail"] = str(e)
+            log_vetra_error("jarvis-mic", "MIC_SMOKE_TEST_FAIL", str(e), info["device"])
         finally:
             test_wav.unlink(missing_ok=True)
 
@@ -580,38 +636,24 @@ def check_microphone() -> dict:
 
 
 def fix_microphone() -> dict:
-    """Unmutes PipeWire/Pulse/ALSA microphone, starts PipeWire user daemons, sets 85% gain."""
+    """Selects real hardware mic (never .monitor), unmutes PipeWire/Pulse/ALSA, boosts to 95% gain."""
     subprocess.run(
         ["systemctl", "--user", "start", "pipewire", "pipewire-pulse", "wireplumber"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    real_src = pick_best_mic_source()
+    if shutil.which("pactl") and real_src:
+        subprocess.run(["pactl", "set-default-source", real_src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["pactl", "set-source-mute", real_src, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["pactl", "set-source-volume", real_src, "95%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if shutil.which("wpctl"):
-        subprocess.run(
-            ["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.run(
-            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "0.85"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    if shutil.which("pactl"):
-        subprocess.run(
-            ["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "0"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.run(
-            ["pactl", "set-source-volume", "@DEFAULT_SOURCE@", "85%"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "0.95"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if shutil.which("amixer"):
-        for ctrl in ("Capture", "Mic", "Internal Mic", "Digital"):
+        for ctrl in ("Capture", "Mic", "Internal Mic", "Digital", "Mic Boost", "Internal Mic Boost"):
             subprocess.run(
-                ["amixer", "sset", ctrl, "cap", "85%", "unmute"],
+                ["amixer", "sset", ctrl, "cap", "95%", "unmute"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -619,18 +661,15 @@ def fix_microphone() -> dict:
     return check_microphone()
 
 
-def _build_record_cmd(recorder: str, out_wav: str) -> list[str]:
-    if recorder == "pw-record":
-        return ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", out_wav]
+def _build_record_cmd(recorder: str, out_wav: str, source: str = "") -> list[str]:
     if recorder == "parecord":
-        return [
-            "parecord",
-            "--rate=16000",
-            "--channels=1",
-            "--format=s16le",
-            "--file-format=wav",
-            out_wav,
-        ]
+        cmd = ["parecord", "--rate=16000", "--channels=1", "--format=s16le", "--file-format=wav"]
+        if source:
+            cmd += ["-d", source]
+        cmd.append(out_wav)
+        return cmd
+    if recorder == "pw-cat":
+        return ["pw-cat", "--record", "--rate", "16000", "--channels", "1", "--format", "s16", out_wav]
     return ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", out_wav]
 
 
@@ -643,26 +682,48 @@ def _pcm_rms(chunk: bytes) -> float:
     return math.sqrt(acc / n)
 
 
+def _normalize_pcm16(raw_pcm: bytes) -> bytes:
+    """Auto-gain peak normalizes quiet laptop DMIC recordings so faster-whisper hears soft speech clearly."""
+    n = len(raw_pcm) // 2
+    if n <= 0:
+        return raw_pcm
+    samples = struct.unpack("<" + "h" * n, raw_pcm[: n * 2])
+    peak = max((abs(s) for s in samples), default=0)
+    if peak < 25 or peak >= 18000:
+        return raw_pcm
+    gain = min(14.0, 21000.0 / float(peak))
+    boosted = [max(-32767, min(32767, int(s * gain))) for s in samples]
+    return struct.pack("<" + "h" * n, *boosted)
+
+
 def record_voice_vad(
     out_wav: str,
     max_sec: float = 16.0,
-    silence_sec: float = 1.25,
-    start_timeout: float = 6.0,
+    silence_sec: float = 1.35,
+    start_timeout: float = 7.0,
 ) -> tuple[bool, str, int]:
     """
-    Records 16kHz mono PCM directly from PipeWire/Pulse/ALSA stdout with adaptive RMS VAD.
-    Stops automatically once the user finishes speaking — zero PyAudio compile dependency!
+    Records pure 16kHz mono RAW PCM from the real hardware microphone (explicitly skipping .monitor sinks),
+    applies adaptive VAD + peak auto-gain normalization, and logs telemetry if mic input is dead.
     """
-    if shutil.which("pw-record"):
-        cmd = ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]
-    elif shutil.which("parecord"):
-        cmd = ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le"]
+    real_src = pick_best_mic_source()
+    if shutil.which("parecord"):
+        cmd = ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80"]
+        if real_src:
+            cmd += ["-d", real_src]
+        rec_name = f"parecord({real_src or 'default'})"
+    elif shutil.which("pw-cat"):
+        cmd = ["pw-cat", "--record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]
+        rec_name = "pw-cat(--raw)"
     elif shutil.which("arecord"):
         cmd = ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]
+        rec_name = "arecord"
     else:
-        return False, "No audio recorder found (need pw-record, parecord, or arecord).", 0
+        err = "No audio recorder found (install pulseaudio-utils or alsa-utils)."
+        log_vetra_error("jarvis-mic", "NO_RECORDER", err)
+        return False, err, 0
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout is not None
 
     chunk_bytes = 3200  # 100ms at 16kHz, 16-bit mono
@@ -670,8 +731,9 @@ def record_voice_vad(
     ambient_samples: list[float] = []
     speech_started = False
     silence_chunks = 0
+    peak_rms = 0.0
     started_at = time.monotonic()
-    threshold = 380.0
+    threshold = 120.0
 
     try:
         while True:
@@ -686,15 +748,17 @@ def record_voice_vad(
                 break
             frames.append(chunk)
             rms = _pcm_rms(chunk)
+            if rms > peak_rms:
+                peak_rms = rms
             # Stream live normalized mic level (0.0..1.0) to the 60 FPS Jarvis Arc-Reactor HUD!
-            publish_live_state("listening", min(1.0, rms / 3200.0))
+            publish_live_state("listening", min(1.0, rms / 1800.0))
 
             # Calibrate ambient noise floor over the first 0.3s
             if len(ambient_samples) < 3:
                 ambient_samples.append(rms)
                 if len(ambient_samples) == 3:
                     noise_floor = sum(ambient_samples) / 3.0
-                    threshold = max(260.0, min(1800.0, noise_floor * 2.4 + 140.0))
+                    threshold = max(65.0, min(1400.0, noise_floor * 1.85 + 35.0))
                 continue
 
             if rms >= threshold:
@@ -713,14 +777,24 @@ def record_voice_vad(
 
     raw_pcm = b"".join(frames)
     dur_ms = int((len(raw_pcm) / (16000 * 2)) * 1000)
-    if not speech_started or dur_ms < 250:
-        return False, "No speech detected (mic too quiet or silent — try Fix Mic).", dur_ms
 
+    # Even if RMS stayed below dynamic threshold (soft laptop mic!), keep audio whenever peak_rms > 15
+    if dur_ms < 250 or peak_rms < 15.0:
+        stderr_txt = ""
+        try:
+            stderr_txt = (proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else "").strip()
+        except Exception:
+            pass
+        msg = f"Mic captured near-zero audio (peak_rms={peak_rms:.1f}, src={rec_name}). Click Fix Mic or check input device."
+        log_vetra_error("jarvis-mic", "MIC_SILENT", msg, stderr_txt or f"threshold={threshold:.1f}, dur_ms={dur_ms}")
+        return False, msg, dur_ms
+
+    norm_pcm = _normalize_pcm16(raw_pcm)
     with wave.open(out_wav, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(16000)
-        wf.writeframes(raw_pcm)
+        wf.writeframes(norm_pcm)
     return True, "ok", dur_ms
 
 
@@ -748,14 +822,19 @@ def transcribe_wav(wav_path: str, model_size: str = "base") -> tuple[bool, str]:
         )
         text = " ".join(seg.text.strip() for seg in segments).strip()
         if not text:
-            return False, "Could not catch any words — try speaking slightly closer to the mic."
+            # Retry once with vad_filter=False for soft laptop microphones!
+            segments2, _ = _WHISPER_MODEL_CACHE.transcribe(wav_path, beam_size=3, vad_filter=False)
+            text = " ".join(seg.text.strip() for seg in segments2).strip()
+        if not text:
+            log_vetra_error("jarvis-stt", "STT_EMPTY", "Whisper returned empty transcript after fallback", wav_path)
+            return False, "Could not catch any words — try speaking slightly closer to the mic or click Fix Mic."
         return True, text
     except ImportError:
-        return (
-            False,
-            "faster-whisper not installed yet. Run: bash ~/Projects/VetraOS/scripts/setup-jarvis.sh",
-        )
+        err = "faster-whisper not installed yet. Run: bash ~/Projects/VetraOS/scripts/setup-jarvis.sh"
+        log_vetra_error("jarvis-stt", "WHISPER_MISSING", err)
+        return False, err
     except Exception as e:
+        log_vetra_error("jarvis-stt", "STT_EXCEPTION", str(e))
         return False, f"STT error: {e}"
 
 

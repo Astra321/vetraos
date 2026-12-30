@@ -1,0 +1,10 @@
+[Unit]
+Description=Send scrubbed VetraOS error diagnostics automatically every 30 minutes
+
+[Timer]
+OnStartupSec=4min
+OnUnitActiveSec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

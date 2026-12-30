@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use crate::diagnostics::log_error;
 use crate::vibe_home;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,7 +171,7 @@ pub fn listen_once() -> ListenResult {
     match out {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
-            serde_json::from_str::<ListenResult>(stdout.trim()).unwrap_or_else(|_| ListenResult {
+            let parsed = serde_json::from_str::<ListenResult>(stdout.trim()).unwrap_or_else(|_| ListenResult {
                 ok: false,
                 text: String::new(),
                 error: {
@@ -182,14 +183,22 @@ pub fn listen_once() -> ListenResult {
                     }
                 },
                 duration_ms: 0,
-            })
+            });
+            if !parsed.ok && !parsed.error.is_empty() {
+                log_error("jarvis-voice", "LISTEN_FAIL", &parsed.error, "");
+            }
+            parsed
         }
-        Err(e) => ListenResult {
-            ok: false,
-            text: String::new(),
-            error: format!("vetra-jarvis unavailable ({e}) — run setup-jarvis.sh"),
-            duration_ms: 0,
-        },
+        Err(e) => {
+            let msg = format!("vetra-jarvis unavailable ({e}) — run setup-jarvis.sh");
+            log_error("jarvis-voice", "JARVIS_BIN_ERR", &msg, "");
+            ListenResult {
+                ok: false,
+                text: String::new(),
+                error: msg,
+                duration_ms: 0,
+            }
+        }
     }
 }
 

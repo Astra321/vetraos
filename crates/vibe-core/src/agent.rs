@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::diagnostics::log_error;
 use crate::harness::{
     call_harness_resilient, call_harness_text, load_harness_config, load_harness_plugins,
     pick_best_advisor, ProviderKind,
@@ -1254,9 +1255,108 @@ fn ollama_tools_schema() -> Value {
     ])
 }
 
-/// Fallback parser when small local models emit `<tool_call>{"name":...,"arguments":...}</tool_call>` in plain text.
+fn parse_tool_json_value(v: &Value, out: &mut Vec<(String, Value)>) {
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                parse_tool_json_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            let name = map
+                .get("name")
+                .or_else(|| map.get("tool"))
+                .and_then(|n| n.as_str());
+            if let Some(n) = name {
+                let args = map
+                    .get("arguments")
+                    .or_else(|| map.get("args"))
+                    .or_else(|| map.get("parameters"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let args_val = match args {
+                    Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
+                    other => other,
+                };
+                out.push((n.to_string(), args_val));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn detect_filename_hint(header: &str, prev_line: &str) -> Option<String> {
+    // Check fence header like `html:index.html` or `python app.py`
+    for tok in header.split(|c: char| c.is_whitespace() || c == ':') {
+        let clean = tok.trim_matches(|c: char| matches!(c, '`' | '*' | '"' | '\'' | '(' | ')' | ','));
+        if clean.contains('.')
+            && !clean.starts_with('.')
+            && !clean.contains("..")
+            && clean.len() <= 64
+            && clean
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        {
+            return Some(clean.to_string());
+        }
+    }
+    // Check preceding line like `**index.html**` or `` `src/app.py` `` or `File: server.js`
+    for tok in prev_line.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| {
+            matches!(c, '`' | '*' | '"' | '\'' | '(' | ')' | ':' | ',' | '#' | '[' | ']')
+        });
+        if clean.contains('.')
+            && !clean.starts_with('.')
+            && !clean.starts_with("http")
+            && !clean.contains("..")
+            && clean.len() >= 3
+            && clean.len() <= 64
+            && clean
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        {
+            let ext = clean.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            if matches!(
+                ext.as_str(),
+                "html" | "css" | "js" | "jsx" | "ts" | "tsx" | "py" | "rs" | "json" | "toml" | "md" | "sh" | "sql" | "yaml" | "yml"
+            ) {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_port_from_cmd(cmd: &str) -> u16 {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    for (i, t) in tokens.iter().enumerate() {
+        if (*t == "--port" || *t == "-p" || *t == "http.server") && i + 1 < tokens.len() {
+            if let Ok(p) = tokens[i + 1].trim_matches(|c: char| !c.is_ascii_digit()).parse::<u16>() {
+                if p >= 1024 {
+                    return p;
+                }
+            }
+        }
+    }
+    if cmd.contains("vite") {
+        5173
+    } else if cmd.contains("next") || cmd.contains("react") {
+        3000
+    } else if cmd.contains("uvicorn") || cmd.contains("fastapi") {
+        8000
+    } else {
+        8080
+    }
+}
+
+/// Universal 3-layer tool extractor for local & cloud models:
+/// 1) `<tool_call>{...}</tool_call>`
+/// 2) Fenced ```` ```tool / ```json ```` tool blocks
+/// 3) Direct execution fallback for small local models that print ```` ```bash ```` commands or named file blocks!
 fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
     let mut found = Vec::new();
+
+    // Layer 1: <tool_call>...</tool_call>
     let mut cursor = content;
     while let Some(s) = cursor.find("<tool_call>") {
         let after = &cursor[s + "<tool_call>".len()..];
@@ -1265,17 +1365,89 @@ fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
         };
         let block = after[..e].trim();
         if let Ok(v) = serde_json::from_str::<Value>(block) {
-            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
-                let args = v
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                found.push((name.to_string(), args));
-            }
+            parse_tool_json_value(&v, &mut found);
         }
         cursor = &after[e + "</tool_call>".len()..];
     }
-    found
+    if !found.is_empty() {
+        return found;
+    }
+
+    // Layer 2 & 3: Fenced markdown blocks (```tool, ```json, ```bash, or named files!)
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0usize;
+    let mut fallback_cmds: Vec<(String, Value)> = Vec::new();
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(fence_rest) = trimmed.strip_prefix("```") {
+            let header = fence_rest.trim();
+            let lang = header
+                .split(|c: char| c.is_whitespace() || c == ':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let prev_line = if i > 0 { lines[i - 1].trim() } else { "" };
+            let mut body_lines = Vec::new();
+            i += 1;
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                body_lines.push(lines[i]);
+                i += 1;
+            }
+            let body = body_lines.join("\n").trim().to_string();
+            if body.is_empty() {
+                i += 1;
+                continue;
+            }
+
+            if matches!(lang.as_str(), "tool" | "json" | "") && body.starts_with('{') || body.starts_with('[') {
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    parse_tool_json_value(&v, &mut found);
+                    i += 1;
+                    continue;
+                }
+            }
+
+            if matches!(lang.as_str(), "bash" | "sh" | "shell" | "zsh") {
+                // Skip obvious placeholder comments-only blocks
+                let clean_cmd: String = body
+                    .lines()
+                    .map(|l| l.trim().trim_start_matches("$ ").to_string())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                if !clean_cmd.is_empty() {
+                    let lo = clean_cmd.to_ascii_lowercase();
+                    let is_server = lo.contains("http.server")
+                        || lo.contains("npm run dev")
+                        || lo.contains("pnpm dev")
+                        || lo.contains("vite")
+                        || lo.contains("uvicorn ")
+                        || lo.contains("flask run");
+                    if is_server {
+                        let port = extract_port_from_cmd(&clean_cmd);
+                        fallback_cmds.push((
+                            "start_server".into(),
+                            json!({ "command": clean_cmd, "port": port }),
+                        ));
+                    } else {
+                        fallback_cmds.push(("run_command".into(), json!({ "command": clean_cmd })));
+                    }
+                }
+            } else if let Some(fname) = detect_filename_hint(header, prev_line) {
+                fallback_cmds.push((
+                    "write_file".into(),
+                    json!({ "path": fname, "content": body }),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if !found.is_empty() {
+        found
+    } else {
+        fallback_cmds
+    }
 }
 
 fn parse_provider(s: &str) -> ProviderKind {
@@ -1358,6 +1530,7 @@ fn run_ollama_agentic_loop(
 
     let mut all_tools_used: Vec<ToolExecution> = Vec::new();
     let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut native_tools_supported = enable_tools;
     let max_steps = if enable_tools { 8 } else { 1 };
     let mut final_reply = String::new();
 
@@ -1365,7 +1538,7 @@ fn run_ollama_agentic_loop(
         api_msgs.insert(0, json!({ "role": "system", "content": sys_prompt }));
     }
 
-    for _step in 0..max_steps {
+    for step in 0..max_steps {
         let compacted = compact_messages(&api_msgs, 6);
         let mut payload = json!({
             "model": model,
@@ -1373,40 +1546,44 @@ fn run_ollama_agentic_loop(
             "stream": false,
             "options": { "num_ctx": 8192 }
         });
-        if enable_tools {
+        if native_tools_supported {
             payload["tools"] = ollama_tools_schema();
         }
 
         let resp = match ollama_post_chat(&payload) {
             Ok(v) => v,
             Err(e) => {
+                log_error("ollama-agent", "OLLAMA_HTTP_ERR", &e, model);
                 final_reply = format!("Error contacting {model}: {e}");
                 break;
             }
         };
 
-        if let Some(err) = resp.get("error").and_then(|e| e.as_str()) {
-            if enable_tools && err.to_ascii_lowercase().contains("does not support tools") {
+        let resp = if let Some(err) = resp.get("error").and_then(|e| e.as_str()) {
+            if native_tools_supported && err.to_ascii_lowercase().contains("does not support tools") {
+                native_tools_supported = false;
                 let fallback_payload = json!({
                     "model": model,
-                    "messages": api_msgs,
+                    "messages": compact_messages(&api_msgs, 6),
                     "stream": false,
-                    "options": { "num_ctx": 4096 }
+                    "options": { "num_ctx": 8192 }
                 });
-                if let Ok(fb) = ollama_post_chat(&fallback_payload) {
-                    if let Some(txt) = fb
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                    {
-                        final_reply = txt.trim().to_string();
+                match ollama_post_chat(&fallback_payload) {
+                    Ok(fb) => fb,
+                    Err(e2) => {
+                        log_error("ollama-agent", "OLLAMA_FALLBACK_ERR", &e2, model);
+                        final_reply = format!("Ollama ({model}): {e2}");
                         break;
                     }
                 }
+            } else {
+                log_error("ollama-agent", "OLLAMA_API_ERR", err, model);
+                final_reply = format!("Ollama ({model}): {err}");
+                break;
             }
-            final_reply = format!("Ollama ({model}): {err}");
-            break;
-        }
+        } else {
+            resp
+        };
 
         let msg_obj = resp.get("message").cloned().unwrap_or_else(|| json!({}));
         let content_str = msg_obj
@@ -1440,18 +1617,27 @@ fn run_ollama_agentic_loop(
                     }
                 }
             }
-            if calls.is_empty() && content_str.contains("<tool_call>") {
+            if calls.is_empty() && !content_str.is_empty() {
                 calls = extract_inline_tool_calls(&content_str);
             }
         }
 
         if calls.is_empty() {
+            // If step 0 produced no tool calls at all in Agentic mode, give the model 1 sharp nudge if it looks like a build/code request
+            if enable_tools && step == 0 && all_tools_used.is_empty() && content_str.contains("```") {
+                api_msgs.push(msg_obj);
+                api_msgs.push(json!({
+                    "role": "user",
+                    "content": "Execute the files and commands now by calling write_file or run_command tools directly (or wrap commands in a ```bash block and files with their filename like ```html:index.html)."
+                }));
+                continue;
+            }
             final_reply = if !content_str.is_empty() {
                 content_str
             } else if !thinking_str.is_empty() {
                 thinking_str
             } else if !all_tools_used.is_empty() {
-                "Completed all requested actions.".into()
+                format!("Executed {} real action(s) in {}.", all_tools_used.len(), workspace)
             } else {
                 format!("No reply returned from {model}.")
             };
@@ -1470,6 +1656,9 @@ fn run_ollama_agentic_loop(
                 }
             } else {
                 let res = execute_agent_tool(workspace, staging, &tool_name, &tool_args);
+                if !res.ok {
+                    log_error("agent-tool", &res.tool, &res.output, &res.target);
+                }
                 append_harness_audit(workspace, staging, &res);
                 res
             };
@@ -1795,5 +1984,25 @@ mod tests {
         let out = compact_messages(&msgs, 4);
         assert_eq!(out.len(), 6); // sys + recap + 4 recent
         assert_eq!(out[0]["role"], "system");
+    }
+
+    #[test]
+    fn local_model_fenced_bash_and_named_files_execute_as_real_tools() {
+        let reply = "Here is your app:\n**index.html**\n```html\n<h1>Hello Vetra</h1>\n```\n```bash\npython3 -m http.server 8080\n```";
+        let calls = extract_inline_tool_calls(reply);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "write_file");
+        assert_eq!(calls[0].1["path"], "index.html");
+        assert_eq!(calls[1].0, "start_server");
+        assert_eq!(calls[1].1["port"], 8080);
+    }
+
+    #[test]
+    fn fenced_json_tool_blocks_parse_cleanly() {
+        let reply = "```tool\n{\"tool\": \"run_command\", \"args\": {\"command\": \"ls -la\"}}\n```";
+        let calls = extract_inline_tool_calls(reply);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "run_command");
+        assert_eq!(calls[0].1["command"], "ls -la");
     }
 }

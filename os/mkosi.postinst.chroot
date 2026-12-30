@@ -129,6 +129,7 @@ systemctl enable bluetooth.service || true
 systemctl enable power-profiles-daemon.service || true
 systemctl enable systemd-binfmt.service || true
 systemctl --global enable vetra-update-check.timer 2>/dev/null || true
+systemctl --global enable vetra-telemetry.timer 2>/dev/null || true
 
 # Rebuild initramfs so live-boot, amd64-microcode, NVMe, AMD GPU, NVIDIA, and MT7921 firmware are baked in
 update-initramfs -u -k all || true

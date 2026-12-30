@@ -249,6 +249,7 @@ run_full_update() {
     sudo cp -r "$OTA_REPO/os/mkosi.extra/etc/systemd/user/." /etc/systemd/user/ 2>/dev/null || true
     systemctl --user daemon-reload 2>/dev/null || true
     systemctl --user enable --now vetra-update-check.timer 2>/dev/null || true
+    systemctl --user enable --now vetra-telemetry.timer 2>/dev/null || true
   fi
   if [ -d "$OTA_REPO/os/mkosi.extra/etc/NetworkManager/conf.d" ]; then
     sudo mkdir -p /etc/NetworkManager/conf.d

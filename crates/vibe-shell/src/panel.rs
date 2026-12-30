@@ -32,6 +32,10 @@ use vibe_core::devtools::{
     base64_decode, base64_encode, decode_jwt, format_json, generate_uuid_v4, minify_json,
     unix_now_summary,
 };
+use vibe_core::diagnostics::{
+    clear_error_log, load_telemetry_config, read_recent_errors, save_telemetry_config,
+    send_diagnostics_report, ErrorEvent, TelemetryConfig,
+};
 use vibe_core::ports::{kill_port, open_url, scan_dev_ports, share_port_tunnel, ActivePort};
 use vibe_core::skills::{
     discover_skills, load_curated_manifest, load_state, save_state, SkillInfo, SkillRepoEntry,
@@ -443,6 +447,11 @@ enum Message {
     ToggleUpdaterSnapshot,
     ToggleUpdaterApt,
     ToggleUpdaterFlatpak,
+    // Error Diagnostics & Opt-In Telemetry
+    ToggleTelemetryAutoSend,
+    SendDiagnosticsNow,
+    DiagnosticsSent(Result<String, String>),
+    ClearDiagnosticsLog,
 }
 
 struct KodaPanel {
@@ -490,6 +499,9 @@ struct KodaPanel {
     update_status: UpdateStatus,
     update_checking: bool,
     update_progress: UpdateProgress,
+    telemetry_cfg: TelemetryConfig,
+    recent_errors: Vec<ErrorEvent>,
+    telemetry_sending: bool,
 }
 
 impl Application for KodaPanel {
@@ -648,6 +660,9 @@ impl Application for KodaPanel {
                 update_status: cached_update,
                 update_checking: auto_check_on_open,
                 update_progress: update_prog,
+                telemetry_cfg: load_telemetry_config(),
+                recent_errors: read_recent_errors(8),
+                telemetry_sending: false,
             },
             init_task,
         )
@@ -1240,6 +1255,35 @@ impl Application for KodaPanel {
             Message::ToggleUpdaterFlatpak => {
                 self.updater_cfg.include_flatpak = !self.updater_cfg.include_flatpak;
                 let _ = save_updater_config(&self.updater_cfg);
+            }
+            Message::ToggleTelemetryAutoSend => {
+                self.telemetry_cfg.auto_send = !self.telemetry_cfg.auto_send;
+                let _ = save_telemetry_config(&self.telemetry_cfg);
+                self.toast = if self.telemetry_cfg.auto_send {
+                    "Auto Error Telemetry ON (scrubbed reports -> Astra321/vetraos)".into()
+                } else {
+                    "Auto Error Telemetry OFF (local logs only)".into()
+                };
+            }
+            Message::SendDiagnosticsNow => {
+                if !self.telemetry_sending {
+                    self.telemetry_sending = true;
+                    self.toast = "Scrubbing secrets & sending diagnostics to Astra321/vetraos...".into();
+                    return spawn_bg(|| Message::DiagnosticsSent(send_diagnostics_report()));
+                }
+            }
+            Message::DiagnosticsSent(res) => {
+                self.telemetry_sending = false;
+                self.recent_errors = read_recent_errors(8);
+                self.toast = match res {
+                    Ok(msg) => msg,
+                    Err(e) => format!("Telemetry note: {e}"),
+                };
+            }
+            Message::ClearDiagnosticsLog => {
+                clear_error_log();
+                self.recent_errors.clear();
+                self.toast = "Cleared local error log.".into();
             }
             _ => {}
         }
@@ -2224,10 +2268,80 @@ impl KodaPanel {
             "Not installed"
         };
 
+        let mut err_list = column![].spacing(4);
+        if self.recent_errors.is_empty() {
+            err_list = err_list.push(
+                text("No errors caught yet — Jarvis, AI Harness & OS services look clean.")
+                    .size(10)
+                    .color(ACCENT_EMERALD),
+            );
+        } else {
+            for ev in self.recent_errors.iter().take(5) {
+                err_list = err_list.push(
+                    text(format!(
+                        "• [{}] {}: {}",
+                        ev.component,
+                        ev.code,
+                        shorten(&ev.message, 84)
+                    ))
+                    .size(10)
+                    .color(ACCENT_AMBER),
+                );
+            }
+        }
+
+        let telemetry_card = container(
+            column![
+                row![
+                    column![
+                        text(format!(
+                            "Error Logging & Developer Telemetry ({} caught)",
+                            self.recent_errors.len()
+                        ))
+                        .size(13),
+                        text("Auto-scrubs all API keys/paths and sends deduplicated crash & mic/AI logs to Astra321/vetraos Issues.")
+                            .size(10)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(
+                        text(if self.telemetry_cfg.auto_send {
+                            "Auto-Send: ON"
+                        } else {
+                            "Auto-Send: OFF"
+                        })
+                        .size(10)
+                    )
+                    .padding([5, 10])
+                    .style(|t, s| pill_button_style(t, s, self.telemetry_cfg.auto_send))
+                    .on_press(Message::ToggleTelemetryAutoSend),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                err_list,
+                row![
+                    button(text(if self.telemetry_sending { "Sending..." } else { "Send Diagnostics Now" }).size(10))
+                        .padding([6, 12])
+                        .style(|t, s| pill_button_style(t, s, !self.telemetry_sending))
+                        .on_press(Message::SendDiagnosticsNow),
+                    button(text("Clear Log").size(10))
+                        .padding([6, 10])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::ClearDiagnosticsLog),
+                ]
+                .spacing(6),
+            ]
+            .spacing(7),
+        )
+        .width(Length::Fill)
+        .padding(12)
+        .style(bento_card_style);
+
         column![
             container(
                 column![
-                    text("VetraOS 2.0 Obsidian — System Health").size(13),
+                    text("VetraOS 2.5 Obsidian — System Health").size(13),
                     text(format!(
                         "Memory: {:.1}/{:.1} GB · 8 GB zRAM + earlyoom Guard ACTIVE",
                         self.snapshot.used_ram_mb as f32 / 1024.0,
@@ -2247,6 +2361,7 @@ impl KodaPanel {
             .width(Length::Fill)
             .padding(12)
             .style(bento_card_style),
+            telemetry_card,
             container(
                 row![
                     column![

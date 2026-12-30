@@ -1,0 +1,9 @@
+[Unit]
+Description=VetraOS Opt-In Automatic Error Telemetry Reporter
+After=network-online.target graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vetra-report --auto
+Nice=19
+IOSchedulingClass=idle
