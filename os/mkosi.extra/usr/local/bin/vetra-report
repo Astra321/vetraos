@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
-# VetraOS Error Telemetry & Diagnostics Reporter (`vetra-report`)
-# Collects scrubbed errors from ~/.vibeos/logs/vetra-errors.jsonl + Ollama + PipeWire + Wayland shell logs
-# and sends deduplicated diagnostic issues directly to github.com/Astra321/vetraos (or custom webhook).
+# VetraOS Full-OS Error Telemetry, Crash Harvester & Log Ring (`vetra-report`)
+# Sweeps ALL VetraOS apps, panics, Jarvis mic/STT, AI Harness, Ollama, PipeWire,
+# Wayland shell logs, failed systemd units, and kernel/driver errors.
+# Keeps a persistent local history (~/.vibeos/logs/system-history.jsonl) and
+# automatically files scrubbed, deduplicated issues to github.com/Astra321/vetraos.
 set -uo pipefail
 
 MODE="${1:---summary}"
 VIBE_HOME="$HOME/.vibeos"
 LOG_DIR="$VIBE_HOME/logs"
 ERR_FILE="$LOG_DIR/vetra-errors.jsonl"
+HIST_FILE="$LOG_DIR/system-history.jsonl"
 SENT_FILE="$LOG_DIR/sent-fingerprints.txt"
 CFG_FILE="$VIBE_HOME/telemetry.json"
+LOCK_FILE="/tmp/vetra-report.lock"
 
 mkdir -p "$LOG_DIR"
-touch "$ERR_FILE" "$SENT_FILE"
+touch "$ERR_FILE" "$HIST_FILE" "$SENT_FILE"
 
-python3 - "$MODE" "$ERR_FILE" "$SENT_FILE" "$CFG_FILE" <<'PY'
-import hashlib, json, os, re, shutil, subprocess, sys, urllib.request
+exec 8>"$LOCK_FILE"
+if ! flock -n 8; then
+  exit 0
+fi
+
+python3 - "$MODE" "$ERR_FILE" "$HIST_FILE" "$SENT_FILE" "$CFG_FILE" <<'PY'
+import glob, hashlib, json, os, re, shutil, subprocess, sys, urllib.request
 from datetime import datetime
 from pathlib import Path
 
-mode, err_path, sent_path, cfg_path = sys.argv[1:5]
+mode, err_path, hist_path, sent_path, cfg_path = sys.argv[1:6]
 
 cfg = {
     "enabled": True,
@@ -51,12 +60,27 @@ def scrub(text: str) -> str:
     if not text:
         return ""
     text = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-]{8,}", "[REDACTED_SECRET]", text)
+    text = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]{12,}", r"\1[REDACTED_SECRET]", text)
     home = str(Path.home())
     if len(home) > 2:
         text = text.replace(home, "$HOME")
     return text
 
-# Harvest recent critical errors from Ollama / PipeWire / koda-bar / koda-panel logs into structured list
+def make_event(component: str, code: str, message: str, context: str = "") -> dict:
+    clean_m = scrub(message).strip()
+    clean_c = scrub(context).strip()
+    fp = hashlib.sha256(f"{component}:{code}:{clean_m[:90]}".encode()).hexdigest()[:16]
+    return {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "component": component,
+        "severity": "error",
+        "code": code,
+        "message": clean_m[:700],
+        "context": clean_c[:300],
+        "fingerprint": fp,
+    }
+
+# 1. Load all app-reported structured errors (~/.vibeos/logs/vetra-errors.jsonl)
 events = []
 for ln in Path(err_path).read_text(encoding="utf-8", errors="ignore").splitlines():
     ln = ln.strip()
@@ -67,58 +91,112 @@ for ln in Path(err_path).read_text(encoding="utf-8", errors="ignore").splitlines
     except Exception:
         pass
 
-# Also check Ollama systemd journal for recent crashes/OOMs
-ollama_err = run_out(["journalctl", "-u", "ollama", "-p", "err", "-n", "12", "--no-pager"])
-if ollama_err and "-- No entries --" not in ollama_err:
-    fp = hashlib.sha256(("ollama:" + ollama_err[:120]).encode()).hexdigest()[:16]
-    events.append({
-        "ts": datetime.now().isoformat(),
-        "component": "ollama-service",
-        "severity": "error",
-        "code": "OLLAMA_JOURNAL_ERR",
-        "message": scrub(ollama_err[-600:]),
-        "context": "systemd journal",
-        "fingerprint": fp,
-    })
+# 2. Sweep failed systemd units (system + user)
+for label, cmd in [
+    ("systemd-system", ["systemctl", "--failed", "--no-legend", "--no-pager"]),
+    ("systemd-user", ["systemctl", "--user", "--failed", "--no-legend", "--no-pager"]),
+]:
+    out = run_out(cmd)
+    if out and "0 loaded units" not in out:
+        for line in out.splitlines()[:6]:
+            if line.strip():
+                unit = line.split()[0].lstrip("●").strip()
+                events.append(make_event(label, f"UNIT_FAILED:{unit}", line.strip(), "systemctl --failed"))
+
+# 3. Sweep Ollama, PipeWire & WirePlumber error journals
+for comp, code, cmd in [
+    ("ollama-service", "OLLAMA_ERR", ["journalctl", "-u", "ollama", "-p", "err", "-n", "10", "--no-pager", "-q"]),
+    ("pipewire-audio", "AUDIO_ERR", ["journalctl", "--user", "-u", "pipewire", "-u", "wireplumber", "-p", "err", "-n", "10", "--no-pager", "-q"]),
+    ("kernel-driver", "KERNEL_ERR", ["journalctl", "-k", "-p", "err", "-n", "10", "--no-pager", "-q"]),
+]:
+    out = run_out(cmd)
+    if out and "-- No entries --" not in out:
+        lines = [l for l in out.splitlines() if l.strip()]
+        if lines:
+            events.append(make_event(comp, code, "\n".join(lines[-5:]), "journalctl"))
+
+# 4. Sweep Wayland shell & updater runtime logs (/tmp/koda-*.log, /tmp/vetra-*.log)
+err_pat = re.compile(r"(panicked at|fatal|traceback|segmentation fault|error:|failed to)", re.IGNORECASE)
+for log_p in ["/tmp/koda-bar.log", "/tmp/koda-panel.log", "/tmp/vetra-update.log", *glob.glob("/tmp/vetra-agent-srv-*.log")[:4]]:
+    p = Path(log_p)
+    if not p.exists():
+        continue
+    try:
+        tail = p.read_text(encoding="utf-8", errors="ignore").splitlines()[-40:]
+        hits = [ln for ln in tail if err_pat.search(ln)]
+        if hits:
+            events.append(make_event(p.stem, "RUNTIME_LOG_ERR", "\n".join(hits[-4:]), str(p)))
+    except Exception:
+        pass
+
+# Deduplicate events in-memory by fingerprint
+uniq_map = {}
+for e in events:
+    fp = e.get("fingerprint")
+    if fp:
+        uniq_map[fp] = e
+all_uniq = list(uniq_map.values())
+
+# 5. Collect full system health telemetry & append to persistent rolling history (~/.vibeos/logs/system-history.jsonl)
+os_ver = run_out(["cat", "/etc/vetraos-version"]) or "VetraOS 2.5"
+kernel = run_out(["uname", "-r"])
+gpu = run_out(["bash", "-c", "lspci | grep -iE 'vga|3d|display' | head -n 3"])
+mem_line = run_out(["bash", "-c", "free -h | awk '/Mem:/ {print $3 \"/\" $2}'"])
+disk_line = run_out(["bash", "-c", "df -h / | awk 'NR==2 {print $3 \"/\" $2 \" (\" $5 \")\"}'"])
+mic_src = run_out(["pactl", "list", "short", "sources"]) or run_out(["arecord", "-l"])
+ollama_models = run_out(["ollama", "list"])
+
+try:
+    hp = Path(hist_path)
+    if hp.exists() and hp.stat().st_size > 1024 * 1024:
+        hp.rename(hp.with_suffix(".jsonl.prev"))
+    with open(hp, "a", encoding="utf-8") as hf:
+        hf.write(json.dumps({
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "version": scrub(os_ver),
+            "ram": mem_line,
+            "disk": disk_line,
+            "unique_errors": len(all_uniq),
+            "components": sorted({e.get("component", "?") for e in all_uniq}),
+        }) + "\n")
+except Exception:
+    pass
 
 sent = set(Path(sent_path).read_text(encoding="utf-8", errors="ignore").splitlines())
-new_events = [e for e in events if e.get("fingerprint") and e["fingerprint"] not in sent]
+new_events = [e for e in all_uniq if e.get("fingerprint") not in sent]
 
 if mode == "--summary":
-    print(f"Total logged errors: {len(events)} | Unsent new errors: {len(new_events)}")
-    for e in events[-10:]:
-        print(f"  [{e.get('ts','')[:19]}] {e.get('component')} ({e.get('code')}): {e.get('message','')[:120]}")
+    print(f"VetraOS Diagnostics | Total unique errors: {len(all_uniq)} | Unsent new: {len(new_events)}")
+    for e in all_uniq[-12:]:
+        print(f"  [{e.get('ts','')[:19]}] {e.get('component')} ({e.get('code')}): {e.get('message','').splitlines()[0][:110]}")
     sys.exit(0)
 
 if not new_events and mode == "--auto":
     sys.exit(0)
 
-target_events = new_events[-20:] if new_events else events[-12:]
+target_events = new_events[-25:] if new_events else all_uniq[-15:]
 if not target_events:
-    print("No errors logged yet — system is clean!")
+    print("No errors logged across VetraOS — all components clean!")
     sys.exit(0)
 
-# Collect concise hardware & audio telemetry snapshot (100% scrubbed)
-os_ver = run_out(["cat", "/etc/vetraos-version"]) or "VetraOS 2.4"
-kernel = run_out(["uname", "-r"])
-gpu = run_out(["bash", "-c", "lspci | grep -iE 'vga|3d|display' | head -n 3"])
-mic_src = run_out(["pactl", "list", "short", "sources"]) or run_out(["arecord", "-l"])
-ollama_models = run_out(["ollama", "list"])
-
+comps = sorted({e.get("component", "system") for e in target_events})
 body_lines = [
-    "## Automated VetraOS Telemetry & Error Report",
+    "## Automated VetraOS Full-System Telemetry & Error Report",
     "",
     f"- **Version:** `{scrub(os_ver)}`",
     f"- **Kernel:** `{kernel}`",
+    f"- **RAM / Disk (`/`):** `{mem_line}` · `{disk_line}`",
     f"- **GPU:** `{scrub(gpu.replace(chr(10), ' | '))}`",
+    f"- **Affected Components:** `{', '.join(comps)}`",
     f"- **Timestamp:** `{datetime.now().isoformat(timespec='seconds')}`",
     "",
-    f"### Captured Errors ({len(target_events)})",
+    f"### Captured Errors ({len(target_events)} unique)",
 ]
 for e in target_events:
+    msg_clean = scrub(e.get("message", "")).replace("\n", "\n  > ")[:500]
     body_lines.append(
         f"- **`{e.get('component')}` · `{e.get('code')}`** (`{e.get('ts','')[:19]}`)\n"
-        f"  > {scrub(e.get('message',''))[:400]}"
+        f"  > {msg_clean}"
     )
     if e.get("context"):
         body_lines.append(f"  Context: `{scrub(e.get('context',''))[:220]}`")
@@ -137,9 +215,7 @@ body_lines += [
     "</details>",
 ]
 report_md = "\n".join(body_lines)
-top_comp = target_events[-1].get("component", "system")
-top_code = target_events[-1].get("code", "ERR")
-issue_title = f"[Telemetry] {top_comp}: {top_code} ({len(target_events)} event(s))"
+issue_title = f"[Telemetry] {', '.join(comps[:3])}: {len(target_events)} error(s) ({scrub(os_ver)[:24]})"
 
 sent_ok = False
 dest_msg = ""
@@ -152,16 +228,15 @@ if webhook:
         req = urllib.request.Request(webhook, data=payload, headers={"Content-Type": "application/json", "User-Agent": "VetraOS-Telemetry/2.5"}, method="POST")
         urllib.request.urlopen(req, timeout=10)
         sent_ok = True
-        dest_msg = "Sent to configured webhook."
+        dest_msg = "Sent full-OS diagnostics to webhook."
     except Exception as e:
         dest_msg = f"Webhook error: {e}"
 
-# 2. Direct GitHub Issue filing via authenticated `gh` CLI (zero extra servers needed!)
+# 2. Direct GitHub Issue filing via authenticated `gh` CLI
 repo = cfg.get("github_repo", "Astra321/vetraos")
 if shutil.which("gh"):
     chk = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
     if chk.returncode == 0:
-        # Ensure `auto-telemetry` label exists silently
         subprocess.run(
             ["gh", "label", "create", "auto-telemetry", "--repo", repo, "--color", "F5BD47", "--description", "Automated VetraOS error diagnostics"],
             stdout=subprocess.DEVNULL,
@@ -174,8 +249,7 @@ if shutil.which("gh"):
         )
         if res.returncode == 0:
             sent_ok = True
-            url = res.stdout.strip()
-            dest_msg = f"Filed telemetry issue: {url}"
+            dest_msg = f"Filed full-OS telemetry issue: {res.stdout.strip()}"
         else:
             dest_msg = (res.stderr or res.stdout).strip()
 
@@ -188,8 +262,7 @@ if sent_ok:
                 sent.add(fp)
     print(dest_msg)
 else:
-    # Always save a local ready-to-share bundle even if offline or gh not logged in!
     bundle = Path(err_path).parent / f"diagnostic-bundle-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
     bundle.write_text(report_md, encoding="utf-8")
-    print(f"Saved scrubbed report to {bundle} (run 'gh auth login' to auto-file directly to {repo}).")
+    print(f"Saved scrubbed full-OS report to {bundle} (sign in with 'gh auth login' to auto-file directly to {repo}).")
 PY

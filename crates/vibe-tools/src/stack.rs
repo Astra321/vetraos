@@ -42,8 +42,9 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    vibe_core::diagnostics::install_panic_hook("vibe-stack");
     let cli = Cli::parse();
-    match cli.command {
+    let res = match cli.command {
         Commands::Export { output, name } => {
             let skills = discover_skills();
             let enabled_skills: Vec<String> = skills
@@ -94,5 +95,9 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+    };
+    if let Err(ref e) = res {
+        vibe_core::diagnostics::log_error("vibe-stack", "cli_error", &format!("{e:#}"), None);
     }
+    res
 }

@@ -15,6 +15,7 @@ use theme::{
 };
 
 fn main() -> iced::Result {
+    vibe_core::diagnostics::install_panic_hook("vetra-install-gui");
     let settings = window::Settings {
         size: iced::Size::new(900.0, 610.0),
         min_size: Some(iced::Size::new(780.0, 520.0)),

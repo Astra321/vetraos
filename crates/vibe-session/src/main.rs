@@ -10,6 +10,7 @@ use vibe_core::vibe_home;
 /// Ensures XDG_RUNTIME_DIR + GPU/Wayland env are set, then starts `labwc -s /usr/local/bin/koda-desktop-start`
 /// (or `cosmic-comp`) so `WAYLAND_DISPLAY` and XWayland `DISPLAY` are exported to `vibe-shell` and all apps.
 fn main() -> Result<()> {
+    vibe_core::diagnostics::install_panic_hook("vibe-session");
     let started = Instant::now();
     println!("[vetra-session] Starting VetraOS 2.0 (Obsidian) Rust Wayland session...");
 

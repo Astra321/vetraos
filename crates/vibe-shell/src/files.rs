@@ -16,6 +16,7 @@ use theme::{
 use vibe_core::clipboard::copy_to_clipboard;
 
 fn main() -> iced::Result {
+    vibe_core::diagnostics::install_panic_hook("vetra-files");
     let start_dir = std::env::args()
         .nth(1)
         .map(PathBuf::from)

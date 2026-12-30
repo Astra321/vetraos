@@ -106,7 +106,7 @@ def count_flatpak():
 status = {
     "checked": True,
     "checked_at": now_str,
-    "current_version": "2.2 Obsidian",
+    "current_version": "2.5 Obsidian",
     "current_commit": cur_sha,
     "latest_commit": cur_sha,
     "latest_date": "",
@@ -394,6 +394,8 @@ PY
 if [ "$MODE" = "apply" ]; then
   run_full_update >"$LOG_FILE" 2>&1 || {
     write_progress 0 7 100 "Update finished with warnings — check log." 1 0
+    /usr/local/bin/vetra-log "ota-updater" "UPDATE_APPLY_FAIL" "vetra-update --apply exited non-zero" "$(tail -n 6 "$LOG_FILE" 2>/dev/null || true)" || true
+    /usr/local/bin/vetra-report --auto >/dev/null 2>&1 &
     exit 1
   }
 else

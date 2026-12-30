@@ -299,8 +299,9 @@ fn print_status() {
 }
 
 fn main() -> Result<()> {
+    vibe_core::diagnostics::install_panic_hook("vibe-exe");
     let cli = Cli::parse();
-    match cli.command {
+    let res = match cli.command {
         Commands::Run {
             exe,
             prefix,
@@ -314,5 +315,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Pin { exe, name } => pin_exe(&exe, name),
+    };
+    if let Err(ref e) = res {
+        vibe_core::diagnostics::log_error("vibe-exe", "cli_error", &format!("{e:#}"), None);
     }
+    res
 }

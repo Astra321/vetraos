@@ -29,6 +29,7 @@ use vibe_core::telemetry::{SystemSnapshot, TelemetryMonitor};
 use vibe_core::vibe_home;
 
 fn main() -> iced::Result {
+    vibe_core::diagnostics::install_panic_hook("vibe-shell");
     let settings = window::Settings {
         size: iced::Size::new(1380.0, 820.0),
         position: window::Position::Centered,

@@ -11,6 +11,7 @@ fi
 LOG="/var/log/vetra-hw-detect.log"
 mkdir -p /var/log /etc/systemd/system/ollama.service.d /etc/modprobe.d /etc/modules-load.d
 exec > >(tee -a "$LOG") 2>&1
+trap 'ec=$?; if [ "$ec" -ne 0 ] && command -v vetra-log >/dev/null 2>&1; then vetra-log vetra-hw-detect hw_detect_failed "vetra-hw-detect exited with code $ec" "$LOG"; fi' EXIT
 
 echo "═══════════════════════════════════════════════════════════════"
 echo "  VetraOS Universal Hardware & Driver Auto-Detector"

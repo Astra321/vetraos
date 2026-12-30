@@ -9,6 +9,7 @@ use vibe_core::vibe_home;
 /// Sets up Git identity, GitHub CLI auth, unified API keys (or Free Local Ollama mode),
 /// and syncs all Agent Skills across every installed IDE and CLI agent.
 fn main() -> Result<()> {
+    vibe_core::diagnostics::install_panic_hook("vibe-wizard");
     println!("╔══════════════════════════════════════════════════════════════╗");
     println!("║             Welcome to VibeOS · First-Boot Wizard            ║");
     println!("║       Ultra-lightweight Rust OS for Vibe Coders (v0.1)       ║");

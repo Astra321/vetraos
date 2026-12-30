@@ -5,12 +5,15 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::vibe_home;
 
 pub const DEFAULT_TELEMETRY_REPO: &str = "Astra321/vetraos";
 const MAX_LOG_BYTES: u64 = 512 * 1024;
+const AUTO_REPORT_COOLDOWN_SECS: u64 = 300; // debounce bursts to 1 push per 5 min
+const AUTO_REPORT_STAMP: &str = "/tmp/vetra-report.last";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryConfig {
@@ -124,13 +127,68 @@ pub fn compute_fingerprint(component: &str, code: &str, message: &str) -> String
     format!("{:016x}", h.finish())
 }
 
-/// Records a structured, secret-scrubbed error event into `~/.vibeos/logs/vetra-errors.jsonl`.
+/// Records a structured, secret-scrubbed error event into `~/.vibeos/logs/vetra-errors.jsonl`
+/// and triggers a debounced background telemetry report if auto-send is enabled.
 pub fn log_error(component: &str, code: &str, message: &str, context: &str) {
     log_event(component, "error", code, message, context);
+    trigger_auto_report_debounced();
 }
 
 pub fn log_warn(component: &str, code: &str, message: &str, context: &str) {
     log_event(component, "warn", code, message, context);
+}
+
+/// Installs a global panic hook for any VetraOS binary so uncaught crashes are logged
+/// with file:line + message and automatically reported on the next debounced sweep.
+pub fn install_panic_hook(component: &'static str) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".into()
+        };
+        log_event(component, "error", "RUST_PANIC", &payload, &loc);
+        trigger_auto_report_debounced();
+        prev(info);
+    }));
+}
+
+/// Fires `vetra-report --auto` in the background, rate-limited via `/tmp/vetra-report.last`.
+pub fn trigger_auto_report_debounced() {
+    let cfg = load_telemetry_config();
+    if !cfg.enabled || !cfg.auto_send {
+        return;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(raw) = fs::read_to_string(AUTO_REPORT_STAMP) {
+        if let Ok(last) = raw.trim().parse::<u64>() {
+            if now.saturating_sub(last) < AUTO_REPORT_COOLDOWN_SECS {
+                return;
+            }
+        }
+    }
+    let _ = fs::write(AUTO_REPORT_STAMP, now.to_string());
+    let bin = if PathBuf::from("/usr/local/bin/vetra-report").exists() {
+        "/usr/local/bin/vetra-report"
+    } else {
+        "vetra-report"
+    };
+    let _ = Command::new(bin)
+        .arg("--auto")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn log_event(component: &str, severity: &str, code: &str, message: &str, context: &str) {

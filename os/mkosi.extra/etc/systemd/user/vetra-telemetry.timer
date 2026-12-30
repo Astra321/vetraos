@@ -1,9 +1,9 @@
 [Unit]
-Description=Send scrubbed VetraOS error diagnostics automatically every 30 minutes
+Description=Sweep all VetraOS system logs & send scrubbed error diagnostics every 10 minutes
 
 [Timer]
-OnStartupSec=4min
-OnUnitActiveSec=30min
+OnStartupSec=2min
+OnUnitActiveSec=10min
 Persistent=true
 
 [Install]

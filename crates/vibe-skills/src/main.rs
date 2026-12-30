@@ -45,8 +45,9 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    vibe_core::diagnostics::install_panic_hook("vibe-skills");
     let cli = Cli::parse();
-    match cli.command {
+    let res = match cli.command {
         Commands::List { category } => cmd_list(category.as_deref()),
         Commands::Search { query } => cmd_search(&query),
         Commands::Enable { id } => cmd_toggle(&id, true),
@@ -54,7 +55,11 @@ fn main() -> Result<()> {
         Commands::Sync => cmd_sync(),
         Commands::PullCurated { dest } => cmd_pull_curated(dest),
         Commands::Stats => cmd_stats(),
+    };
+    if let Err(ref e) = res {
+        vibe_core::diagnostics::log_error("vibe-skills", "cli_error", &format!("{e:#}"), None);
     }
+    res
 }
 
 fn cmd_list(category_filter: Option<&str>) -> Result<()> {

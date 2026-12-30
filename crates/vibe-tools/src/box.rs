@@ -23,6 +23,7 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
+    vibe_core::diagnostics::install_panic_hook("vibe-box");
     let cli = Cli::parse();
     let workdir = cli
         .dir

@@ -63,6 +63,7 @@ const WIN_LIST_FILE: &str = "/tmp/koda-windows.json";
 /// KodaOS 2.0 Obsidian — Native Wayland wlr-layer-shell floating popovers, Unified Settings GUI,
 /// Snip+OCR overlay, cursor-anchored right-click menus, and Hardware OSD HUD.
 fn main() -> Result<(), iced_layershell::Error> {
+    vibe_core::diagnostics::install_panic_hook("koda-panel");
     let mode_arg = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "start".to_string());

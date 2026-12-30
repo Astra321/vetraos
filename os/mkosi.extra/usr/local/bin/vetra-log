@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# VetraOS Global Error Logger CLI — usable from any shell script or desktop app
+# Usage: vetra-log <component> <code_name> "<message>" [context]
+set -uo pipefail
+
+COMP="${1:-system}"
+CODE="${2:-SCRIPT_ERR}"
+MSG="${3:-Unknown error}"
+CTX="${4:-}"
+
+python3 - "$COMP" "$CODE" "$MSG" "$CTX" <<'PY' 2>/dev/null || true
+import hashlib, json, re, sys
+from datetime import datetime
+from pathlib import Path
+
+comp, code, msg, ctx = sys.argv[1:5]
+def scrub(t):
+    t = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-]{8,}", "[REDACTED_SECRET]", t)
+    h = str(Path.home())
+    return t.replace(h, "$HOME") if len(h) > 2 else t
+
+msg, ctx = scrub(msg), scrub(ctx)
+fp = hashlib.sha256(f"{comp}:{code}:{msg[:80]}".encode()).hexdigest()[:16]
+log_file = Path.home() / ".vibeos" / "logs" / "vetra-errors.jsonl"
+log_file.parent.mkdir(parents=True, exist_ok=True)
+with open(log_file, "a", encoding="utf-8") as f:
+    f.write(json.dumps({
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "component": comp,
+        "severity": "error",
+        "code": code,
+        "message": msg,
+        "context": ctx,
+        "fingerprint": fp,
+    }) + "\n")
+PY
+
+# Trigger debounced background auto-report (at most once every 5 minutes)
+STAMP="/tmp/vetra-report.last"
+NOW="$(date +%s 2>/dev/null || echo 0)"
+LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
+if [ $((NOW - LAST)) -ge 300 ] && command -v vetra-report >/dev/null 2>&1; then
+  printf '%s' "$NOW" > "$STAMP" 2>/dev/null || true
+  nohup vetra-report --auto >/dev/null 2>&1 &
+fi

@@ -63,6 +63,16 @@ def log_vetra_error(component: str, code: str, message: str, context: str = "") 
         pass
 
 
+def _jarvis_excepthook(exc_type, exc_value, exc_tb) -> None:
+    import traceback
+    tb_txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))[-800:]
+    log_vetra_error("jarvis-engine", exc_type.__name__, str(exc_value), tb_txt)
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _jarvis_excepthook
+
+
 def publish_live_state(mode: str, level: float = 0.0, **extra) -> None:
     """Publishes real-time mic amplitude & AI status for the 60 FPS Rust Jarvis Arc-Reactor HUD."""
     try:

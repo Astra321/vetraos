@@ -6,6 +6,7 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+use crate::diagnostics::log_error;
 use crate::vibe_home;
 
 /// Declarative composable plugin tool loaded from `~/.vibeos/harness-plugins/*.json`
@@ -571,6 +572,12 @@ pub fn call_harness_resilient(
                     return Ok(ans);
                 }
             }
+            log_error(
+                "ai-harness",
+                "PROVIDER_FAIL",
+                &first_err,
+                &format!("{}:{}", primary.short(), primary_model),
+            );
             Err(first_err)
         }
     }

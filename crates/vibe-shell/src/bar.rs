@@ -41,6 +41,7 @@ const WIN_LIST_FILE: &str = "/tmp/koda-windows.json";
 /// - Live Battery %, Focus Mode countdown, Snip & OCR trigger, Port Radar, AI Radar, Control Center
 /// - Zero blocking I/O on the UI thread
 fn main() -> Result<(), iced_layershell::Error> {
+    vibe_core::diagnostics::install_panic_hook("koda-bar");
     KodaBar::run(Settings {
         layer_settings: LayerShellSettings {
             size: Some((0, 50)),

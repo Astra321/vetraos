@@ -27,6 +27,7 @@ use vibe_core::memory::{
 };
 
 fn main() -> iced::Result {
+    vibe_core::diagnostics::install_panic_hook("vetra-jarvis-hud");
     let hands_free = std::env::args().any(|a| a == "--hands-free");
     let settings = window::Settings {
         size: iced::Size::new(470.0, 620.0),

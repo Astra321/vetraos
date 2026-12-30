@@ -3,6 +3,7 @@
 # Supports both --auto (from VetraOS Setup GUI) and interactive CLI mode!
 # NEVER formats Windows NTFS partitions or \EFI\Microsoft\.
 set -euo pipefail
+trap 'ec=$?; if [ "$ec" -ne 0 ] && command -v vetra-log >/dev/null 2>&1; then vetra-log koda-installer installer_failed "koda-installer exited with code $ec (root=${ROOT_PART:-none}, efi=${EFI_PART:-none})" "fs=${TARGET_FS:-btrfs}"; fi' EXIT
 
 if [ "$(id -u)" -ne 0 ]; then
   exec sudo "$0" "$@"
@@ -167,6 +168,10 @@ mount -t sysfs sys "${MNT}/sys"
 mount -t efivarfs efivarfs "${MNT}/sys/firmware/efi/efivars" 2>/dev/null || true
 
 cleanup() {
+  local ec=$?
+  if [ "$ec" -ne 0 ] && command -v vetra-log >/dev/null 2>&1; then
+    vetra-log koda-installer installer_failed "koda-installer exited with code $ec (root=${ROOT_PART:-none}, efi=${EFI_PART:-none})" "fs=${TARGET_FS:-btrfs}" || true
+  fi
   umount -l "${MNT}/sys/firmware/efi/efivars" 2>/dev/null || true
   umount -l "${MNT}/dev/pts" "${MNT}/dev" "${MNT}/proc" "${MNT}/sys" 2>/dev/null || true
   umount -R "$MNT" 2>/dev/null || true

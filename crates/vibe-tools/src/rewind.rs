@@ -65,12 +65,17 @@ fn save_index(entries: &[RewindEntry]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    vibe_core::diagnostics::install_panic_hook("koda-rewind");
     let cli = Cli::parse();
-    match cli.command {
+    let res = match cli.command {
         Commands::Snap { dir, note } => cmd_snap(dir, &note),
         Commands::List => cmd_list(),
         Commands::Restore { id } => cmd_restore(&id),
+    };
+    if let Err(ref e) = res {
+        vibe_core::diagnostics::log_error("koda-rewind", "cli_error", &format!("{e:#}"), None);
     }
+    res
 }
 
 fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {

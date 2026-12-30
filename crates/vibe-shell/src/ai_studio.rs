@@ -37,6 +37,7 @@ use vibe_core::memory::{
 };
 
 fn main() -> iced::Result {
+    vibe_core::diagnostics::install_panic_hook("vetra-ai-studio");
     let settings = window::Settings {
         size: iced::Size::new(1180.0, 740.0),
         min_size: Some(iced::Size::new(880.0, 560.0)),

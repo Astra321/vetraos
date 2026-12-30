@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use crate::diagnostics::log_error;
 use crate::vibe_home;
 
 pub const GITHUB_REPO: &str = "Astra321/vetraos";
@@ -262,14 +263,18 @@ pub fn check_for_updates() -> UpdateStatus {
         }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            status.error = Some(if err.is_empty() {
+            let msg = if err.is_empty() {
                 "Offline or GitHub rate-limited — check Wi-Fi connection.".into()
             } else {
                 err
-            });
+            };
+            log_error("ota-updater", "CHECK_FAILED", &msg, GITHUB_REPO);
+            status.error = Some(msg);
         }
         Err(e) => {
-            status.error = Some(format!("curl unavailable: {e}"));
+            let msg = format!("curl unavailable: {e}");
+            log_error("ota-updater", "CURL_MISSING", &msg, GITHUB_REPO);
+            status.error = Some(msg);
         }
     }
 
