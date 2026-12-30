@@ -97,7 +97,7 @@ fn main() -> Result<()> {
         }
     };
     if let Err(ref e) = res {
-        vibe_core::diagnostics::log_error("vibe-stack", "cli_error", &format!("{e:#}"), None);
+        vibe_core::diagnostics::log_error("vibe-stack", "cli_error", &format!("{e:#}"), "");
     }
     res
 }

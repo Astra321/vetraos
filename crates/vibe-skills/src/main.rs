@@ -57,7 +57,7 @@ fn main() -> Result<()> {
         Commands::Stats => cmd_stats(),
     };
     if let Err(ref e) = res {
-        vibe_core::diagnostics::log_error("vibe-skills", "cli_error", &format!("{e:#}"), None);
+        vibe_core::diagnostics::log_error("vibe-skills", "cli_error", &format!("{e:#}"), "");
     }
     res
 }

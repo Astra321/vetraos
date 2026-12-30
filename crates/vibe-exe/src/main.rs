@@ -317,7 +317,7 @@ fn main() -> Result<()> {
         Commands::Pin { exe, name } => pin_exe(&exe, name),
     };
     if let Err(ref e) = res {
-        vibe_core::diagnostics::log_error("vibe-exe", "cli_error", &format!("{e:#}"), None);
+        vibe_core::diagnostics::log_error("vibe-exe", "cli_error", &format!("{e:#}"), "");
     }
     res
 }

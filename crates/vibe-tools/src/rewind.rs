@@ -73,7 +73,7 @@ fn main() -> Result<()> {
         Commands::Restore { id } => cmd_restore(&id),
     };
     if let Err(ref e) = res {
-        vibe_core::diagnostics::log_error("koda-rewind", "cli_error", &format!("{e:#}"), None);
+        vibe_core::diagnostics::log_error("koda-rewind", "cli_error", &format!("{e:#}"), "");
     }
     res
 }
