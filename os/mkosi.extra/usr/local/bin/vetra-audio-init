@@ -17,10 +17,25 @@ for card in /proc/asound/card[0-9]*; do
       amixer -c "$cnum" sset "$ctrl" 85% unmute >/dev/null 2>&1 || true
     fi
   done
-  for mic in Capture Mic "Internal Mic" "Digital" "Headset Mic"; do
-    amixer -c "$cnum" sset "$mic" 85% cap unmute >/dev/null 2>&1 || true
+  for mic in Capture Mic "Internal Mic" Digital DMIC "Headset Mic" ADC; do
+    amixer -c "$cnum" sset "$mic" 90% cap unmute >/dev/null 2>&1 || true
+  done
+  for boost in "Internal Mic Boost" "Mic Boost" "Headset Mic Boost" "DMIC Boost"; do
+    amixer -c "$cnum" sset "$boost" 66% >/dev/null 2>&1 || true
+  done
+  for src_ctrl in "Input Source" "Capture Source"; do
+    amixer -c "$cnum" sset "$src_ctrl" "Internal Mic" >/dev/null 2>&1 || true
   done
 done
+
+# 1b. Ensure PipeWire analog sound cards use a Duplex (+input:) profile so microphone sources exist!
+if command -v pactl >/dev/null 2>&1; then
+  for card in $(pactl list short cards 2>/dev/null | awk '{print $2}' || true); do
+    if echo "$card" | grep -qiE 'pci.*analog|pci.*00\.6|alc|hda|acp'; then
+      pactl set-card-profile "$card" output:analog-stereo+input:analog-stereo 2>/dev/null || true
+    fi
+  done
+fi
 
 # 2. Wait for PipeWire + WirePlumber to expose a real (non-auto_null) audio sink (up to 8s)
 READY=0

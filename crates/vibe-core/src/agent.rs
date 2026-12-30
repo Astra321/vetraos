@@ -228,10 +228,22 @@ pub fn stop_agent_server(port: u16) -> String {
     }
 }
 
+fn ollama_socket_addr() -> SocketAddr {
+    if let Ok(raw) = std::env::var("VETRA_OLLAMA_ADDR") {
+        if let Ok(addr) = raw.trim().parse::<SocketAddr>() {
+            return addr;
+        }
+    }
+    "127.0.0.1:11434".parse().unwrap()
+}
+
 fn ensure_ollama_ready() -> bool {
-    let addr: SocketAddr = "127.0.0.1:11434".parse().unwrap();
+    let addr = ollama_socket_addr();
     if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
         return true;
+    }
+    if addr.port() != 11434 {
+        return false;
     }
     let _ = Command::new("systemctl").args(["start", "ollama"]).status();
     if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
@@ -258,15 +270,15 @@ fn ensure_ollama_ready() -> bool {
 }
 
 fn ollama_post_chat(payload: &Value) -> Result<Value, String> {
-    let addr: SocketAddr = "127.0.0.1:11434".parse().unwrap();
+    let addr = ollama_socket_addr();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .map_err(|_| "Could not connect to Ollama on 127.0.0.1:11434".to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+        .map_err(|_| format!("Could not connect to Ollama on {addr}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let body = payload.to_string();
     let req = format!(
-        "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /api/chat HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -288,6 +300,150 @@ fn ollama_post_chat(payload: &Value) -> Result<Value, String> {
     }
     serde_json::from_str::<Value>(&decoded[start..=end])
         .map_err(|e| format!("JSON parse error: {e}"))
+}
+
+/// Real HTTP probe against a localhost port — verifies status code and non-empty body
+/// so Agentic mode NEVER opens Chromium on a dead port or an empty directory listing!
+fn probe_http_local(port: u16, path: &str) -> Result<(u16, String), String> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}")
+        .parse()
+        .map_err(|_| format!("Invalid port {port}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(450))
+        .map_err(|e| format!("Connection refused on 127.0.0.1:{port} ({e})"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("HTTP probe write error: {e}"))?;
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    if raw.is_empty() {
+        return Err(format!("Server on :{port} closed connection with empty response"));
+    }
+    let head = String::from_utf8_lossy(&raw[..raw.len().min(256)]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = crate::ai_monitor::decode_http_bytes(&raw).unwrap_or_default();
+    if status == 0 {
+        return Err(format!("Non-HTTP response on :{port}"));
+    }
+    Ok((status, body))
+}
+
+fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
+fn arg_port(args: &Value, cmd: &str) -> u64 {
+    if let Some(p) = args.get("port").and_then(|v| v.as_u64()) {
+        return p;
+    }
+    if let Some(s) = args.get("port").and_then(|v| v.as_str()) {
+        if let Ok(p) = s.trim().parse::<u64>() {
+            return p;
+        }
+    }
+    extract_port_from_cmd(cmd) as u64
+}
+
+fn parse_localhost_port(url: &str) -> Option<u16> {
+    let low = url.trim().to_ascii_lowercase();
+    let rest = low
+        .strip_prefix("http://localhost:")
+        .or_else(|| low.strip_prefix("http://127.0.0.1:"))
+        .or_else(|| low.strip_prefix("https://localhost:"))
+        .or_else(|| low.strip_prefix("https://127.0.0.1:"))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u16>().ok()
+}
+
+fn has_app_files_in_dir(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file() {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                ext.as_str(),
+                "html" | "htm" | "js" | "jsx" | "ts" | "tsx" | "py" | "json" | "css" | "php"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Finds the best directory to serve: prefers `workspace` if it directly has `index.html`/`package.json`,
+/// otherwise checks 1-level subfolders (e.g. `workspace/portfolio/index.html`) picking the most recently modified!
+fn find_best_serve_dir(workspace: &str) -> Option<PathBuf> {
+    let ws = PathBuf::from(workspace);
+    if ws.join("index.html").is_file() || ws.join("package.json").is_file() {
+        return Some(ws);
+    }
+    let mut best_sub: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(&ws) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "node_modules" || name == "target" {
+                    continue;
+                }
+                let idx = p.join("index.html");
+                let pkg = p.join("package.json");
+                let marker = if idx.is_file() {
+                    Some(idx)
+                } else if pkg.is_file() {
+                    Some(pkg)
+                } else {
+                    None
+                };
+                if let Some(m) = marker {
+                    let mtime = fs::metadata(&m)
+                        .and_then(|md| md.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    if best_sub.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                        best_sub = Some((mtime, p));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, sub)) = best_sub {
+        return Some(sub);
+    }
+    if has_app_files_in_dir(&ws) {
+        return Some(ws);
+    }
+    None
+}
+
+fn pick_free_local_port(start: u16) -> u16 {
+    for p in start..(start.saturating_add(40)) {
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
+    start
 }
 
 fn resolve_workspace_path(workspace: &str, raw_path: &str) -> Result<PathBuf, String> {
@@ -544,7 +700,15 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
         }
         "read_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let rel = arg_str(args, &["path", "file", "filename", "file_path", "filepath"]);
+            if rel.is_empty() {
+                return ToolExecution {
+                    tool: "read_file".into(),
+                    target: "".into(),
+                    ok: false,
+                    output: "Missing 'path' argument for read_file.".into(),
+                };
+            }
             match resolve_workspace_path(workspace, rel) {
                 Ok(p) => match fs::read_to_string(&p) {
                     Ok(content) => ToolExecution {
@@ -569,8 +733,24 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
         }
         "write_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let rel = arg_str(args, &["path", "file", "filename", "file_path", "filepath"]);
+            let content = arg_str(args, &["content", "code", "text", "body", "data"]);
+            if rel.trim().is_empty() {
+                return ToolExecution {
+                    tool: "write_file".into(),
+                    target: "".into(),
+                    ok: false,
+                    output: "write_file requires a non-empty 'path' (e.g. 'index.html' or 'portfolio/index.html').".into(),
+                };
+            }
+            if content.trim().is_empty() {
+                return ToolExecution {
+                    tool: "write_file".into(),
+                    target: rel.into(),
+                    ok: false,
+                    output: format!("Refused to write empty file '{rel}'. Provide the COMPLETE working code in 'content'."),
+                };
+            }
             match resolve_write_target(workspace, rel, staging) {
                 Ok(p) => {
                     if let Some(parent) = p.parent() {
@@ -605,15 +785,15 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
         }
         "edit_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let find = args.get("find").and_then(|v| v.as_str()).unwrap_or("");
-            let replace = args.get("replace").and_then(|v| v.as_str()).unwrap_or("");
-            if find.is_empty() {
+            let rel = arg_str(args, &["path", "file", "filename", "file_path"]);
+            let find = arg_str(args, &["find", "old_text", "old_string", "search"]);
+            let replace = arg_str(args, &["replace", "new_text", "new_string"]);
+            if rel.is_empty() || find.is_empty() {
                 return ToolExecution {
                     tool: "edit_file".into(),
                     target: rel.into(),
                     ok: false,
-                    output: "Refused edit_file: 'find' snippet cannot be empty.".into(),
+                    output: "Refused edit_file: 'path' and 'find' cannot be empty.".into(),
                 };
             }
             match resolve_workspace_path(workspace, rel) {
@@ -715,7 +895,7 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
         }
         "run_command" => {
-            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let cmd = arg_str(args, &["command", "cmd", "script"]);
             if cmd.trim().is_empty() {
                 return ToolExecution {
                     tool: "run_command".into(),
@@ -772,8 +952,8 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
         }
         "start_server" => {
-            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let raw_port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(8080);
+            let raw_cmd = arg_str(args, &["command", "cmd", "script"]);
+            let raw_port = arg_port(args, raw_cmd);
             if !(1024..=65535).contains(&raw_port) {
                 return ToolExecution {
                     tool: "start_server".into(),
@@ -783,15 +963,34 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
                 };
             }
             let port = raw_port as u16;
-            if cmd.trim().is_empty() || is_dangerous_command(cmd) {
+            let cmd = if raw_cmd.trim().is_empty() {
+                format!("python3 -m http.server {port}")
+            } else {
+                raw_cmd.to_string()
+            };
+            if is_dangerous_command(&cmd) {
                 return ToolExecution {
                     tool: "start_server".into(),
                     target: format!(":{port}"),
                     ok: false,
-                    output: "Invalid or blocked server command.".into(),
+                    output: "Blocked server command.".into(),
                 };
             }
             let _ = fs::create_dir_all(workspace);
+
+            // PRE-FLIGHT GATE 1: Verify real application files exist before starting a web server!
+            let Some(serve_dir) = find_best_serve_dir(workspace) else {
+                return ToolExecution {
+                    tool: "start_server".into(),
+                    target: format!(":{port}"),
+                    ok: false,
+                    output: format!(
+                        "BLOCKED: No application files (index.html, package.json, app.py, etc.) exist in {} yet! Call write_file FIRST to build the complete app, THEN call start_server.",
+                        workspace
+                    ),
+                };
+            };
+
             let log_path = format!("/tmp/vetra-agent-srv-{port}.log");
             let log_file = fs::OpenOptions::new()
                 .create(true)
@@ -803,8 +1002,8 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
 
             let mut proc_cmd = Command::new("setsid");
             proc_cmd
-                .args(["bash", "-c", cmd])
-                .current_dir(workspace)
+                .args(["bash", "-c", &cmd])
+                .current_dir(&serve_dir)
                 .stdin(Stdio::null());
             if let Some(f) = log_file {
                 proc_cmd.stdout(Stdio::from(f));
@@ -824,36 +1023,102 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
                         let _ = child.wait();
                     });
                     let url = format!("http://localhost:{port}");
-                    // Wait briefly for server port to open
+                    // PRE-FLIGHT GATE 2: Wait up to 6s for TCP port to actually bind
                     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-                    let mut ready = false;
-                    for _ in 0..10 {
+                    let mut tcp_ready = false;
+                    for _ in 0..20 {
                         std::thread::sleep(Duration::from_millis(300));
                         if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-                            ready = true;
+                            tcp_ready = true;
+                            break;
+                        }
+                        if !is_pid_alive(pid) {
                             break;
                         }
                     }
-                    let mut list = list_running_servers();
-                    list.retain(|s| s.port != port);
-                    list.push(RunningServer {
-                        port,
-                        pid,
-                        command: cmd.into(),
-                        workspace: workspace.into(),
-                        url: url.clone(),
-                        log_path: log_path.clone(),
-                    });
-                    save_running_servers(&list);
-                    ToolExecution {
-                        tool: "start_server".into(),
-                        target: format!("{url} (PID {pid})"),
-                        ok: true,
-                        output: if ready {
-                            format!("Server is LIVE at {url} (PID {pid}, log: {log_path})")
-                        } else {
-                            format!("Server started in background (PID {pid}) targeting {url} — check {log_path} if still warming up.")
-                        },
+
+                    if !tcp_ready {
+                        let _ = Command::new("kill")
+                            .args(["-TERM", "--", &format!("-{pid}")])
+                            .status();
+                        let log_tail = fs::read_to_string(&log_path)
+                            .unwrap_or_default()
+                            .lines()
+                            .rev()
+                            .take(12)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return ToolExecution {
+                            tool: "start_server".into(),
+                            target: format!(":{port}"),
+                            ok: false,
+                            output: format!(
+                                "Server failed to bind port :{port} (in {}). Log:\n{}",
+                                serve_dir.display(),
+                                if log_tail.trim().is_empty() {
+                                    "(no output — check command syntax or missing dependencies)"
+                                } else {
+                                    log_tail.trim()
+                                }
+                            ),
+                        };
+                    }
+
+                    // PRE-FLIGHT GATE 3: Probe HTTP GET / and refuse empty Python directory listings!
+                    match probe_http_local(port, "/") {
+                        Ok((status, body)) => {
+                            let is_empty_dir_listing = body.contains("<title>Directory listing for /</title>")
+                                && !serve_dir.join("index.html").is_file();
+                            if is_empty_dir_listing {
+                                let _ = Command::new("kill")
+                                    .args(["-TERM", "--", &format!("-{pid}")])
+                                    .status();
+                                return ToolExecution {
+                                    tool: "start_server".into(),
+                                    target: format!(":{port}"),
+                                    ok: false,
+                                    output: format!(
+                                        "BLOCKED: Server on :{port} only returned a directory listing (no index.html in {}). Call write_file to create index.html first!",
+                                        serve_dir.display()
+                                    ),
+                                };
+                            }
+                            let mut list = list_running_servers();
+                            list.retain(|s| s.port != port);
+                            list.push(RunningServer {
+                                port,
+                                pid,
+                                command: cmd.clone(),
+                                workspace: serve_dir.to_string_lossy().to_string(),
+                                url: url.clone(),
+                                log_path: log_path.clone(),
+                            });
+                            save_running_servers(&list);
+                            ToolExecution {
+                                tool: "start_server".into(),
+                                target: format!("{url} (PID {pid})"),
+                                ok: true,
+                                output: format!(
+                                    "VERIFIED LIVE (HTTP {status}, {} bytes) at {url} serving {} (PID {pid})",
+                                    body.len(),
+                                    serve_dir.display()
+                                ),
+                            }
+                        }
+                        Err(e) => {
+                            let _ = Command::new("kill")
+                                .args(["-TERM", "--", &format!("-{pid}")])
+                                .status();
+                            ToolExecution {
+                                tool: "start_server".into(),
+                                target: format!(":{port}"),
+                                ok: false,
+                                output: format!("Server bound :{port} but HTTP GET / failed: {e}"),
+                            }
+                        }
                     }
                 }
                 Err(e) => ToolExecution {
@@ -865,7 +1130,7 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
         }
         "stop_server" => {
-            let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(8080) as u16;
+            let port = arg_port(args, "") as u16;
             let msg = stop_agent_server(port);
             ToolExecution {
                 tool: "stop_server".into(),
@@ -875,25 +1140,88 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
             }
         }
         "open_url" => {
-            let url = args
-                .get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("http://localhost:8080");
-            let ok = Command::new("chromium")
+            let url = arg_str(args, &["url", "href", "link"]);
+            if url.trim().is_empty() {
+                return ToolExecution {
+                    tool: "open_url".into(),
+                    target: "".into(),
+                    ok: false,
+                    output: "Missing 'url' argument. Start a server first and pass its verified URL (e.g. http://localhost:8080).".into(),
+                };
+            }
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return ToolExecution {
+                    tool: "open_url".into(),
+                    target: url.into(),
+                    ok: false,
+                    output: "Only http:// and https:// URLs are allowed.".into(),
+                };
+            }
+            // HARD GATE: NEVER open Chromium on a dead localhost port or empty directory listing!
+            if let Some(port) = parse_localhost_port(url) {
+                match probe_http_local(port, "/") {
+                    Ok((status, body)) if status < 500 && !body.contains("<title>Directory listing for /</title>") => {}
+                    Ok((status, body)) if body.contains("<title>Directory listing for /</title>") => {
+                        return ToolExecution {
+                            tool: "open_url".into(),
+                            target: url.into(),
+                            ok: false,
+                            output: format!(
+                                "BLOCKED: Refused to open browser on {url} because port :{port} is only serving an empty directory listing (HTTP {status}). Write index.html with write_file first!"
+                            ),
+                        };
+                    }
+                    Ok((status, _)) => {
+                        return ToolExecution {
+                            tool: "open_url".into(),
+                            target: url.into(),
+                            ok: false,
+                            output: format!(
+                                "BLOCKED: Refused to open browser on {url} because server returned HTTP {status}. Fix the server error first."
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        return ToolExecution {
+                            tool: "open_url".into(),
+                            target: url.into(),
+                            ok: false,
+                            output: format!(
+                                "BLOCKED: Refused to open browser on {url} because NOTHING is listening on port :{port} ({e}). First write the app files with write_file, then start the server with start_server, THEN call open_url."
+                            ),
+                        };
+                    }
+                }
+            }
+            if std::env::var("VETRA_NO_BROWSER").ok().as_deref() == Some("1") {
+                return ToolExecution {
+                    tool: "open_url".into(),
+                    target: url.into(),
+                    ok: true,
+                    output: format!("Verified live URL {url} (headless test mode)"),
+                };
+            }
+            let ok = match Command::new("chromium")
                 .args(["--ozone-platform-hint=auto", url])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .is_ok();
+            {
+                Ok(mut child) => {
+                    std::thread::spawn(move || { let _ = child.wait(); });
+                    true
+                }
+                Err(_) => false,
+            };
             ToolExecution {
                 tool: "open_url".into(),
                 target: url.into(),
                 ok,
                 output: if ok {
-                    format!("Opened {url} in Chromium")
+                    format!("Verified live & opened {url} in Chromium")
                 } else {
-                    format!("Failed to open {url}")
+                    format!("Server is live at {url}, but could not launch Chromium")
                 },
             }
         }
@@ -1103,45 +1431,20 @@ fn execute_agent_tool(workspace: &str, staging: bool, name: &str, args: &Value) 
     }
 }
 
+/// Lean, high-signal 7-tool coding schema for local Ollama models (avoids 13-tool schema bloat
+/// that confuses 2B/3B models into calling `open_url` before writing code!).
 fn ollama_tools_schema() -> Value {
     json!([
         {
             "type": "function",
             "function": {
-                "name": "list_files",
-                "description": "List files and folders inside the workspace or a subdirectory.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Relative or absolute directory path (default '.')" }
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": "Read the contents of a file inside the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Path to file" }
-                    },
-                    "required": ["path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
                 "name": "write_file",
-                "description": "Create or overwrite a file with the given content (auto-creates parent folders).",
+                "description": "Create or overwrite a file with COMPLETE working code (auto-creates parent folders). ALWAYS call this FIRST before start_server or open_url.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Relative or absolute file path" },
-                        "content": { "type": "string", "description": "Full file content to write" }
+                        "path": { "type": "string", "description": "Relative file path inside workspace (e.g. 'portfolio/index.html' or 'index.html')" },
+                        "content": { "type": "string", "description": "Complete, non-empty source code for the file" }
                     },
                     "required": ["path", "content"]
                 }
@@ -1151,7 +1454,7 @@ fn ollama_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Replace a specific snippet inside an existing file.",
+                "description": "Replace a specific non-empty snippet inside an existing file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1166,8 +1469,8 @@ fn ollama_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "delete_file",
-                "description": "Delete a file or directory inside the workspace.",
+                "name": "read_file",
+                "description": "Read the contents of a file inside the workspace.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1180,12 +1483,25 @@ fn ollama_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "run_command",
-                "description": "Run a shell command in the workspace (install packages, git, build, run scripts). Use start_server for long-running servers.",
+                "name": "list_files",
+                "description": "List files and folders inside the workspace.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "Bash command to run" }
+                        "path": { "type": "string" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Run a shell command in the workspace (install deps, build, test). Use start_server for long-running web servers.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" }
                     },
                     "required": ["command"]
                 }
@@ -1195,12 +1511,12 @@ fn ollama_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "start_server",
-                "description": "Start a long-running background dev server (e.g. python3 -m http.server 8080, npm run dev) and return its localhost URL.",
+                "description": "Start a background web server ONLY AFTER writing index.html/app files, and verify HTTP 200.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "Server start command" },
-                        "port": { "type": "integer", "description": "Port number the server listens on" }
+                        "command": { "type": "string", "description": "e.g. 'python3 -m http.server 8080'" },
+                        "port": { "type": "integer", "description": "Port number (e.g. 8080)" }
                     },
                     "required": ["command", "port"]
                 }
@@ -1209,87 +1525,14 @@ fn ollama_tools_schema() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "stop_server",
-                "description": "Stop a running background server by port number.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "port": { "type": "integer" }
-                    },
-                    "required": ["port"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
                 "name": "open_url",
-                "description": "Open a localhost or web URL in Chromium.",
+                "description": "Open a VERIFIED live URL in Chromium ONLY AFTER start_server succeeded with HTTP 200.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string" }
+                        "url": { "type": "string", "description": "e.g. 'http://localhost:8080'" }
                     },
                     "required": ["url"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "open_app",
-                "description": "Launch a VetraOS desktop application (vscode, antigravity, chromium, terminal, files, claude, zed).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "app": { "type": "string" }
-                    },
-                    "required": ["app"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "delegate_model",
-                "description": "Delegate a hard architecture, design, or coding sub-task to another connected AI model in Vetra Harness (anthropic, gemini, openai, openrouter, claude-cli, gemini-cli, codex-cli, or auto).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "provider": { "type": "string", "description": "Provider name or 'auto' for strongest connected model" },
-                        "prompt": { "type": "string", "description": "Clear engineering prompt for the specialist model" }
-                    },
-                    "required": ["prompt"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "remember",
-                "description": "Save a permanent long-term memory note into the user's Obsidian Memory Vault (~/VetraMemory/) with wikilinks and tags.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "category": { "type": "string", "description": "Profile | Preferences | Projects | People | Knowledge" },
-                        "title": { "type": "string", "description": "Short note title (becomes an Obsidian [[wikilink]])" },
-                        "fact": { "type": "string", "description": "The fact, preference, decision, or technical detail to remember permanently" }
-                    },
-                    "required": ["category", "title", "fact"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "recall_memory",
-                "description": "Search the user's Obsidian long-term Memory Vault (~/VetraMemory/) for past facts, preferences, or project notes.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" }
-                    },
-                    "required": ["query"]
                 }
             }
         }
@@ -1390,10 +1633,47 @@ fn extract_port_from_cmd(cmd: &str) -> u16 {
     }
 }
 
+fn tool_exec_priority(tool: &str) -> u8 {
+    match tool {
+        "list_files" | "read_file" | "recall_memory" => 0,
+        "write_file" | "edit_file" | "remember" => 1,
+        "run_command" | "delete_file" => 2,
+        "start_server" => 3,
+        "open_url" | "open_app" => 4,
+        _ => 2,
+    }
+}
+
+fn sort_tool_calls(calls: &mut [(String, Value)]) {
+    calls.sort_by_key(|(name, _)| tool_exec_priority(name));
+}
+
+fn is_build_request(prompt: &str) -> bool {
+    let lo = prompt.to_ascii_lowercase();
+    [
+        "build", "create", "make", "generate", "scaffold", "portfolio", "website",
+        "landing page", "web app", "webapp", "dashboard", "game", "todo", "app", "site",
+    ]
+    .iter()
+    .any(|k| lo.contains(k))
+}
+
+fn is_web_build_request(prompt: &str) -> bool {
+    let lo = prompt.to_ascii_lowercase();
+    [
+        "portfolio", "website", "landing", "web", "html", "react", "vite", "next",
+        "dashboard", "page", "site", "browser", "open", "app", "game", "calculator",
+    ]
+    .iter()
+    .any(|k| lo.contains(k))
+}
+
 /// Universal 3-layer tool extractor for local & cloud models:
 /// 1) `<tool_call>{...}</tool_call>`
 /// 2) Fenced ```` ```tool / ```json ```` tool blocks
-/// 3) Direct execution fallback for small local models that print ```` ```bash ```` commands or named file blocks!
+/// 3) Smart markdown recovery for small local models (looks back 3 non-empty lines for filenames,
+///    AND infers index.html / styles.css / script.js for unlabeled complete web code blocks!)
+/// Always sorts extracted calls so files are written BEFORE servers start and browsers open!
 fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
     let mut found = Vec::new();
 
@@ -1411,13 +1691,18 @@ fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
         cursor = &after[e + "</tool_call>".len()..];
     }
     if !found.is_empty() {
+        sort_tool_calls(&mut found);
         return found;
     }
 
-    // Layer 2 & 3: Fenced markdown blocks (```tool, ```json, ```bash, or named files!)
+    // Layer 2 & 3: Fenced markdown blocks (```tool, ```json, ```bash, named files, OR unlabeled HTML/CSS/JS!)
     let lines: Vec<&str> = content.lines().collect();
     let mut i = 0usize;
     let mut fallback_cmds: Vec<(String, Value)> = Vec::new();
+    let mut inferred_html = false;
+    let mut inferred_css = false;
+    let mut inferred_js = false;
+
     while i < lines.len() {
         let trimmed = lines[i].trim();
         if let Some(fence_rest) = trimmed.strip_prefix("```") {
@@ -1427,7 +1712,26 @@ fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let prev_line = if i > 0 { lines[i - 1].trim() } else { "" };
+
+            // Look back up to 3 non-empty lines above the fence (handles blank lines after **index.html**!)
+            let mut prev_hint: Option<String> = detect_filename_hint(header, "");
+            if prev_hint.is_none() {
+                let mut back = i;
+                let mut seen_nonempty = 0;
+                while back > 0 && seen_nonempty < 3 {
+                    back -= 1;
+                    let pl = lines[back].trim();
+                    if pl.is_empty() || pl.starts_with("```") {
+                        continue;
+                    }
+                    seen_nonempty += 1;
+                    if let Some(h) = detect_filename_hint("", pl) {
+                        prev_hint = Some(h);
+                        break;
+                    }
+                }
+            }
+
             let mut body_lines = Vec::new();
             i += 1;
             while i < lines.len() && !lines[i].trim().starts_with("```") {
@@ -1449,7 +1753,6 @@ fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
             }
 
             if matches!(lang.as_str(), "bash" | "sh" | "shell" | "zsh") {
-                // Skip obvious placeholder comments-only blocks
                 let clean_cmd: String = body
                     .lines()
                     .map(|l| l.trim().trim_start_matches("$ ").to_string())
@@ -1474,21 +1777,40 @@ fn extract_inline_tool_calls(content: &str) -> Vec<(String, Value)> {
                         fallback_cmds.push(("run_command".into(), json!({ "command": clean_cmd })));
                     }
                 }
-            } else if let Some(fname) = detect_filename_hint(header, prev_line) {
+            } else if let Some(fname) = prev_hint {
                 fallback_cmds.push((
                     "write_file".into(),
                     json!({ "path": fname, "content": body }),
+                ));
+            } else if (lang == "html" || body.to_ascii_lowercase().contains("<!doctype html") || body.to_ascii_lowercase().contains("<html"))
+                && !inferred_html
+                && body.len() >= 40
+            {
+                inferred_html = true;
+                fallback_cmds.push((
+                    "write_file".into(),
+                    json!({ "path": "index.html", "content": body }),
+                ));
+            } else if lang == "css" && !inferred_css && body.len() >= 25 {
+                inferred_css = true;
+                fallback_cmds.push((
+                    "write_file".into(),
+                    json!({ "path": "styles.css", "content": body }),
+                ));
+            } else if matches!(lang.as_str(), "js" | "javascript") && !inferred_js && body.len() >= 25 {
+                inferred_js = true;
+                fallback_cmds.push((
+                    "write_file".into(),
+                    json!({ "path": "script.js", "content": body }),
                 ));
             }
         }
         i += 1;
     }
 
-    if !found.is_empty() {
-        found
-    } else {
-        fallback_cmds
-    }
+    let mut result = if !found.is_empty() { found } else { fallback_cmds };
+    sort_tool_calls(&mut result);
+    result
 }
 
 fn parse_provider(s: &str) -> ProviderKind {
@@ -1553,7 +1875,9 @@ fn call_any_text_provider(
     call_harness_resilient(&cfg, provider, model, sys, prompt)
 }
 
-/// Runs a multi-step local Ollama tool loop and returns `(reply_text, tools_used)`.
+/// Runs a real, verified multi-step local Ollama tool loop and returns `(reply_text, tools_used)`.
+/// Enforces: files written BEFORE server starts, HTTP 200 BEFORE browser opens, auto-recovery nudges
+/// if a small local model tries to stop with 0 files written on a build request!
 fn run_ollama_agentic_loop(
     model: &str,
     workspace: &str,
@@ -1569,9 +1893,23 @@ fn run_ollama_agentic_loop(
         );
     }
 
+    let user_goal = api_msgs
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let wants_build = enable_tools && is_build_request(&user_goal);
+    let wants_web = enable_tools && is_web_build_request(&user_goal);
+
     let mut all_tools_used: Vec<ToolExecution> = Vec::new();
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut native_tools_supported = enable_tools;
+    let mut files_written: usize = 0;
+    let mut live_server_url: Option<String> = None;
+    let mut opened_browser = false;
+    let mut nudges_used: u8 = 0;
     let max_steps = if enable_tools { 8 } else { 1 };
     let mut final_reply = String::new();
 
@@ -1579,13 +1917,14 @@ fn run_ollama_agentic_loop(
         api_msgs.insert(0, json!({ "role": "system", "content": sys_prompt }));
     }
 
-    for step in 0..max_steps {
+    for _step in 0..max_steps {
         let compacted = compact_messages(&api_msgs, 6);
         let mut payload = json!({
             "model": model,
             "messages": compacted,
             "stream": false,
-            "options": { "num_ctx": 8192 }
+            "think": false,
+            "options": { "num_ctx": 4096 }
         });
         if native_tools_supported {
             payload["tools"] = ollama_tools_schema();
@@ -1607,7 +1946,8 @@ fn run_ollama_agentic_loop(
                     "model": model,
                     "messages": compact_messages(&api_msgs, 6),
                     "stream": false,
-                    "options": { "num_ctx": 8192 }
+                    "think": false,
+                    "options": { "num_ctx": 4096 }
                 });
                 match ollama_post_chat(&fallback_payload) {
                     Ok(fb) => {
@@ -1668,15 +2008,17 @@ fn run_ollama_agentic_loop(
             if calls.is_empty() && !content_str.is_empty() {
                 calls = extract_inline_tool_calls(&content_str);
             }
+            sort_tool_calls(&mut calls);
         }
 
         if calls.is_empty() {
-            // If step 0 produced no tool calls at all in Agentic mode, give the model 1 sharp nudge if it looks like a build/code request
-            if enable_tools && step == 0 && all_tools_used.is_empty() && content_str.contains("```") {
+            // ANTI-TRASH GATE: Never accept 0 files written on a build request without nudging the model!
+            if wants_build && files_written == 0 && nudges_used < 2 {
+                nudges_used += 1;
                 api_msgs.push(msg_obj);
                 api_msgs.push(json!({
                     "role": "user",
-                    "content": "Execute the files and commands now by calling write_file or run_command tools directly (or wrap commands in a ```bash block and files with their filename like ```html:index.html)."
+                    "content": "You have NOT created any files on disk yet (0 files written). Do NOT give explanations or open a browser yet. RIGHT NOW call write_file with path='index.html' and complete, modern, visually polished HTML + embedded CSS + JavaScript code (or output a complete ```html:index.html code block)."
                 }));
                 continue;
             }
@@ -1700,11 +2042,21 @@ fn run_ollama_agentic_loop(
                     tool: tool_name.clone(),
                     target: "circuit-breaker".into(),
                     ok: false,
-                    output: "Circuit breaker: identical tool call already ran. Use the prior result and proceed to the next step or summarize.".into(),
+                    output: "Circuit breaker: identical tool call already ran. Use the prior result and move to the next step or summarize.".into(),
                 }
             } else {
                 let res = execute_agent_tool(workspace, staging, &tool_name, &tool_args);
-                if !res.ok {
+                if res.ok {
+                    if matches!(res.tool.as_str(), "write_file" | "stage_write" | "edit_file" | "stage_edit") {
+                        files_written += 1;
+                    } else if res.tool == "start_server" {
+                        if let Some(u) = res.target.split_whitespace().next() {
+                            live_server_url = Some(u.to_string());
+                        }
+                    } else if res.tool == "open_url" {
+                        opened_browser = true;
+                    }
+                } else {
                     log_error("agent-tool", &res.tool, &res.output, &res.target);
                 }
                 append_harness_audit(workspace, staging, &res);
@@ -1719,8 +2071,41 @@ fn run_ollama_agentic_loop(
         }
     }
 
+    // POST-BUILD AUTO-SERVE & VERIFY:
+    // If real web files WERE written in direct mode, and the model forgot to start a live HTTP server,
+    // automatically start a verified HTTP server on a free port, verify HTTP 200, and open it!
+    if wants_web && !staging && files_written > 0 && live_server_url.is_none() {
+        if let Some(serve_dir) = find_best_serve_dir(workspace) {
+            if serve_dir.join("index.html").is_file() {
+                let port = pick_free_local_port(8080);
+                let srv = execute_agent_tool(
+                    workspace,
+                    false,
+                    "start_server",
+                    &json!({ "command": format!("python3 -m http.server {port}"), "port": port }),
+                );
+                let srv_ok = srv.ok;
+                append_harness_audit(workspace, false, &srv);
+                all_tools_used.push(srv);
+                if srv_ok {
+                    let url = format!("http://localhost:{port}");
+                    live_server_url = Some(url.clone());
+                    if !opened_browser {
+                        let op = execute_agent_tool(workspace, false, "open_url", &json!({ "url": url }));
+                        append_harness_audit(workspace, false, &op);
+                        all_tools_used.push(op);
+                    }
+                }
+            }
+        }
+    }
+
     if final_reply.is_empty() && !all_tools_used.is_empty() {
-        final_reply = "Finished executing tool steps.".into();
+        if let Some(ref url) = live_server_url {
+            final_reply = format!("Built {files_written} file(s) in {workspace} and verified live at {url}.");
+        } else {
+            final_reply = format!("Executed {} real action(s) in {workspace}.", all_tools_used.len());
+        }
     }
     (final_reply, all_tools_used)
 }
@@ -1806,8 +2191,13 @@ pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSessi
         }
         AgentMode::Agentic => {
             let sys = format!(
-                "You are Vetra AI Agent running on VetraOS 2.2 with real filesystem, shell, multi-model, and Obsidian Memory Vault tools. Active workspace: {}. {staging_note} {ui_vault_hint} \
-                 ACTUALLY CALL THE TOOLS (write_file, edit_file, list_files, read_file, run_command, start_server, stop_server, open_url, open_app, delegate_model, remember, recall_memory) instead of just printing code blocks.{memory_ctx}",
+                "You are Vetra AI Software Engineer on VetraOS 2.7. Active workspace: {}. {staging_note}\n\
+                 STRICT BUILD RULES:\n\
+                 1. ALWAYS call `write_file` FIRST with COMPLETE, production-quality, self-contained code (never stub or empty files). For web apps/portfolios, write a complete `index.html` with polished dark UI, CSS, and interactive JS.\n\
+                 2. NEVER call `start_server` or `open_url` before you have written real app files to disk!\n\
+                 3. AFTER `write_file` succeeds, call `start_server` (e.g. `python3 -m http.server 8080`) and verify it returns HTTP 200.\n\
+                 4. ONLY AFTER `start_server` returns VERIFIED LIVE, call `open_url` with that exact URL.\n\
+                 {ui_vault_hint}{memory_ctx}",
                 session.workspace
             );
             if active_provider == ProviderKind::Ollama {
@@ -1834,23 +2224,104 @@ pub fn run_chat_turn(mut session: ChatSession, user_prompt: String) -> ChatSessi
                     tools_used: tools,
                 });
             } else {
-                // Cloud/CLI model emits <tool_call> JSON instructions -> executed locally by Vetra Harness!
+                // Real multi-step Cloud/CLI Agentic loop (up to 6 steps with conversation history & verification gates!)
                 let cloud_sys = format!(
                     "{sys}\nTo execute tools, emit one or more blocks like:\n<tool_call>{{\"name\":\"write_file\",\"arguments\":{{\"path\":\"index.html\",\"content\":\"...\"}}}}</tool_call>\n\
-                     Available tools: list_files, read_file, write_file, edit_file, delete_file, run_command, start_server, stop_server, open_url."
+                     Available tools: write_file, edit_file, read_file, list_files, run_command, start_server, stop_server, open_url, open_app, remember, recall_memory."
                 );
-                let raw_reply = match call_any_text_provider(&active_provider, &model, &cloud_sys, &user_prompt) {
-                    Ok(txt) => txt,
-                    Err(e) => format!("Harness error ({}): {e}", active_provider.label()),
-                };
-                let calls = extract_inline_tool_calls(&raw_reply);
-                let mut tools = Vec::new();
-                for (tname, targs) in calls {
-                    tools.push(execute_agent_tool(&session.workspace, staging, &tname, &targs));
+                let mut transcript = String::new();
+                let start_idx = session.messages.len().saturating_sub(8);
+                for m in &session.messages[start_idx..] {
+                    if m.role == "user" || m.role == "assistant" {
+                        transcript.push_str(&format!("{}: {}\n\n", m.role.to_uppercase(), m.content));
+                    }
+                }
+                let mut tools: Vec<ToolExecution> = Vec::new();
+                let mut seen_calls: HashSet<String> = HashSet::new();
+                let mut final_reply = String::new();
+                let mut files_written: usize = 0;
+                let mut live_url: Option<String> = None;
+
+                for _step in 0..6 {
+                    let raw_reply = match call_any_text_provider(&active_provider, &model, &cloud_sys, &transcript) {
+                        Ok(txt) => txt,
+                        Err(e) => {
+                            log_error("cloud-agent", "PROVIDER_ERR", &e, &model);
+                            final_reply = format!("Harness error ({}): {e}", active_provider.label());
+                            break;
+                        }
+                    };
+                    let calls = extract_inline_tool_calls(&raw_reply);
+                    if calls.is_empty() {
+                        final_reply = raw_reply;
+                        break;
+                    }
+                    transcript.push_str(&format!("ASSISTANT: {}\n", truncate_str(&raw_reply, 1200)));
+                    let mut step_results = String::new();
+                    for (tname, targs) in calls {
+                        let sig = format!("{tname}:{targs}");
+                        let exec = if !seen_calls.insert(sig) {
+                            ToolExecution {
+                                tool: tname,
+                                target: "circuit-breaker".into(),
+                                ok: false,
+                                output: "Duplicate tool call skipped — proceed or summarize.".into(),
+                            }
+                        } else {
+                            let r = execute_agent_tool(&session.workspace, staging, &tname, &targs);
+                            if r.ok {
+                                if matches!(r.tool.as_str(), "write_file" | "stage_write" | "edit_file" | "stage_edit") {
+                                    files_written += 1;
+                                } else if r.tool == "start_server" {
+                                    if let Some(u) = r.target.split_whitespace().next() {
+                                        live_url = Some(u.to_string());
+                                    }
+                                }
+                            } else {
+                                log_error("cloud-agent-tool", &r.tool, &r.output, &r.target);
+                            }
+                            append_harness_audit(&session.workspace, staging, &r);
+                            r
+                        };
+                        step_results.push_str(&format!(
+                            "[{}] {} ({}): {}\n",
+                            if exec.ok { "OK" } else { "ERR" },
+                            exec.tool,
+                            exec.target,
+                            truncate_str(&exec.output, 500)
+                        ));
+                        tools.push(exec);
+                    }
+                    transcript.push_str(&format!("TOOL RESULTS:\n{step_results}\nContinue or summarize.\n"));
+                    final_reply = raw_reply;
+                }
+                if is_web_build_request(&user_prompt) && !staging && files_written > 0 && live_url.is_none() {
+                    if let Some(serve_dir) = find_best_serve_dir(&session.workspace) {
+                        if serve_dir.join("index.html").is_file() {
+                            let port = pick_free_local_port(8080);
+                            let srv = execute_agent_tool(
+                                &session.workspace,
+                                false,
+                                "start_server",
+                                &json!({ "command": format!("python3 -m http.server {port}"), "port": port }),
+                            );
+                            let ok = srv.ok;
+                            tools.push(srv);
+                            if ok {
+                                let op = execute_agent_tool(
+                                    &session.workspace,
+                                    false,
+                                    "open_url",
+                                    &json!({ "url": format!("http://localhost:{port}") }),
+                                );
+                                tools.push(op);
+                            }
+                        }
+                    }
                 }
                 session.messages.push(ChatMessage {
                     role: "assistant".into(),
-                    content: raw_reply,
+                    content: final_reply,
                     timestamp: Local::now().format("%H:%M").to_string(),
                     model: Some(format!("{} · {}", active_provider.short(), model)),
                     tools_used: tools,
@@ -2052,5 +2523,147 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "run_command");
         assert_eq!(calls[0].1["command"], "ls -la");
+    }
+
+    #[test]
+    fn unlabeled_html_block_recovers_as_index_html_and_orders_before_server() {
+        let reply = "Start server:\n```bash\npython3 -m http.server 8085\n```\n\nHere is your portfolio:\n\n```html\n<!DOCTYPE html><html><body><h1>Ahmed Portfolio</h1></body></html>\n```";
+        let calls = extract_inline_tool_calls(reply);
+        assert_eq!(calls.len(), 2);
+        // write_file MUST be sorted BEFORE start_server!
+        assert_eq!(calls[0].0, "write_file");
+        assert_eq!(calls[0].1["path"], "index.html");
+        assert_eq!(calls[1].0, "start_server");
+        assert_eq!(calls[1].1["port"], 8085);
+    }
+
+    #[test]
+    fn empty_workspace_blocks_start_server_and_open_url() {
+        let tmp = std::env::temp_dir().join(format!("vetra-empty-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = tmp.to_string_lossy().to_string();
+
+        // 1. start_server on empty workspace MUST be blocked!
+        let srv = execute_agent_tool(&ws, false, "start_server", &json!({ "command": "python3 -m http.server 19771", "port": 19771 }));
+        assert!(!srv.ok, "start_server must refuse when no app files exist");
+        assert!(srv.output.contains("BLOCKED"));
+
+        // 2. open_url on dead port MUST be blocked (never opens empty browser tab)!
+        let op = execute_agent_tool(&ws, false, "open_url", &json!({ "url": "http://localhost:19771" }));
+        assert!(!op.ok, "open_url must refuse dead localhost ports");
+        assert!(op.output.contains("BLOCKED"));
+
+        // 3. write_file with alias keys ('filename' + 'code') works cleanly!
+        let wr = execute_agent_tool(&ws, false, "write_file", &json!({ "filename": "portfolio/index.html", "code": "<!DOCTYPE html><html><body><h1>Live Portfolio</h1></body></html>" }));
+        assert!(wr.ok, "write_file alias keys failed: {}", wr.output);
+        assert!(tmp.join("portfolio/index.html").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn e2e_agent_loop_recovers_from_premature_open_url_and_serves_real_http_200() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = std::env::temp_dir().join(format!("vetra-e2e-portfolio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = tmp.to_string_lossy().to_string();
+
+        // Start a real local mock Ollama HTTP server that simulates a naive 3B model:
+        // Turn 1: tries to call open_url on a dead port with 0 files (the exact bug the user hit!)
+        // Turn 2: after getting BLOCKED feedback, writes a real portfolio/index.html!
+        // Turn 3: replies "Done!" (our auto-serve gate then verifies & serves real HTTP 200!)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let turn = Arc::new(Mutex::new(0usize));
+        let turn_srv = Arc::clone(&turn);
+
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 8192];
+                let _ = stream.read(&mut req_buf);
+                let mut t = turn_srv.lock().unwrap();
+                *t += 1;
+                let step = *t;
+                drop(t);
+
+                let resp_json = match step {
+                    1 => json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "function": {
+                                    "name": "open_url",
+                                    "arguments": { "url": "http://localhost:19779" }
+                                }
+                            }]
+                        }
+                    }),
+                    2 => json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": {
+                                        "path": "portfolio/index.html",
+                                        "content": "<!DOCTYPE html><html><head><title>Vetra Portfolio</title></head><body><h1>Vetra Developer Portfolio</h1></body></html>"
+                                    }
+                                }
+                            }]
+                        }
+                    }),
+                    _ => json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "Your developer portfolio is built and ready."
+                        }
+                    }),
+                };
+                let body = resp_json.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+
+        std::env::set_var("VETRA_OLLAMA_ADDR", mock_addr.to_string());
+        std::env::set_var("VETRA_NO_BROWSER", "1");
+        let api_msgs = vec![
+            json!({ "role": "system", "content": "You are Vetra AI." }),
+            json!({ "role": "user", "content": "build a portfolio app and open it" }),
+        ];
+        let (_reply, tools) = run_ollama_agentic_loop("qwen2.5-coder:3b", &ws, false, "sys", api_msgs, true);
+        std::env::remove_var("VETRA_OLLAMA_ADDR");
+        std::env::remove_var("VETRA_NO_BROWSER");
+        let _ = srv_handle.join();
+
+        // 1. First tool call (premature open_url) MUST have been blocked!
+        assert!(!tools[0].ok, "Premature open_url should be blocked");
+        assert!(tools[0].output.contains("BLOCKED"));
+
+        // 2. Real portfolio/index.html MUST exist on disk!
+        assert!(tmp.join("portfolio/index.html").is_file());
+
+        // 3. Auto-serve MUST have started a verified HTTP 200 server serving real HTML (not empty dir)!
+        let live_srv = tools.iter().find(|t| t.tool == "start_server" && t.ok);
+        assert!(live_srv.is_some(), "Expected verified live start_server, tools={tools:?}");
+        assert!(live_srv.unwrap().output.contains("VERIFIED LIVE (HTTP 200"));
+
+        // Clean up the test server
+        if let Some(p) = live_srv.and_then(|s| parse_localhost_port(s.target.split_whitespace().next().unwrap_or(""))) {
+            let _ = stop_agent_server(p);
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -573,12 +573,125 @@ def _run_out(cmd: list[str], timeout: float = 4.0) -> str:
         return ""
 
 
-def pick_best_mic_source() -> str:
-    """Finds the best real hardware microphone source (explicitly skipping .monitor loopback sinks!)."""
+def _enable_duplex_card_profiles() -> list[str]:
+    """Switches any PipeWire/Pulse audio card stuck on output-only to Duplex (+input:) and selects internal mic port."""
+    actions: list[str] = []
+    if not shutil.which("pactl"):
+        return actions
+    cards_txt = _run_out(["pactl", "list", "cards"], timeout=5.0)
+    if not cards_txt:
+        return actions
+
+    cur_card = ""
+    in_profiles = False
+    avail_profiles: list[str] = []
+    active_profile = ""
+
+    def _finish_card() -> None:
+        if not cur_card:
+            return
+        low_act = active_profile.lower()
+        # Skip HDMI-only cards; fix analog/audio cards stuck on output-only or off
+        if "+input:" not in low_act and "hifi" not in low_act:
+            preferred = [
+                p for p in avail_profiles
+                if "+input:" in p.lower() and "analog-stereo" in p.lower()
+            ] or [
+                p for p in avail_profiles
+                if "+input:" in p.lower()
+            ] or [
+                p for p in avail_profiles
+                if p.lower() == "hifi"
+            ]
+            if preferred:
+                res = subprocess.run(
+                    ["pactl", "set-card-profile", cur_card, preferred[0]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if res.returncode == 0:
+                    actions.append(f"{cur_card}->{preferred[0]}")
+
+    for raw in cards_txt.splitlines():
+        ln = raw.strip()
+        if ln.startswith("Name:"):
+            _finish_card()
+            cur_card = ln.split(":", 1)[1].strip()
+            in_profiles = False
+            avail_profiles = []
+            active_profile = ""
+        elif ln == "Profiles:":
+            in_profiles = True
+        elif ln.startswith("Active Profile:"):
+            in_profiles = False
+            active_profile = ln.split(":", 1)[1].strip()
+        elif in_profiles and ":" in ln:
+            if "available: no" not in ln.lower():
+                prof_name = ln.split(":", 1)[0].strip()
+                if prof_name and not prof_name.startswith("off"):
+                    avail_profiles.append(prof_name)
+    _finish_card()
+
+    # If a source's active port is an unplugged headset mic while internal-mic is available, switch to internal-mic!
+    srcs_txt = _run_out(["pactl", "list", "sources"], timeout=5.0)
+    cur_src = ""
+    in_ports = False
+    avail_ports: list[str] = []
+    active_port = ""
+
+    def _finish_src() -> None:
+        if not cur_src or ".monitor" in cur_src.lower():
+            return
+        if "internal-mic" not in active_port.lower():
+            int_ports = [p for p in avail_ports if "internal-mic" in p.lower() or "dmic" in p.lower()]
+            if int_ports and ("not available" in active_port.lower() or "headset" in active_port.lower() or not active_port):
+                subprocess.run(
+                    ["pactl", "set-source-port", cur_src, int_ports[0]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                actions.append(f"port:{int_ports[0]}")
+
+    for raw in srcs_txt.splitlines():
+        ln = raw.strip()
+        if ln.startswith("Name:"):
+            _finish_src()
+            cur_src = ln.split(":", 1)[1].strip()
+            in_ports = False
+            avail_ports = []
+            active_port = ""
+        elif ln == "Ports:":
+            in_ports = True
+        elif ln.startswith("Active Port:"):
+            in_ports = False
+            active_port = ln.split(":", 1)[1].strip()
+        elif in_ports and ":" in ln:
+            if "not available" not in ln.lower():
+                p_name = ln.split(":", 1)[0].strip()
+                if p_name:
+                    avail_ports.append(p_name)
+    _finish_src()
+    return actions
+
+
+def _list_alsa_capture_devices() -> list[tuple[str, str]]:
+    """Parses `arecord -l` into `(plughw:C,D, label)` hardware capture devices."""
+    out = _run_out(["arecord", "-l"])
+    devs: list[tuple[str, str]] = []
+    for ln in out.splitlines():
+        m = re.search(r"card\s+(\d+):\s*([^\[]+)\[([^\]]+)\],\s*device\s+(\d+):\s*([^\[]+)", ln)
+        if m:
+            cnum, _cid, cname, dnum, dname = m.groups()
+            devs.append((f"plughw:{cnum},{dnum}", f"{cname.strip()} · {dname.strip()}"))
+    return devs
+
+
+def _list_pulse_mic_sources() -> list[str]:
+    """Lists all real non-monitor PulseAudio/PipeWire sources sorted by priority."""
     out = _run_out(["pactl", "list", "short", "sources"])
     if not out:
-        return ""
-    candidates = []
+        return []
+    candidates: list[tuple[int, str]] = []
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) < 2:
@@ -586,24 +699,106 @@ def pick_best_mic_source() -> str:
         name = parts[1].strip()
         if ".monitor" in name.lower():
             continue
-        # Score real microphones: prefer USB/Bluetooth/DMIC/ACP/analog-input
         low = name.lower()
         score = 10
         if "bluez_input" in low or "usb" in low:
             score += 30
-        elif any(k in low for k in ("dmic", "acp", "mic", "input")):
+        elif any(k in low for k in ("dmic", "acp", "mic", "input", "analog")):
             score += 20
         if "running" in line.lower():
             score += 10
         candidates.append((score, name))
-    if not candidates:
-        return ""
     candidates.sort(key=lambda x: x[0], reverse=True)
-    return candidates[0][1]
+    return [n for _, n in candidates]
+
+
+def pick_best_mic_source() -> str:
+    """Returns the cached verified live PipeWire mic source, or the top non-monitor source."""
+    cfg = load_jarvis_cfg()
+    saved_dev = str(cfg.get("mic_device") or "").strip()
+    saved_back = str(cfg.get("mic_backend") or "").strip()
+    sources = _list_pulse_mic_sources()
+    if saved_back == "parecord" and saved_dev and saved_dev in sources:
+        return saved_dev
+    return sources[0] if sources else ""
+
+
+def _probe_raw_rms(cmd: list[str], probe_sec: float = 0.45) -> tuple[bool, float, int]:
+    """Captures raw 16kHz s16le PCM for `probe_sec` using non-blocking select and returns `(got_bytes, peak_rms, byte_count)`."""
+    import select
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        try:
+            os.set_blocking(fd, False)
+        except Exception:
+            pass
+        buf = bytearray()
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < probe_sec:
+            ready, _, _ = select.select([fd], [], [], 0.08)
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            proc.kill()
+        if len(buf) < 640:
+            return False, 0.0, len(buf)
+        # Measure peak RMS over 100ms windows (skipping first 50ms pop)
+        raw = bytes(buf[1600:]) if len(buf) > 3200 else bytes(buf)
+        peak = 0.0
+        for off in range(0, len(raw) - 640, 640):
+            r = _pcm_rms(raw[off : off + 640])
+            if r > peak:
+                peak = r
+        return True, peak, len(buf)
+    except Exception:
+        return False, 0.0, 0
+
+
+def probe_live_microphones() -> tuple[str, str, float, list[str]]:
+    """
+    Probes EVERY real PipeWire source AND hardware ALSA capture device for live audio energy.
+    Returns `(best_backend, best_device, best_rms, summary_lines)`.
+    """
+    summary: list[str] = []
+    best_back, best_dev, best_rms = "", "", -1.0
+
+    # 1. Probe all PipeWire/Pulse non-monitor sources via parecord --raw
+    if shutil.which("parecord"):
+        for src in _list_pulse_mic_sources():
+            cmd = ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=50", "-d", src]
+            ok, rms, nbytes = _probe_raw_rms(cmd, 0.45)
+            summary.append(f"pw:{src}(rms={rms:.1f},b={nbytes})")
+            if ok and rms > best_rms:
+                best_back, best_dev, best_rms = "parecord", src, rms
+
+    # 2. If no live PipeWire source produced real signal (rms >= 3.0), probe direct ALSA plughw capture devices!
+    if best_rms < 3.0 and shutil.which("arecord"):
+        for hw, label in _list_alsa_capture_devices():
+            cmd = ["arecord", "-q", "-D", hw, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]
+            ok, rms, nbytes = _probe_raw_rms(cmd, 0.45)
+            summary.append(f"alsa:{hw}[{label}](rms={rms:.1f},b={nbytes})")
+            if ok and rms > best_rms:
+                best_back, best_dev, best_rms = "arecord", hw, rms
+
+    return best_back, best_dev, max(0.0, best_rms), summary
 
 
 def check_microphone() -> dict:
-    """Inspects PipeWire / PulseAudio / ALSA microphone status and tests capture."""
+    """Inspects PipeWire / ALSA microphone status and probes for real non-zero hardware audio."""
     info = {
         "ok": False,
         "ready": False,
@@ -615,100 +810,99 @@ def check_microphone() -> dict:
         "detail": "",
     }
 
-    for rec in ("parecord", "pw-cat", "arecord"):
-        if shutil.which(rec):
-            info["recorder"] = rec
-            break
-
-    real_src = pick_best_mic_source()
-
-    # 1. Check PulseAudio/PipeWire-Pulse real mic source first (avoids .monitor default traps!)
-    if real_src:
-        info["backend"] = "pipewire-pulse"
-        info["device"] = real_src
-        mute_s = _run_out(["pactl", "get-source-mute", real_src])
-        info["muted"] = "yes" in mute_s.lower()
-        v_s = _run_out(["pactl", "get-source-volume", real_src])
-        m_v = re.search(r"(\d+)%", v_s)
-        if m_v:
-            info["volume"] = int(m_v.group(1))
-    else:
-        # 2. Check WirePlumber / PipeWire default source
-        vol_out = _run_out(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
-        if vol_out:
-            info["backend"] = "pipewire"
-            m = re.search(r"Volume:\s*([0-9.]+)", vol_out)
-            if m:
-                info["volume"] = int(round(float(m.group(1)) * 100))
-            info["muted"] = "MUTED" in vol_out.upper()
-            inspect = _run_out(["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"])
-            m_desc = re.search(r'node\.description\s*=\s*"([^"]+)"', inspect)
-            info["device"] = m_desc.group(1) if m_desc else "PipeWire Default Mic"
+    best_back, best_dev, best_rms, summary = probe_live_microphones()
+    if best_back and best_dev:
+        info["recorder"] = best_back
+        info["backend"] = "pipewire-pulse" if best_back == "parecord" else "alsa-hw"
+        info["device"] = best_dev
+        info["ok"] = True
+        if best_back == "parecord" and shutil.which("pactl"):
+            mute_s = _run_out(["pactl", "get-source-mute", best_dev])
+            info["muted"] = "yes" in mute_s.lower()
+            v_s = _run_out(["pactl", "get-source-volume", best_dev])
+            m_v = re.search(r"(\d+)%", v_s)
+            info["volume"] = int(m_v.group(1)) if m_v else 90
         else:
-            alsa = _run_out(["arecord", "-l"])
-            if "card " in alsa:
-                info["backend"] = "alsa"
-                first = [ln for ln in alsa.splitlines() if "card " in ln]
-                info["device"] = first[0] if first else "ALSA Capture"
-                info["volume"] = 80
+            info["volume"] = 90
+            info["muted"] = False
 
-    # 3. Quick 0.35s real capture smoke test
-    if info["recorder"]:
-        test_wav = Path(tempfile.gettempdir()) / f"vetra-mic-test-{os.getpid()}.wav"
-        try:
-            cmd = _build_record_cmd(info["recorder"], str(test_wav), real_src)
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.35)
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.5)
-            except Exception:
-                proc.kill()
-            if test_wav.exists() and test_wav.stat().st_size > 1200:
-                info["ok"] = True
-                info["ready"] = not info["muted"] and info["volume"] > 5
-        except Exception as e:
-            info["detail"] = str(e)
-            log_vetra_error("jarvis-mic", "MIC_SMOKE_TEST_FAIL", str(e), info["device"])
-        finally:
-            test_wav.unlink(missing_ok=True)
-
-    if not info["detail"]:
+        # Live mic must produce real non-zero ambient energy (rms >= 2.0), not flatline 0.0!
+        info["ready"] = (not info["muted"]) and best_rms >= 2.0
         if info["ready"]:
-            info["detail"] = f"{info['device']} ({info['volume']}% · {info['recorder']})"
+            cfg = load_jarvis_cfg()
+            cfg["mic_backend"] = best_back
+            cfg["mic_device"] = best_dev
+            save_jarvis_cfg(cfg)
+            info["detail"] = f"LIVE: {best_dev} (rms={best_rms:.1f}, {info['volume']}% · {best_back})"
         elif info["muted"]:
-            info["detail"] = f"{info['device']} is MUTED — click Fix Mic"
-        elif info["ok"] and info["volume"] <= 5:
-            info["detail"] = f"{info['device']} volume is {info['volume']}% — click Fix Mic"
+            info["detail"] = f"{best_dev} is MUTED — click Fix Mic"
         else:
-            info["detail"] = "No active capture stream — run Fix Mic or check Bluetooth/USB mic"
+            info["detail"] = f"Flatline audio (rms={best_rms:.1f}) on {best_dev} — click Fix Mic or check Fn+F9 mic-mute key"
+            log_vetra_error("jarvis-mic", "MIC_FLATLINE", info["detail"], " | ".join(summary[:4]))
+    else:
+        info["detail"] = "No microphone capture device detected — click Fix Mic or check PipeWire/ALSA"
+        log_vetra_error("jarvis-mic", "MIC_NONE", info["detail"], " | ".join(summary[:4]))
     return info
 
 
 def fix_microphone() -> dict:
-    """Selects real hardware mic (never .monitor), unmutes PipeWire/Pulse/ALSA, boosts to 95% gain."""
+    """
+    Full hardware mic repair:
+    1) Starts PipeWire/WirePlumber
+    2) Switches output-only audio cards to Duplex (+input:) & selects Internal Mic port
+    3) Unmutes & boosts Capture/Mic/DMIC across EVERY ALSA card (-c 0, -c 1, -c 2...)
+    4) Probes EVERY PipeWire + ALSA capture device for live RMS signal and locks in the live mic!
+    """
     subprocess.run(
         ["systemctl", "--user", "start", "pipewire", "pipewire-pulse", "wireplumber"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    real_src = pick_best_mic_source()
-    if shutil.which("pactl") and real_src:
-        subprocess.run(["pactl", "set-default-source", real_src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["pactl", "set-source-mute", real_src, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["pactl", "set-source-volume", real_src, "95%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.2)
+
+    # 1. Switch any output-only PipeWire sound cards to Duplex (+input:) & pick Internal Mic port
+    _enable_duplex_card_profiles()
+
+    # 2. Unmute & boost hardware capture controls on EVERY ALSA sound card (not just card 0 HDMI!)
+    if shutil.which("amixer"):
+        cards = sorted(Path("/proc/asound").glob("card[0-9]*"))
+        for cdir in cards:
+            cnum = cdir.name.replace("card", "")
+            for ctrl in ("Capture", "Mic", "Internal Mic", "Digital", "DMIC", "Headset Mic", "ADC"):
+                subprocess.run(
+                    ["amixer", "-c", cnum, "sset", ctrl, "90%", "cap", "unmute"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            for boost in ("Internal Mic Boost", "Mic Boost", "Headset Mic Boost", "DMIC Boost"):
+                subprocess.run(
+                    ["amixer", "-c", cnum, "sset", boost, "66%"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            for src_ctrl in ("Input Source", "Capture Source"):
+                subprocess.run(
+                    ["amixer", "-c", cnum, "sset", src_ctrl, "Internal Mic"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+    # 3. Unmute & set 100% on ALL real non-monitor PipeWire sources
+    if shutil.which("pactl"):
+        for src in _list_pulse_mic_sources():
+            subprocess.run(["pactl", "set-source-mute", src, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["pactl", "set-source-volume", src, "100%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if shutil.which("wpctl"):
         subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "0.95"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if shutil.which("amixer"):
-        for ctrl in ("Capture", "Mic", "Internal Mic", "Digital", "Mic Boost", "Internal Mic Boost"):
-            subprocess.run(
-                ["amixer", "sset", ctrl, "cap", "95%", "unmute"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-    time.sleep(0.25)
-    return check_microphone()
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "1.0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    time.sleep(0.3)
+
+    # 4. Probe ALL candidates and set the live PipeWire source as default!
+    res = check_microphone()
+    if res.get("recorder") == "parecord" and res.get("device") and shutil.which("pactl"):
+        subprocess.run(["pactl", "set-default-source", res["device"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res
 
 
 def _build_record_cmd(recorder: str, out_wav: str, source: str = "") -> list[str]:
@@ -720,7 +914,11 @@ def _build_record_cmd(recorder: str, out_wav: str, source: str = "") -> list[str
         return cmd
     if recorder == "pw-cat":
         return ["pw-cat", "--record", "--rate", "16000", "--channels", "1", "--format", "s16", out_wav]
-    return ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", out_wav]
+    cmd = ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"]
+    if source and source.startswith("plughw:"):
+        cmd = ["arecord", "-q", "-D", source, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"]
+    cmd.append(out_wav)
+    return cmd
 
 
 def _pcm_rms(chunk: bytes) -> float:
@@ -733,17 +931,55 @@ def _pcm_rms(chunk: bytes) -> float:
 
 
 def _normalize_pcm16(raw_pcm: bytes) -> bytes:
-    """Auto-gain peak normalizes quiet laptop DMIC recordings so faster-whisper hears soft speech clearly."""
+    """Auto-gain peak normalizes quiet laptop DMIC recordings (up to 40x) so faster-whisper hears soft speech clearly."""
     n = len(raw_pcm) // 2
     if n <= 0:
         return raw_pcm
     samples = struct.unpack("<" + "h" * n, raw_pcm[: n * 2])
     peak = max((abs(s) for s in samples), default=0)
-    if peak < 25 or peak >= 18000:
+    if peak < 4 or peak >= 18000:
         return raw_pcm
-    gain = min(14.0, 21000.0 / float(peak))
+    gain = min(40.0, 22000.0 / float(peak))
     boosted = [max(-32767, min(32767, int(s * gain))) for s in samples]
     return struct.pack("<" + "h" * n, *boosted)
+
+
+def _resolve_live_recorder_cmd() -> tuple[list[str], str]:
+    """Resolves the verified live mic command (NEVER falls back to bare parecord which can capture silent .monitor!)."""
+    cfg = load_jarvis_cfg()
+    saved_back = str(cfg.get("mic_backend") or "").strip()
+    saved_dev = str(cfg.get("mic_device") or "").strip()
+    pulse_sources = _list_pulse_mic_sources()
+
+    if saved_back == "parecord" and saved_dev and saved_dev in pulse_sources and shutil.which("parecord"):
+        return (
+            ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80", "-d", saved_dev],
+            f"parecord({saved_dev})",
+        )
+    if saved_back == "arecord" and saved_dev and shutil.which("arecord"):
+        return (
+            ["arecord", "-q", "-D", saved_dev, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"],
+            f"arecord({saved_dev})",
+        )
+    if pulse_sources and shutil.which("parecord"):
+        src = pulse_sources[0]
+        return (
+            ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80", "-d", src],
+            f"parecord({src})",
+        )
+    alsa_devs = _list_alsa_capture_devices()
+    if alsa_devs and shutil.which("arecord"):
+        hw = alsa_devs[0][0]
+        return (
+            ["arecord", "-q", "-D", hw, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"],
+            f"arecord({hw})",
+        )
+    if shutil.which("pw-cat"):
+        return (
+            ["pw-cat", "--record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"],
+            "pw-cat(--raw)",
+        )
+    return ([], "")
 
 
 def record_voice_vad(
@@ -752,27 +988,22 @@ def record_voice_vad(
     silence_sec: float = 1.35,
     start_timeout: float = 7.0,
     log_silence: bool = True,
+    _retried_fix: bool = False,
 ) -> tuple[bool, str, int]:
     """
-    Records pure 16kHz mono RAW PCM from the real hardware microphone (explicitly skipping .monitor sinks),
-    applies adaptive VAD + peak auto-gain normalization, and logs telemetry if mic input is dead.
+    Records pure 16kHz mono RAW PCM from a VERIFIED real hardware microphone (never .monitor loopback!),
+    auto-runs hardware duplex/ALSA fix & live RMS re-probing if the first attempt captures flatline audio,
+    and applies up to 40x peak auto-gain normalization for quiet laptop DMICs.
     """
-    real_src = pick_best_mic_source()
-    if shutil.which("parecord"):
-        cmd = ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80"]
-        if real_src:
-            cmd += ["-d", real_src]
-        rec_name = f"parecord({real_src or 'default'})"
-    elif shutil.which("pw-cat"):
-        cmd = ["pw-cat", "--record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]
-        rec_name = "pw-cat(--raw)"
-    elif shutil.which("arecord"):
-        cmd = ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]
-        rec_name = "arecord"
-    else:
-        err = "No audio recorder found (install pulseaudio-utils or alsa-utils)."
-        log_vetra_error("jarvis-mic", "NO_RECORDER", err)
-        return False, err, 0
+    cmd, rec_name = _resolve_live_recorder_cmd()
+    if not cmd:
+        if not _retried_fix:
+            fix_microphone()
+            cmd, rec_name = _resolve_live_recorder_cmd()
+        if not cmd:
+            err = "No hardware microphone recorder found (install pulseaudio-utils or alsa-utils)."
+            log_vetra_error("jarvis-mic", "NO_RECORDER", err)
+            return False, err, 0
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     assert proc.stdout is not None
@@ -852,9 +1083,21 @@ def record_voice_vad(
     raw_pcm = b"".join(frames)
     dur_ms = int((len(raw_pcm) / (16000 * 2)) * 1000)
 
-    # Even if RMS stayed below dynamic threshold (soft laptop mic!), keep audio whenever peak_rms > 15
-    if dur_ms < 250 or peak_rms < 15.0:
-        msg = f"Mic captured near-zero audio (peak_rms={peak_rms:.1f}, src={rec_name}). Click Fix Mic or check input device."
+    # Even if RMS stayed low (quiet laptop DMIC!), keep audio whenever peak_rms >= 4.0 (40x auto-gain rescues it!).
+    # If completely flatline (< 4.0) on first try, automatically run fix_microphone() (duplex profile + ALSA cards + RMS probe) and retry ONCE!
+    if dur_ms < 250 or peak_rms < 4.0:
+        if not _retried_fix and log_silence:
+            fix_res = fix_microphone()
+            if fix_res.get("ready"):
+                return record_voice_vad(
+                    out_wav,
+                    max_sec=max_sec,
+                    silence_sec=silence_sec,
+                    start_timeout=start_timeout,
+                    log_silence=log_silence,
+                    _retried_fix=True,
+                )
+        msg = f"Mic captured near-zero audio (peak_rms={peak_rms:.1f}, src={rec_name}). Check Fn+F9 hardware mic-mute or click Fix Mic."
         if log_silence:
             log_vetra_error("jarvis-mic", "MIC_SILENT", msg, f"threshold={threshold:.1f}, dur_ms={dur_ms}")
         return False, msg, dur_ms
@@ -1089,12 +1332,18 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
     workspace.mkdir(parents=True, exist_ok=True)
     try:
         if tool == "write_file":
-            rel = str(args.get("path", "")).lstrip("/")
+            rel = str(
+                args.get("path") or args.get("filename") or args.get("file") or args.get("file_path") or ""
+            ).lstrip("/")
+            content = str(
+                args.get("content") if "content" in args else (args.get("code") or args.get("text") or args.get("body") or "")
+            )
+            if not rel or not content.strip():
+                return {"tool": tool, "target": rel or "(empty)", "ok": False, "output": "BLOCKED: write_file requires non-empty path and content."}
             dest = _safe_ws_path(workspace, rel)
             if dest is None or dest == workspace.resolve():
                 return {"tool": tool, "target": rel, "ok": False, "output": "Blocked path traversal or invalid target."}
             dest.parent.mkdir(parents=True, exist_ok=True)
-            content = str(args.get("content", ""))
             dest.write_text(content, encoding="utf-8")
             return {"tool": tool, "target": rel, "ok": True, "output": f"Wrote {len(content)} bytes to {dest}"}
 
@@ -1115,7 +1364,7 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
             return {"tool": tool, "target": str(target), "ok": True, "output": "\n".join(items) or "(empty)"}
 
         if tool == "run_command":
-            cmd = str(args.get("command", "")).strip()
+            cmd = str(args.get("command") or args.get("cmd") or "").strip()
             if any(bad in cmd for bad in ("rm -rf /", "mkfs", "dd if=", ":(){")):
                 return {"tool": tool, "target": cmd, "ok": False, "output": "Blocked destructive command."}
             res = subprocess.run(
@@ -1128,24 +1377,58 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
             return {"tool": tool, "target": cmd, "ok": res.returncode == 0, "output": out or f"exit {res.returncode}"}
 
         if tool == "start_server":
-            cmd = str(args.get("command", "")).strip()
+            cmd = str(args.get("command") or args.get("cmd") or "").strip()
             if not cmd or any(bad in cmd for bad in ("rm -rf /", "mkfs", "dd if=", ":(){")):
                 return {"tool": tool, "target": cmd, "ok": False, "output": "Invalid or blocked server command."}
             port = int(args.get("port", 8080))
             if not (1024 <= port <= 65535):
                 return {"tool": tool, "target": f":{port}", "ok": False, "output": "Port must be between 1024 and 65535."}
+            # Block serving an empty directory with no app files!
+            serve_dir = workspace
+            has_app = any((workspace / f).is_file() for f in ("index.html", "package.json", "app.py", "main.py", "server.js"))
+            if not has_app:
+                for sub in sorted(workspace.iterdir()) if workspace.is_dir() else []:
+                    if sub.is_dir() and not sub.name.startswith(".") and any((sub / f).is_file() for f in ("index.html", "package.json", "app.py", "main.py")):
+                        serve_dir = sub
+                        has_app = True
+                        break
+            if not has_app:
+                return {"tool": tool, "target": f"http://localhost:{port}", "ok": False, "output": "BLOCKED: Workspace has no app files (no index.html / package.json). Call write_file first!"}
             log_path = f"/tmp/vetra-agent-srv-{port}.log"
             with open(log_path, "wb") as lf:
                 proc = subprocess.Popen(
                     ["bash", "-c", cmd],
-                    cwd=str(workspace),
+                    cwd=str(serve_dir),
                     stdin=subprocess.DEVNULL,
                     stdout=lf,
                     stderr=lf,
                     start_new_session=True,
                 )
             url = f"http://localhost:{port}"
-            time.sleep(0.8)
+            # Verify TCP bind + real HTTP 200 (not an empty directory listing!)
+            verified_code, verified_body = 0, ""
+            for _ in range(25):
+                time.sleep(0.2)
+                try:
+                    with urllib.request.urlopen(url, timeout=1.5) as r:
+                        verified_code = r.status
+                        verified_body = r.read(2048).decode("utf-8", errors="ignore")
+                        break
+                except Exception:
+                    if proc.poll() is not None:
+                        break
+            if verified_code == 0 or verified_code >= 500 or "<title>Directory listing for" in verified_body:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except Exception:
+                    pass
+                log_tail = ""
+                try:
+                    log_tail = Path(log_path).read_text(encoding="utf-8", errors="ignore")[-400:].strip()
+                except Exception:
+                    pass
+                reason = "served an empty directory listing (missing index.html)" if "<title>Directory listing for" in verified_body else f"failed HTTP check (status={verified_code})"
+                return {"tool": tool, "target": url, "ok": False, "output": f"BLOCKED: Server on :{port} {reason}. {log_tail}"}
             servers = []
             if SERVERS_PATH.exists():
                 try:
@@ -1158,7 +1441,7 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                     "port": port,
                     "pid": proc.pid,
                     "command": cmd,
-                    "workspace": str(workspace),
+                    "workspace": str(serve_dir),
                     "url": url,
                     "log_path": log_path,
                 }
@@ -1166,10 +1449,22 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
             tmp_srv = SERVERS_PATH.with_suffix(".json.tmp")
             tmp_srv.write_text(json.dumps(servers, indent=2))
             os.replace(tmp_srv, SERVERS_PATH)
-            return {"tool": tool, "target": url, "ok": True, "output": f"Server LIVE at {url} (PID {proc.pid})"}
+            return {"tool": tool, "target": url, "ok": True, "output": f"Server VERIFIED LIVE (HTTP {verified_code}, {len(verified_body)}B) at {url} (PID {proc.pid})"}
 
         if tool == "open_url":
-            url = str(args.get("url", "http://localhost:8080"))
+            url = str(args.get("url", "")).strip()
+            if not url:
+                return {"tool": tool, "target": "", "ok": False, "output": "BLOCKED: open_url requires a real URL."}
+            if re.match(r"^https?://(?:localhost|127\.0\.0\.1)(?::(\d+))?", url):
+                try:
+                    with urllib.request.urlopen(url, timeout=2.0) as r:
+                        body = r.read(2048).decode("utf-8", errors="ignore")
+                        if r.status >= 500 or "<title>Directory listing for" in body or len(body.strip()) < 20:
+                            return {"tool": tool, "target": url, "ok": False, "output": f"BLOCKED: {url} is serving an empty/error page (HTTP {r.status}). Write real index.html first!"}
+                except Exception as e:
+                    return {"tool": tool, "target": url, "ok": False, "output": f"BLOCKED: Nothing is serving at {url} ({e}). Call write_file + start_server first!"}
+            if os.environ.get("VETRA_NO_BROWSER") == "1":
+                return {"tool": tool, "target": url, "ok": True, "output": f"Verified live URL {url} (headless test mode)"}
             subprocess.Popen(
                 ["chromium", "--ozone-platform-hint=auto", url],
                 stdin=subprocess.DEVNULL,
@@ -1177,7 +1472,7 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            return {"tool": tool, "target": url, "ok": True, "output": f"Opened {url} in Chromium"}
+            return {"tool": tool, "target": url, "ok": True, "output": f"Verified live & opened {url} in Chromium"}
 
         if tool == "open_app":
             app = str(args.get("app", "")).lower().strip()

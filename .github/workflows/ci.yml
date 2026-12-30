@@ -41,3 +41,54 @@ jobs:
                   compile(b, f'{f}#PY{i}', 'exec')
           print('All 33+ OS scripts, XMLs, and Python engines validated cleanly!')
           "
+      - name: Run Jarvis Python mic & agentic E2E logic tests
+        run: |
+          python3 - <<'PYTEST'
+          import importlib.util, os, signal, struct, tempfile
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("jarvis_engine", "os/mkosi.extra/usr/share/vibeos/jarvis/jarvis_engine.py")
+          je = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(je)
+
+          # 1. Mic quiet DMIC auto-gain (40x boost) & RMS calculation
+          quiet = struct.pack("<200h", *([15, -15] * 100))
+          rms_before = je._pcm_rms(quiet)
+          boosted = je._normalize_pcm16(quiet)
+          rms_after = je._pcm_rms(boosted)
+          assert 14.0 <= rms_before <= 16.0, f"bad rms_before={rms_before}"
+          assert rms_after >= rms_before * 35.0, f"expected 40x gain, got {rms_after}/{rms_before}"
+
+          # 2. Path traversal protection
+          with tempfile.TemporaryDirectory() as td:
+              ws = Path(td)
+              assert je._safe_ws_path(ws, "../../etc/passwd") is None
+              assert je._safe_ws_path(ws, "portfolio/index.html") is not None
+
+              # 3. Empty workspace MUST block start_server & open_url!
+              r_srv = je.execute_tool("start_server", {"command": "python3 -m http.server 19881", "port": 19881}, ws, {})
+              assert not r_srv["ok"] and "BLOCKED" in r_srv["output"], r_srv
+              r_open = je.execute_tool("open_url", {"url": "http://localhost:19881"}, ws, {})
+              assert not r_open["ok"] and "BLOCKED" in r_open["output"], r_open
+
+              # 4. Real write_file + verified HTTP 200 start_server + verified open_url!
+              os.environ["VETRA_NO_BROWSER"] = "1"
+              r_wr = je.execute_tool("write_file", {"filename": "index.html", "code": "<!DOCTYPE html><html><body><h1>Jarvis Live Test</h1></body></html>"}, ws, {})
+              assert r_wr["ok"], r_wr
+              r_live = je.execute_tool("start_server", {"command": "python3 -m http.server 19882", "port": 19882}, ws, {})
+              assert r_live["ok"] and "VERIFIED LIVE (HTTP 200" in r_live["output"], r_live
+              r_url = je.execute_tool("open_url", {"url": "http://localhost:19882"}, ws, {})
+              assert r_url["ok"], r_url
+
+              # Clean up server PID
+              import json
+              if je.SERVERS_PATH.exists():
+                  for s in json.loads(je.SERVERS_PATH.read_text()):
+                      if s.get("port") == 19882:
+                          try:
+                              os.killpg(os.getpgid(s["pid"]), signal.SIGTERM)
+                          except Exception:
+                              pass
+
+          print("Jarvis mic auto-gain & agentic HTTP 200 E2E tests PASSED!")
+          PYTEST

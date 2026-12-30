@@ -88,9 +88,14 @@ echo "$NET_LINES" | grep -qi "realtek\|10ec:" && { dpkg -s firmware-realtek >/de
 echo "$NET_LINES" | grep -qi "qualcomm\|atheros\|168c:\|17cb:" && { dpkg -s firmware-atheros >/dev/null 2>&1 || PKGS+=(firmware-atheros); }
 echo "$NET_LINES" | grep -qi "broadcom\|14e4:" && { dpkg -s firmware-brcm80211 >/dev/null 2>&1 || PKGS+=(firmware-brcm80211); }
 
-# 4. Audio (Intel SOF / Realtek HDA / AMD ACP)
+# 4. Audio (Intel SOF / Realtek HDA / AMD ACP DMIC microphone arrays)
 dpkg -s alsa-ucm-conf >/dev/null 2>&1 || PKGS+=(alsa-ucm-conf)
 dpkg -s firmware-sof-signed >/dev/null 2>&1 || PKGS+=(firmware-sof-signed)
+if echo "$PCI" | grep -qiE '1022:15e2|acp|coprocessor.*amd'; then
+  for mod in snd_rn_pci_acp3x snd_pci_acp5x snd_pci_acp6x snd_acp3x_pdm_dma snd_soc_dmic; do
+    modprobe "$mod" 2>/dev/null || true
+  done
+fi
 
 # 5. Laptop Vendor WMI / Hardware-Specific Quirks (strictly scoped by DMI!)
 case "${DMI_VENDOR,,}" in
