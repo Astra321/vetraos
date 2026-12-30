@@ -2607,10 +2607,13 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    static E2E_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn e2e_agent_loop_recovers_from_premature_open_url_and_serves_real_http_200() {
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
+        let _guard = E2E_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let tmp = std::env::temp_dir().join(format!("vetra-e2e-portfolio-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -2723,6 +2726,7 @@ mod tests {
     fn empty_native_tool_response_auto_falls_back_to_fenced_code_and_serves_http_200() {
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
+        let _guard = E2E_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let tmp = std::env::temp_dir().join(format!("vetra-e2e-empty-fallback-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
