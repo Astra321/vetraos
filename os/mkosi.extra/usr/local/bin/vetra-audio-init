@@ -28,7 +28,33 @@ for card in /proc/asound/card[0-9]*; do
   done
 done
 
-# 1b. Ensure PipeWire analog sound cards use a Duplex (+input:) profile so microphone sources exist!
+# 1b. Ensure PipeWire analog sound cards use a Duplex (+input:) profile via NATIVE pw-dump/wpctl (zero pactl dependency!)
+if command -v pw-dump >/dev/null 2>&1 && command -v wpctl >/dev/null 2>&1; then
+  python3 - <<'PY' 2>/dev/null || true
+import json, subprocess
+try:
+    objs = json.loads(subprocess.check_output(["pw-dump"], text=True, stderr=subprocess.DEVNULL, timeout=4))
+    for obj in objs:
+        info = obj.get("info") or {}
+        props = info.get("props") or {}
+        if props.get("media.class") != "Audio/Device":
+            continue
+        dev_id = str(obj.get("id"))
+        params = info.get("params") or {}
+        active = (params.get("Profile") or [{}])[0].get("name", "")
+        if not active or active == "off" or ("+input:" not in active and "hifi" not in active.lower()):
+            for p in params.get("EnumProfile") or []:
+                pn = str(p.get("name") or "")
+                if str(p.get("available") or "") == "no" or pn == "off":
+                    continue
+                if "output:analog-stereo+input:analog-stereo" in pn or "+input:" in pn:
+                    subprocess.run(["wpctl", "set-profile", dev_id, str(p.get("index"))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    break
+except Exception:
+    pass
+PY
+fi
+
 if command -v pactl >/dev/null 2>&1; then
   for card in $(pactl list short cards 2>/dev/null | awk '{print $2}' || true); do
     if echo "$card" | grep -qiE 'pci.*analog|pci.*00\.6|alc|hda|acp'; then
@@ -37,10 +63,15 @@ if command -v pactl >/dev/null 2>&1; then
   done
 fi
 
-# 2. Wait for PipeWire + WirePlumber to expose a real (non-auto_null) audio sink (up to 8s)
+# 2. Wait for PipeWire + WirePlumber to expose a real (non-Dummy) audio sink (up to 8s)
 READY=0
 for _ in $(seq 1 16); do
-  if command -v pactl >/dev/null 2>&1; then
+  if command -v wpctl >/dev/null 2>&1; then
+    if wpctl status 2>/dev/null | awk '/Audio/,/Video/' | awk '/Sinks:/,/Sources:/' | grep -qvE 'Dummy Output|Sinks:|Sources:|^[[:space:]]*$'; then
+      READY=1
+      break
+    fi
+  elif command -v pactl >/dev/null 2>&1; then
     SINKS="$(pactl list short sinks 2>/dev/null | awk '$2 != "auto_null" {print $2}' || true)"
     if [ -n "$SINKS" ]; then
       READY=1

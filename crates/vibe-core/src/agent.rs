@@ -1875,9 +1875,24 @@ fn call_any_text_provider(
     call_harness_resilient(&cfg, provider, model, sys, prompt)
 }
 
+/// Models whose Ollama native `tools` chat template frequently returns empty responses
+/// (`content=""`, `tool_calls=null`) — for these, clean fenced-code extraction (`**index.html**` +
+/// ` ```html `) is vastly faster, more reliable, and produces complete code on the first turn!
+fn prefers_fenced_code_mode(model: &str) -> bool {
+    let lo = model.to_ascii_lowercase();
+    lo.contains("qwen3.5")
+        || lo.contains("qwen3:")
+        || lo.contains("deepseek-r1")
+        || lo.contains("gemma")
+        || lo.contains(":0.5b")
+        || lo.contains(":1b")
+        || lo.contains(":1.5b")
+        || lo.contains(":2b")
+}
+
 /// Runs a real, verified multi-step local Ollama tool loop and returns `(reply_text, tools_used)`.
-/// Enforces: files written BEFORE server starts, HTTP 200 BEFORE browser opens, auto-recovery nudges
-/// if a small local model tries to stop with 0 files written on a build request!
+/// Enforces: files written BEFORE server starts, HTTP 200 BEFORE browser opens, auto-fallback from
+/// empty native tool responses to clean fenced-code mode, and auto-recovery nudges!
 fn run_ollama_agentic_loop(
     model: &str,
     workspace: &str,
@@ -1905,7 +1920,7 @@ fn run_ollama_agentic_loop(
 
     let mut all_tools_used: Vec<ToolExecution> = Vec::new();
     let mut seen_calls: HashSet<String> = HashSet::new();
-    let mut native_tools_supported = enable_tools;
+    let mut native_tools_supported = enable_tools && !prefers_fenced_code_mode(model);
     let mut files_written: usize = 0;
     let mut live_server_url: Option<String> = None;
     let mut opened_browser = false;
@@ -1913,8 +1928,24 @@ fn run_ollama_agentic_loop(
     let max_steps = if enable_tools { 8 } else { 1 };
     let mut final_reply = String::new();
 
+    let effective_sys = if enable_tools && !native_tools_supported {
+        format!(
+            "{sys_prompt}\n\
+             OUTPUT FORMAT (IMPORTANT): Output complete, ready-to-run files directly using bold filename headers + fenced code blocks, e.g.:\n\
+             **index.html**\n\
+             ```html\n\
+             <!DOCTYPE html>...\n\
+             ```\n\
+             VetraOS automatically writes every fenced file to disk, starts a verified HTTP server, and opens the live app."
+        )
+    } else {
+        sys_prompt.to_string()
+    };
+
     if api_msgs.is_empty() || api_msgs[0].get("role").and_then(|r| r.as_str()) != Some("system") {
-        api_msgs.insert(0, json!({ "role": "system", "content": sys_prompt }));
+        api_msgs.insert(0, json!({ "role": "system", "content": effective_sys }));
+    } else if enable_tools && !native_tools_supported {
+        api_msgs[0] = json!({ "role": "system", "content": effective_sys });
     }
 
     for _step in 0..max_steps {
@@ -2011,14 +2042,28 @@ fn run_ollama_agentic_loop(
             sort_tool_calls(&mut calls);
         }
 
+        // AUTO-FALLBACK: If native Ollama tool-calling returned completely empty (common on Qwen3 / small models),
+        // flip off native `tools` and immediately retry cleanly in fenced-code mode!
+        if enable_tools && native_tools_supported && calls.is_empty() && content_str.is_empty() {
+            native_tools_supported = false;
+            api_msgs.push(json!({
+                "role": "user",
+                "content": "Output the complete working code directly using bold filename headers + fenced code blocks (e.g. **index.html** followed by ```html ... ```). Do not leave the response empty."
+            }));
+            continue;
+        }
+
         if calls.is_empty() {
             // ANTI-TRASH GATE: Never accept 0 files written on a build request without nudging the model!
             if wants_build && files_written == 0 && nudges_used < 2 {
                 nudges_used += 1;
-                api_msgs.push(msg_obj);
+                native_tools_supported = false;
+                if !content_str.is_empty() {
+                    api_msgs.push(msg_obj);
+                }
                 api_msgs.push(json!({
                     "role": "user",
-                    "content": "You have NOT created any files on disk yet (0 files written). Do NOT give explanations or open a browser yet. RIGHT NOW call write_file with path='index.html' and complete, modern, visually polished HTML + embedded CSS + JavaScript code (or output a complete ```html:index.html code block)."
+                    "content": "You have NOT created any files on disk yet (0 files written). RIGHT NOW output a complete, polished, self-contained **index.html** inside a ```html ... ``` code block (with embedded CSS and JS)."
                 }));
                 continue;
             }
@@ -2668,6 +2713,90 @@ mod tests {
         assert!(live_srv.unwrap().output.contains("VERIFIED LIVE (HTTP 200"));
 
         // Clean up the test server
+        if let Some(p) = live_srv.and_then(|s| parse_localhost_port(s.target.split_whitespace().next().unwrap_or(""))) {
+            let _ = stop_agent_server(p);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn empty_native_tool_response_auto_falls_back_to_fenced_code_and_serves_http_200() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = std::env::temp_dir().join(format!("vetra-e2e-empty-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = tmp.to_string_lossy().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let turn = Arc::new(Mutex::new(0usize));
+        let turn_srv = Arc::clone(&turn);
+
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 8192];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let mut t = turn_srv.lock().unwrap();
+                *t += 1;
+                let step = *t;
+                drop(t);
+
+                // Turn 1: simulate broken Ollama native-tools template returning completely empty!
+                // Turn 2: after auto-fallback drops `"tools"`, returns fenced **index.html**!
+                // Turn 3: done!
+                let resp_json = if step == 1 && req_str.contains("\"tools\"") {
+                    json!({ "message": { "role": "assistant", "content": "" } })
+                } else if step == 2 {
+                    assert!(!req_str.contains("\"tools\""), "Expected retry without tools array");
+                    json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "**index.html**\n```html\n<!DOCTYPE html><html><body><h1>Auto-Fallback Portfolio</h1></body></html>\n```"
+                        }
+                    })
+                } else {
+                    json!({ "message": { "role": "assistant", "content": "Portfolio ready." } })
+                };
+                let body = resp_json.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(http.as_bytes());
+                if step >= 3 {
+                    break;
+                }
+            }
+        });
+
+        // Note: use a model name that starts with native tools enabled (`qwen2.5-coder:7b`)
+        // to test runtime empty-response fallback; `qwen3.5:2b` skips native tools immediately!
+        assert!(prefers_fenced_code_mode("qwen3.5:2b"));
+        assert!(!prefers_fenced_code_mode("qwen2.5-coder:7b"));
+
+        std::env::set_var("VETRA_OLLAMA_ADDR", mock_addr.to_string());
+        std::env::set_var("VETRA_NO_BROWSER", "1");
+        let api_msgs = vec![
+            json!({ "role": "system", "content": "You are Vetra AI." }),
+            json!({ "role": "user", "content": "build a dark portfolio website" }),
+        ];
+        let (_reply, tools) = run_ollama_agentic_loop("qwen2.5-coder:7b", &ws, false, "sys", api_msgs, true);
+        std::env::remove_var("VETRA_OLLAMA_ADDR");
+        std::env::remove_var("VETRA_NO_BROWSER");
+        let _ = srv_handle.join();
+
+        assert!(tmp.join("index.html").is_file(), "index.html must be written via fenced-code fallback");
+        let live_srv = tools.iter().find(|t| t.tool == "start_server" && t.ok);
+        assert!(live_srv.is_some(), "Expected auto-started verified HTTP 200 server, tools={tools:?}");
         if let Some(p) = live_srv.and_then(|s| parse_localhost_port(s.target.split_whitespace().next().unwrap_or(""))) {
             let _ = stop_agent_server(p);
         }

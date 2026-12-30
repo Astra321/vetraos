@@ -686,6 +686,113 @@ def _list_alsa_capture_devices() -> list[tuple[str, str]]:
     return devs
 
 
+def _enable_duplex_via_wpctl() -> list[str]:
+    """
+    100% Native PipeWire (pw-dump + wpctl) card profile & route activator — works even when
+    `pulseaudio-utils` (`pactl`/`parecord`) is NOT installed on the system!
+    """
+    actions: list[str] = []
+    if not (shutil.which("pw-dump") and shutil.which("wpctl")):
+        return actions
+    raw = _run_out(["pw-dump"], timeout=4.0)
+    if not raw.strip():
+        return actions
+    try:
+        objs = json.loads(raw)
+    except Exception:
+        return actions
+
+    for obj in objs:
+        info = obj.get("info") or {}
+        props = info.get("props") or {}
+        if props.get("media.class") != "Audio/Device":
+            continue
+        dev_id = obj.get("id")
+        if dev_id is None:
+            continue
+        params = info.get("params") or {}
+        active_profs = params.get("Profile") or []
+        active_name = (active_profs[0].get("name") or "") if active_profs else ""
+        # Switch off or output-only profiles to a Duplex (+input:) / HiFi profile
+        if not active_name or active_name == "off" or ("+input:" not in active_name and "hifi" not in active_name.lower()):
+            enum_profs = params.get("EnumProfile") or []
+            best_idx, best_name = None, ""
+            for p in enum_profs:
+                pname = str(p.get("name") or "")
+                avail = str(p.get("available") or "")
+                if avail == "no" or pname == "off":
+                    continue
+                if "output:analog-stereo+input:analog-stereo" in pname:
+                    best_idx, best_name = p.get("index"), pname
+                    break
+                if "+input:" in pname or "hifi" in pname.lower():
+                    best_idx, best_name = p.get("index"), pname
+            if best_idx is not None:
+                subprocess.run(
+                    ["wpctl", "set-profile", str(dev_id), str(best_idx)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                actions.append(f"wpctl-profile:{dev_id}={best_name}")
+
+        # Prefer available Internal Mic / DMIC route over unplugged Headset Mic
+        enum_routes = params.get("EnumRoute") or []
+        for r in enum_routes:
+            if str(r.get("direction") or "").lower() != "input":
+                continue
+            rname = str(r.get("name") or "").lower()
+            avail = str(r.get("available") or "")
+            if avail != "no" and any(k in rname for k in ("internal-mic", "dmic", "builtin", "digital-mic")):
+                ridx = r.get("index")
+                if ridx is not None:
+                    subprocess.run(
+                        ["wpctl", "set-route", str(dev_id), str(ridx)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    actions.append(f"wpctl-route:{dev_id}={rname}")
+                break
+    return actions
+
+
+def _list_pw_mic_sources() -> list[tuple[str, str, str]]:
+    """
+    Lists real non-monitor PipeWire Audio/Source nodes via `pw-dump` (ZERO `pactl` dependency!).
+    Returns `[(node_id_str, node_name, description)]` sorted with USB/BT/DMIC/Internal mics first.
+    """
+    if not shutil.which("pw-dump"):
+        return []
+    raw = _run_out(["pw-dump"], timeout=4.0)
+    if not raw.strip():
+        return []
+    try:
+        objs = json.loads(raw)
+    except Exception:
+        return []
+    cands: list[tuple[int, str, str, str]] = []
+    for obj in objs:
+        info = obj.get("info") or {}
+        props = info.get("props") or {}
+        if props.get("media.class") != "Audio/Source":
+            continue
+        nid = str(obj.get("id", ""))
+        nname = str(props.get("node.name") or "")
+        desc = str(props.get("node.description") or nname or f"node-{nid}")
+        low = (nname + " " + desc).lower()
+        if ".monitor" in low or "monitor of" in low:
+            continue
+        score = 10
+        if "bluez" in low or "usb" in low:
+            score += 30
+        elif any(k in low for k in ("dmic", "acp", "internal", "mic", "analog", "input")):
+            score += 20
+        if str(info.get("state") or "").lower() == "running":
+            score += 10
+        cands.append((score, nid, nname, desc))
+    cands.sort(key=lambda x: x[0], reverse=True)
+    return [(nid, nname, desc) for _, nid, nname, desc in cands]
+
+
 def _list_pulse_mic_sources() -> list[str]:
     """Lists all real non-monitor PulseAudio/PipeWire sources sorted by priority."""
     out = _run_out(["pactl", "list", "short", "sources"])
@@ -717,13 +824,18 @@ def pick_best_mic_source() -> str:
     cfg = load_jarvis_cfg()
     saved_dev = str(cfg.get("mic_device") or "").strip()
     saved_back = str(cfg.get("mic_backend") or "").strip()
+    pw_sources = _list_pw_mic_sources()
+    if saved_back == "pw-record" and saved_dev and any(s[0] == saved_dev or s[1] == saved_dev for s in pw_sources):
+        return saved_dev
+    if pw_sources:
+        return pw_sources[0][1] or pw_sources[0][0]
     sources = _list_pulse_mic_sources()
     if saved_back == "parecord" and saved_dev and saved_dev in sources:
         return saved_dev
     return sources[0] if sources else ""
 
 
-def _probe_raw_rms(cmd: list[str], probe_sec: float = 0.45) -> tuple[bool, float, int]:
+def _probe_raw_rms(cmd: list[str], probe_sec: float = 0.55) -> tuple[bool, float, int]:
     """Captures raw 16kHz s16le PCM for `probe_sec` using non-blocking select and returns `(got_bytes, peak_rms, byte_count)`."""
     import select
     try:
@@ -770,27 +882,38 @@ def _probe_raw_rms(cmd: list[str], probe_sec: float = 0.45) -> tuple[bool, float
 
 def probe_live_microphones() -> tuple[str, str, float, list[str]]:
     """
-    Probes EVERY real PipeWire source AND hardware ALSA capture device for live audio energy.
+    Probes EVERY real native PipeWire source (`pw-record`), PulseAudio source (`parecord`),
+    AND direct ALSA capture device (`arecord`) for live audio energy.
     Returns `(best_backend, best_device, best_rms, summary_lines)`.
     """
     summary: list[str] = []
     best_back, best_dev, best_rms = "", "", -1.0
 
-    # 1. Probe all PipeWire/Pulse non-monitor sources via parecord --raw
-    if shutil.which("parecord"):
+    # 1. PRIORITY 1: Native PipeWire `pw-record` via `pw-dump` (ZERO `pulseaudio-utils` dependency!)
+    if shutil.which("pw-record"):
+        for nid, nname, desc in _list_pw_mic_sources():
+            target = nname or nid
+            cmd = ["pw-record", "--target", target, "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]
+            ok, rms, nbytes = _probe_raw_rms(cmd, 0.55)
+            summary.append(f"pw-rec:{target}(rms={rms:.2f},b={nbytes})")
+            if ok and rms > best_rms:
+                best_back, best_dev, best_rms = "pw-record", target, rms
+
+    # 2. PRIORITY 2: PulseAudio `parecord` (if installed and pw-record didn't find a strong live signal)
+    if best_rms < 1.0 and shutil.which("parecord"):
         for src in _list_pulse_mic_sources():
             cmd = ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=50", "-d", src]
-            ok, rms, nbytes = _probe_raw_rms(cmd, 0.45)
-            summary.append(f"pw:{src}(rms={rms:.1f},b={nbytes})")
+            ok, rms, nbytes = _probe_raw_rms(cmd, 0.55)
+            summary.append(f"pa:{src}(rms={rms:.2f},b={nbytes})")
             if ok and rms > best_rms:
                 best_back, best_dev, best_rms = "parecord", src, rms
 
-    # 2. If no live PipeWire source produced real signal (rms >= 3.0), probe direct ALSA plughw capture devices!
-    if best_rms < 3.0 and shutil.which("arecord"):
+    # 3. PRIORITY 3: Direct ALSA `arecord -D plughw:C,D` fallback
+    if best_rms < 1.0 and shutil.which("arecord"):
         for hw, label in _list_alsa_capture_devices():
             cmd = ["arecord", "-q", "-D", hw, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]
-            ok, rms, nbytes = _probe_raw_rms(cmd, 0.45)
-            summary.append(f"alsa:{hw}[{label}](rms={rms:.1f},b={nbytes})")
+            ok, rms, nbytes = _probe_raw_rms(cmd, 0.55)
+            summary.append(f"alsa:{hw}[{label}](rms={rms:.2f},b={nbytes})")
             if ok and rms > best_rms:
                 best_back, best_dev, best_rms = "arecord", hw, rms
 
@@ -813,7 +936,7 @@ def check_microphone() -> dict:
     best_back, best_dev, best_rms, summary = probe_live_microphones()
     if best_back and best_dev:
         info["recorder"] = best_back
-        info["backend"] = "pipewire-pulse" if best_back == "parecord" else "alsa-hw"
+        info["backend"] = "pipewire-native" if best_back == "pw-record" else ("pipewire-pulse" if best_back == "parecord" else "alsa-hw")
         info["device"] = best_dev
         info["ok"] = True
         if best_back == "parecord" and shutil.which("pactl"):
@@ -822,22 +945,27 @@ def check_microphone() -> dict:
             v_s = _run_out(["pactl", "get-source-volume", best_dev])
             m_v = re.search(r"(\d+)%", v_s)
             info["volume"] = int(m_v.group(1)) if m_v else 90
+        elif shutil.which("wpctl"):
+            v_s = _run_out(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            info["muted"] = "MUTED" in v_s.upper()
+            m_v = re.search(r"([0-9]+\.[0-9]+)", v_s)
+            info["volume"] = int(float(m_v.group(1)) * 100) if m_v else 100
         else:
             info["volume"] = 90
             info["muted"] = False
 
-        # Live mic must produce real non-zero ambient energy (rms >= 2.0), not flatline 0.0!
-        info["ready"] = (not info["muted"]) and best_rms >= 2.0
+        # Live mic must produce real non-zero ambient noise floor (rms >= 0.3); truly dead/muted digital silence is 0.00!
+        info["ready"] = (not info["muted"]) and best_rms >= 0.3
         if info["ready"]:
             cfg = load_jarvis_cfg()
             cfg["mic_backend"] = best_back
             cfg["mic_device"] = best_dev
             save_jarvis_cfg(cfg)
-            info["detail"] = f"LIVE: {best_dev} (rms={best_rms:.1f}, {info['volume']}% · {best_back})"
+            info["detail"] = f"LIVE: {best_dev} (rms={best_rms:.2f}, {info['volume']}% · {best_back})"
         elif info["muted"]:
             info["detail"] = f"{best_dev} is MUTED — click Fix Mic"
         else:
-            info["detail"] = f"Flatline audio (rms={best_rms:.1f}) on {best_dev} — click Fix Mic or check Fn+F9 mic-mute key"
+            info["detail"] = f"Flatline audio (rms={best_rms:.2f}) on {best_dev} — click Fix Mic or check Fn+F9 mic-mute key"
             log_vetra_error("jarvis-mic", "MIC_FLATLINE", info["detail"], " | ".join(summary[:4]))
     else:
         info["detail"] = "No microphone capture device detected — click Fix Mic or check PipeWire/ALSA"
@@ -847,20 +975,22 @@ def check_microphone() -> dict:
 
 def fix_microphone() -> dict:
     """
-    Full hardware mic repair:
+    Full hardware mic repair (works natively with wpctl/pw-dump even without pactl!):
     1) Starts PipeWire/WirePlumber
-    2) Switches output-only audio cards to Duplex (+input:) & selects Internal Mic port
+    2) Switches output-only audio cards to Duplex (+input:) & selects Internal Mic route via wpctl AND pactl
     3) Unmutes & boosts Capture/Mic/DMIC across EVERY ALSA card (-c 0, -c 1, -c 2...)
-    4) Probes EVERY PipeWire + ALSA capture device for live RMS signal and locks in the live mic!
+    4) Unmutes & sets 100% on every PipeWire Audio/Source node via wpctl
+    5) Probes EVERY PipeWire + ALSA capture device for live RMS signal and locks in the live mic!
     """
     subprocess.run(
         ["systemctl", "--user", "start", "pipewire", "pipewire-pulse", "wireplumber"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    time.sleep(0.2)
+    time.sleep(0.25)
 
-    # 1. Switch any output-only PipeWire sound cards to Duplex (+input:) & pick Internal Mic port
+    # 1. Switch any output-only PipeWire sound cards to Duplex (+input:) via native wpctl AND pactl
+    _enable_duplex_via_wpctl()
     _enable_duplex_card_profiles()
 
     # 2. Unmute & boost hardware capture controls on EVERY ALSA sound card (not just card 0 HDMI!)
@@ -887,25 +1017,39 @@ def fix_microphone() -> dict:
                     stderr=subprocess.DEVNULL,
                 )
 
-    # 3. Unmute & set 100% on ALL real non-monitor PipeWire sources
+    # 3. Unmute & set 100% on ALL real non-monitor PipeWire sources via native wpctl AND pactl
+    if shutil.which("wpctl"):
+        for nid, _nname, _desc in _list_pw_mic_sources():
+            subprocess.run(["wpctl", "set-mute", nid, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["wpctl", "set-volume", nid, "1.0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "1.0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if shutil.which("pactl"):
         for src in _list_pulse_mic_sources():
             subprocess.run(["pactl", "set-source-mute", src, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(["pactl", "set-source-volume", src, "100%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if shutil.which("wpctl"):
-        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "1.0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    time.sleep(0.3)
+    time.sleep(0.35)
 
     # 4. Probe ALL candidates and set the live PipeWire source as default!
     res = check_microphone()
-    if res.get("recorder") == "parecord" and res.get("device") and shutil.which("pactl"):
+    if res.get("recorder") == "pw-record" and res.get("device") and shutil.which("wpctl"):
+        for nid, nname, _desc in _list_pw_mic_sources():
+            if res["device"] in (nid, nname):
+                subprocess.run(["wpctl", "set-default", nid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                break
+    elif res.get("recorder") == "parecord" and res.get("device") and shutil.which("pactl"):
         subprocess.run(["pactl", "set-default-source", res["device"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return res
 
 
 def _build_record_cmd(recorder: str, out_wav: str, source: str = "") -> list[str]:
+    if recorder == "pw-record":
+        cmd = ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16"]
+        if source:
+            cmd += ["--target", source]
+        cmd.append(out_wav)
+        return cmd
     if recorder == "parecord":
         cmd = ["parecord", "--rate=16000", "--channels=1", "--format=s16le", "--file-format=wav"]
         if source:
@@ -945,12 +1089,19 @@ def _normalize_pcm16(raw_pcm: bytes) -> bytes:
 
 
 def _resolve_live_recorder_cmd() -> tuple[list[str], str]:
-    """Resolves the verified live mic command (NEVER falls back to bare parecord which can capture silent .monitor!)."""
+    """Resolves the verified live mic command (prefers native PipeWire `pw-record`, NEVER silent .monitor!)."""
     cfg = load_jarvis_cfg()
     saved_back = str(cfg.get("mic_backend") or "").strip()
     saved_dev = str(cfg.get("mic_device") or "").strip()
+    pw_sources = _list_pw_mic_sources()
     pulse_sources = _list_pulse_mic_sources()
 
+    if saved_back == "pw-record" and saved_dev and shutil.which("pw-record"):
+        if any(saved_dev in (nid, nname) for nid, nname, _ in pw_sources):
+            return (
+                ["pw-record", "--target", saved_dev, "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"],
+                f"pw-record({saved_dev})",
+            )
     if saved_back == "parecord" and saved_dev and saved_dev in pulse_sources and shutil.which("parecord"):
         return (
             ["parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80", "-d", saved_dev],
@@ -960,6 +1111,12 @@ def _resolve_live_recorder_cmd() -> tuple[list[str], str]:
         return (
             ["arecord", "-q", "-D", saved_dev, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"],
             f"arecord({saved_dev})",
+        )
+    if pw_sources and shutil.which("pw-record"):
+        target = pw_sources[0][1] or pw_sources[0][0]
+        return (
+            ["pw-record", "--target", target, "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"],
+            f"pw-record({target})",
         )
     if pulse_sources and shutil.which("parecord"):
         src = pulse_sources[0]
@@ -1083,9 +1240,9 @@ def record_voice_vad(
     raw_pcm = b"".join(frames)
     dur_ms = int((len(raw_pcm) / (16000 * 2)) * 1000)
 
-    # Even if RMS stayed low (quiet laptop DMIC!), keep audio whenever peak_rms >= 4.0 (40x auto-gain rescues it!).
-    # If completely flatline (< 4.0) on first try, automatically run fix_microphone() (duplex profile + ALSA cards + RMS probe) and retry ONCE!
-    if dur_ms < 250 or peak_rms < 4.0:
+    # Even if RMS stayed low (quiet laptop DMIC!), keep audio whenever peak_rms >= 1.5 (40x auto-gain rescues it!).
+    # If completely flatline (< 1.5) on first try, automatically run fix_microphone() (duplex profile + ALSA cards + RMS probe) and retry ONCE!
+    if dur_ms < 250 or peak_rms < 1.5:
         if not _retried_fix and log_silence:
             fix_res = fix_microphone()
             if fix_res.get("ready"):
