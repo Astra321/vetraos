@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VetraOS 2.4 (Obsidian) — The 800 MB Rust Linux OS for AI Developers</title>
+  <meta name="description" content="Ultra-lightweight (~800 MB idle RAM) Rust & Wayland Linux OS with a 60 FPS J.A.R.V.I.S. Voice HUD, Obsidian Memory Vault, DeepSeek-hardened AI Harness, native Rust File Explorer, Wine 12 .exe support, and 1-Click OTA Updates." />
+  <meta property="og:title" content="VetraOS 2.4 (Obsidian) — Rust Linux OS for AI Builders" />
+  <meta property="og:description" content="800 MB idle RAM, 60 FPS J.A.R.V.I.S. Voice HUD, Obsidian Long-Term Memory Vault, DeepSeek-hardened AI Harness, native Rust File Explorer, Wine 12 .exe, Legacy BIOS + UEFI." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://astra321.github.io/vetraos/" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #09090b;
+      --surface: #111114;
+      --surface-2: #16161b;
+      --border: rgba(255, 255, 255, 0.085);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f4f4f7;
+      --muted: rgba(212, 214, 224, 0.68);
+      --subtle: rgba(161, 165, 180, 0.56);
+      --sky: #52c2fa;
+      --emerald: #3dd994;
+      --violet: #ad8cfa;
+      --amber: #f5bd47;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Ambient OLED radial glow (fixed, GPU-safe) */
+    .ambient {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      background:
+        radial-gradient(640px 420px at 78% 18%, rgba(82, 194, 250, 0.085), transparent 65%),
+        radial-gradient(520px 380px at 18% 72%, rgba(173, 140, 250, 0.06), transparent 65%);
+    }
+
+    /* Floating Pill Navbar */
+    header {
+      position: sticky;
+      top: 18px;
+      z-index: 30;
+      display: flex;
+      justify-content: center;
+      padding: 0 16px;
+    }
+    .nav-pill {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      padding: 8px 10px 8px 18px;
+      border-radius: 999px;
+      background: rgba(15, 15, 19, 0.82);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--border);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      text-decoration: none;
+    }
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--emerald);
+      box-shadow: 0 0 12px rgba(61, 217, 148, 0.8);
+    }
+    nav { display: flex; align-items: center; gap: 18px; }
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+      transition: color 180ms ease;
+    }
+    nav a:hover { color: var(--text); }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 10px 9px 18px;
+      border-radius: 999px;
+      background: #f4f4f7;
+      color: #09090b;
+      font-weight: 600;
+      font-size: 13px;
+      text-decoration: none;
+      border: none;
+      cursor: pointer;
+      transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1), background 180ms ease;
+    }
+    .btn-primary:hover { background: #ffffff; transform: translateY(-1px); }
+    .btn-primary:active { transform: scale(0.98); }
+    .btn-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: rgba(9, 9, 11, 0.10);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1);
+    }
+    .btn-primary:hover .btn-icon { transform: translate(1px, -1px) scale(1.05); }
+
+    .btn-ghost {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.045);
+      color: var(--text);
+      font-weight: 500;
+      font-size: 13px;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      transition: background 180ms ease, border-color 180ms ease;
+    }
+    .btn-ghost:hover {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: var(--border-strong);
+    }
+
+    main {
+      position: relative;
+      z-index: 1;
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 0 24px 104px;
+    }
+
+    /* Editorial Split Hero */
+    .hero {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 48px;
+      align-items: center;
+      padding: 88px 0 72px;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 22px;
+    }
+    h1 {
+      font-size: clamp(2.4rem, 4.8vw, 3.85rem);
+      font-weight: 800;
+      letter-spacing: -0.035em;
+      line-height: 1.06;
+      margin-bottom: 20px;
+    }
+    .hero-sub {
+      font-size: 16px;
+      color: var(--muted);
+      max-width: 540px;
+      margin-bottom: 30px;
+    }
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 28px;
+    }
+    .stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 24px;
+      padding-top: 22px;
+      border-top: 1px solid var(--border);
+    }
+    .stat strong {
+      display: block;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .stat span {
+      font-size: 12px;
+      color: var(--subtle);
+    }
+
+    /* Double-Bezel Machined Container */
+    .bezel-outer {
+      padding: 6px;
+      border-radius: 26px;
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid var(--border);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+    .bezel-inner {
+      border-radius: 20px;
+      background: var(--surface);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      padding: 24px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+
+    /* Interactive Jarvis Orb Stage */
+    .orb-card {
+      text-align: center;
+    }
+    .orb-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: var(--subtle);
+    }
+    .orb-status {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11px;
+      letter-spacing: 0.08em;
+    }
+    #jarvisCanvas {
+      width: 260px;
+      height: 260px;
+      margin: 6px auto 14px;
+      display: block;
+    }
+    .mode-pills {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .mode-btn {
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 180ms ease;
+    }
+    .mode-btn.active {
+      background: #f4f4f7;
+      color: #09090b;
+      border-color: transparent;
+    }
+
+    /* OTA Copy Strip */
+    .ota-box {
+      margin: 16px 0 88px;
+    }
+    .ota-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .ota-code {
+      flex: 1;
+      min-width: 240px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 12.5px;
+      color: var(--text);
+      background: #0a0a0d;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 16px;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    /* Section Headings */
+    .sec-head {
+      margin-bottom: 34px;
+    }
+    .sec-head h2 {
+      font-size: clamp(1.7rem, 3vw, 2.4rem);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      margin-bottom: 8px;
+    }
+    .sec-head p {
+      color: var(--muted);
+      font-size: 15px;
+      max-width: 620px;
+    }
+
+    /* Asymmetrical Bento Grid */
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 18px;
+      margin-bottom: 96px;
+    }
+    .span-7 { grid-column: span 7; }
+    .span-5 { grid-column: span 5; }
+    .span-6 { grid-column: span 6; }
+    .span-4 { grid-column: span 4; }
+    .span-8 { grid-column: span 8; }
+
+    .card-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+    .dot { width: 6px; height: 6px; border-radius: 999px; display: inline-block; }
+    .bezel-inner h3 {
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+    }
+    .bezel-inner p {
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .pill-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 16px;
+    }
+    .mini-pill {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    /* Hardware Table */
+    .hw-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      margin-bottom: 88px;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding-top: 30px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 13px;
+      color: var(--subtle);
+    }
+    footer a { color: var(--muted); text-decoration: none; margin-left: 18px; }
+    footer a:hover { color: var(--text); }
+
+    @media (max-width: 900px) {
+      .hero { grid-template-columns: 1fr; padding: 56px 0 44px; }
+      nav { display: none; }
+      .span-7, .span-5, .span-6, .span-4, .span-8 { grid-column: span 12; }
+      .hw-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient"></div>
+
+  <header>
+    <div class="nav-pill">
+      <a class="brand" href="#">
+        <span class="brand-dot"></span>
+        VetraOS 2.4
+      </a>
+      <nav>
+        <a href="#features">Features</a>
+        <a href="#hardware">Universal Hardware</a>
+        <a href="https://github.com/Astra321/vetraos/releases">Releases</a>
+        <a href="https://github.com/Astra321/vetraos/discussions">Discussions</a>
+      </nav>
+      <a class="btn-primary" href="https://github.com/Astra321/vetraos" target="_blank" rel="noopener">
+        Star on GitHub
+        <span class="btn-icon">↗</span>
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <div class="eyebrow">Open Source · MIT · Rust + Wayland</div>
+        <h1>The 800 MB Rust OS built for AI developers.</h1>
+        <p class="hero-sub">
+          A bare-metal Debian Sid + Wayland desktop with a native Rust shell, 60 FPS J.A.R.V.I.S. Voice HUD, Obsidian Long-Term Memory Vault, DeepSeek-hardened multi-model AI Harness, Wine 12 <code>.exe</code> runner, and 1-click OTA updates.
+        </p>
+        <div class="hero-actions">
+          <a class="btn-primary" href="https://github.com/Astra321/vetraos/releases/latest" target="_blank" rel="noopener">
+            Download v2.4.0 Release
+            <span class="btn-icon">↓</span>
+          </a>
+          <a class="btn-ghost" href="https://github.com/Astra321/vetraos" target="_blank" rel="noopener">
+            Inspect Source Code
+          </a>
+        </div>
+        <div class="stats-row">
+          <div class="stat"><strong>~800 MB</strong><span>Idle Wayland RAM</span></div>
+          <div class="stat"><strong>Pure Rust</strong><span>Shell, Files &amp; AI HUD</span></div>
+          <div class="stat"><strong>UEFI + BIOS</strong><span>Universal x86-64 Boot</span></div>
+          <div class="stat"><strong>1-Click OTA</strong><span>Btrfs Snapshot Safe</span></div>
+        </div>
+      </div>
+
+      <div class="bezel-outer">
+        <div class="bezel-inner orb-card">
+          <div class="orb-top">
+            <span>Vetra J.A.R.V.I.S. HUD · Win+J</span>
+            <span class="orb-status" id="orbLabel" style="color: var(--sky)">STANDBY</span>
+          </div>
+          <canvas id="jarvisCanvas" width="520" height="520"></canvas>
+          <div class="mode-pills">
+            <button class="mode-btn active" data-mode="idle">Standby</button>
+            <button class="mode-btn" data-mode="listening">Live Mic</button>
+            <button class="mode-btn" data-mode="thinking">AI Harness</button>
+            <button class="mode-btn" data-mode="building">3-Agent Swarm</button>
+            <button class="mode-btn" data-mode="speaking">EdgeTTS</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="ota-box">
+      <div class="bezel-outer">
+        <div class="bezel-inner">
+          <div class="card-tag"><span class="dot" style="background: var(--emerald)"></span> 1-LINE OTA UPDATE &amp; BOOTSTRAP</div>
+          <div class="ota-row">
+            <code class="ota-code" id="otaCmd">curl -fsSL https://raw.githubusercontent.com/Astra321/vetraos/main/os/mkosi.extra/usr/local/bin/vetra-update | bash</code>
+            <button class="btn-primary" id="copyBtn" type="button">
+              <span id="copyLabel">Copy Command</span>
+              <span class="btn-icon">⌘</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="sec-head">
+        <h2>Engineered from the ground up for builders.</h2>
+        <p>Every desktop layer—from the 50px Wayland dock and native file explorer to local+cloud AI orchestration—is written cleanly in Rust with zero Electron bloat.</p>
+      </div>
+
+      <div class="bento">
+        <div class="bezel-outer span-7">
+          <div class="bezel-inner">
+            <div class="card-tag"><span class="dot" style="background: var(--violet)"></span> DEEPSEEK-HARDENED AI HARNESS</div>
+            <h3>Local Ollama + Cloud Models + 3-Agent Swarm</h3>
+            <p>Connect Local GPU Qwen alongside Anthropic Claude, Google Gemini, OpenAI, OpenRouter, and Claude Code / Gemini / Codex CLIs. Hardened with exponential retry + automatic provider failover, composable JSON plugin tools, loop circuit-breakers, automatic context compaction, and <code>.vetra-staging/</code> diff approval.</p>
+            <div class="pill-list">
+              <span class="mini-pill">Provider Failover</span>
+              <span class="mini-pill">JSON Tool Plugins</span>
+              <span class="mini-pill">Context Compaction</span>
+              <span class="mini-pill">Safe Staging</span>
+              <span class="mini-pill">JSONL Audit Log</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bezel-outer span-5">
+          <div class="bezel-inner">
+            <div class="card-tag"><span class="dot" style="background: var(--sky)"></span> VOICE-FIRST ASSISTANT</div>
+            <h3>J.A.R.V.I.S. HUD + Obsidian Memory Vault</h3>
+            <p>Press <code>Win + J</code> for a 60 FPS PipeWire mic-reactive Arc-Reactor HUD with streaming neural EdgeTTS voices (English, Multilingual EN/AR, Egyptian Arabic), local <code>faster-whisper</code> STT, and an Obsidian-compatible <code>~/VetraMemory</code> Markdown vault auto-recalled on every turn.</p>
+            <div class="pill-list">
+              <span class="mini-pill">EdgeTTS Streaming</span>
+              <span class="mini-pill">faster-whisper</span>
+              <span class="mini-pill">~/VetraMemory</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bezel-outer span-5">
+          <div class="bezel-inner">
+            <div class="card-tag"><span class="dot" style="background: var(--amber)"></span> NATIVE RUST DESKTOP</div>
+            <h3>Vetra Files, Unified Dock &amp; Wine 12</h3>
+            <p>Zero GTK3 bloat: native Iced Wayland <code>vetra-files</code> explorer with live code preview + <code>yazi</code> TUI companion, unified floating Obsidian dock (<code>koda-bar</code>), Spotlight 2.0 + OCR Snip, 24 offline React Bits components, and double-click Windows <code>.exe</code> via Wine 12 + <code>/dev/ntsync</code>.</p>
+            <div class="pill-list">
+              <span class="mini-pill">vetra-files + yazi</span>
+              <span class="mini-pill">Wine 12 + ntsync</span>
+              <span class="mini-pill">24 UI Components</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bezel-outer span-7">
+          <div class="bezel-inner">
+            <div class="card-tag"><span class="dot" style="background: var(--emerald)"></span> OVER-THE-AIR OS LIFECYCLE</div>
+            <h3>1-Click Software Updates with Btrfs Time-Machine</h3>
+            <p>Open <strong>Settings → Software Update</strong> (<code>Win + I</code>) to check GitHub Releases, APT, and Flatpak in one view. Every update takes an automatic Btrfs snapshot first, swaps LTO-optimized Rust binaries atomically, updates Jarvis and your skills, and hot-reloads the desktop without rebooting.</p>
+            <div class="pill-list">
+              <span class="mini-pill">Prebuilt OTA Binaries</span>
+              <span class="mini-pill">Btrfs Snapshots</span>
+              <span class="mini-pill">Zero-Reboot Hot Reload</span>
+              <span class="mini-pill">6h Auto-Check Timer</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="hardware">
+      <div class="sec-head">
+        <h2>Runs worldwide—from Legacy BIOS to modern NVMe.</h2>
+        <p>First-boot hardware auto-detection (<code>vetra-hw-detect</code>) configures drivers and GPU acceleration automatically on bare metal or VMs.</p>
+      </div>
+      <div class="hw-grid">
+        <div class="bezel-outer">
+          <div class="bezel-inner">
+            <div class="card-tag"><span class="dot" style="background: var(--emerald)"></span> GPU AUTO-TUNING</div>
+            <h3>NVIDIA, AMD &amp; Intel</h3>
+            <p>Detects NVIDIA driver version automatically—enabling Vulkan (<code>OLLAMA_VULKAN=1</code>) on drivers &lt;570 (GTX 1650/10/20 series) and CUDA 12.8+ on 570+, plus Mesa Vulkan for AMD Radeon and Intel Arc.</p>
+          </div>
+        </div>
+        <div class="bezel-outer">
+          <div class="bezel-inner">
+            <div class="card-tag"><span class="dot" style="background: var(--sky)"></span> HYBRID BOOTLOADER</div>
+            <h3>UEFI GPT + Legacy BIOS</h3>
+            <p>Universal hybrid ISO boots cleanly on modern UEFI systems and older Legacy BIOS (MBR/CSM) laptops, with a dual-boot NVMe installer that protects Windows 11 partitions.</p>
+          </div>
+        </div>
+        <div class="bezel-outer">
+          <div class="bezel-inner">
+            <div class="card-tag"><span class="dot" style="background: var(--violet)"></span> DRIVERS OUT OF THE BOX</div>
+            <h3>Wi-Fi, Audio &amp; Backlight</h3>
+            <p>Ships universal firmware for Intel <code>iwlwifi</code>, MediaTek <code>mt7921</code>, Realtek, Qualcomm, and Broadcom, PipeWire + UCM2 mic auto-unmute, and native laptop backlight controls.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>VetraOS 2.4 (Obsidian) · MIT Open Source</span>
+      <div>
+        <a href="https://github.com/Astra321/vetraos">GitHub</a>
+        <a href="https://github.com/Astra321/vetraos/releases">Releases</a>
+        <a href="https://github.com/Astra321/vetraos/discussions">Discussions</a>
+        <a href="https://github.com/Astra321/vetraos/blob/main/CONTRIBUTING.md">Contribute</a>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+    // Copy 1-line OTA command
+    document.getElementById("copyBtn").addEventListener("click", () => {
+      const cmd = document.getElementById("otaCmd").textContent;
+      navigator.clipboard?.writeText(cmd);
+      const lbl = document.getElementById("copyLabel");
+      lbl.textContent = "Copied!";
+      setTimeout(() => (lbl.textContent = "Copy Command"), 1800);
+    });
+
+    // Interactive 60 FPS J.A.R.V.I.S. Arc-Reactor Orb (matches crates/vibe-shell/src/jarvis_orb.rs)
+    const canvas = document.getElementById("jarvisCanvas");
+    const ctx = canvas.getContext("2d");
+    const labelEl = document.getElementById("orbLabel");
+    const MODES = {
+      idle: { label: "STANDBY", color: [82, 194, 250], speed: 0.45, energy: 0.20 },
+      listening: { label: "LIVE PIPEWIRE MIC", color: [61, 217, 148], speed: 1.15, energy: 0.72 },
+      thinking: { label: "ORCHESTRATING HARNESS", color: [173, 140, 250], speed: 2.0, energy: 0.58 },
+      building: { label: "3-AGENT SWARM BUILDING", color: [245, 189, 71], speed: 1.75, energy: 0.68 },
+      speaking: { label: "EDGETTS STREAMING", color: [92, 210, 255], speed: 1.35, energy: 0.62 }
+    };
+    let current = "idle";
+    let phase = 0;
+
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        current = btn.dataset.mode;
+        const m = MODES[current];
+        labelEl.textContent = m.label;
+        labelEl.style.color = `rgb(${m.color.join(",")})`;
+      });
+    });
+
+    function draw() {
+      const m = MODES[current];
+      const [r, g, b] = m.color;
+      phase += 0.022 * m.speed;
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+      const baseR = 185;
+      const pulse = m.energy + Math.abs(Math.sin(phase * 3.1) * Math.cos(phase * 1.7)) * 0.28;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Ambient halos
+      [[1.15, 0.05], [0.90, 0.09], [0.64, 0.14]].forEach(([s, a]) => {
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseR * s, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(${r},${g},${b},${a + pulse * 0.06})`;
+        ctx.fill();
+      });
+
+      // Outer 3 segmented telemetry arcs
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = `rgba(${r},${g},${b},0.75)`;
+      for (let i = 0; i < 3; i++) {
+        const a0 = phase + i * ((Math.PI * 2) / 3);
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseR * 0.95, a0, a0 + 1.18 + pulse * 0.22);
+        ctx.stroke();
+      }
+
+      // Counter-rotating precision ring
+      ctx.lineWidth = 2.8;
+      ctx.strokeStyle = `rgba(${r},${g},${b},${0.45 + pulse * 0.35})`;
+      for (let i = 0; i < 6; i++) {
+        const a0 = -phase * 1.45 + i * ((Math.PI * 2) / 6);
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseR * 0.79, a0, a0 + 0.56);
+        ctx.stroke();
+      }
+
+      // 36 radial waveform bars
+      ctx.lineWidth = 3.2;
+      for (let i = 0; i < 36; i++) {
+        const ang = (i / 36) * Math.PI * 2 + phase * 0.22;
+        const h = (Math.sin(i * 0.65 + phase * 5.2) * 0.5 + 0.5) * (Math.cos(i * 1.3 - phase * 3.1) * 0.45 + 0.55);
+        const len = baseR * (0.05 + pulse * (0.09 + h * 0.24));
+        const r0 = baseR * 0.52;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0);
+        ctx.lineTo(cx + Math.cos(ang) * (r0 + len), cy + Math.sin(ang) * (r0 + len));
+        ctx.strokeStyle = `rgba(${r},${g},${b},${0.36 + h * 0.56})`;
+        ctx.stroke();
+      }
+
+      // Crystal core
+      const coreR = baseR * (0.38 + pulse * 0.04);
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(9,10,14,0.92)";
+      ctx.fill();
+      ctx.lineWidth = 3.6;
+      ctx.strokeStyle = `rgba(${r},${g},${b},0.88)`;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR * (0.34 + pulse * 0.20), 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(${r},${g},${b},0.82)`;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR * 0.15, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(248,250,255,0.96)";
+      ctx.fill();
+
+      // 3 orbital nodes
+      for (let i = 0; i < 3; i++) {
+        const a = phase * 1.9 + i * ((Math.PI * 2) / 3) + 0.78;
+        ctx.beginPath();
+        ctx.arc(cx + Math.cos(a) * baseR * 0.79, cy + Math.sin(a) * baseR * 0.79, 5 + pulse * 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(248,250,255,0.94)";
+        ctx.fill();
+      }
+
+      requestAnimationFrame(draw);
+    }
+    draw();
+  </script>
+</body>
+</html>
