@@ -412,7 +412,7 @@ def stop_speech() -> None:
                     cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
                 except Exception:
                     pass
-                if any(k in cmdline for k in ("jarvis_engine.py", "mpv", "ffplay", "mpg123", "gst-play", "espeak-ng")):
+                if any(k in cmdline for k in ("jarvis_engine.py", "pw-play", "mpv", "ffplay", "mpg123", "gst-play", "espeak-ng")):
                     os.kill(pid, signal.SIGTERM)
     except Exception:
         pass
@@ -437,6 +437,7 @@ def _find_audio_player(mp3_path: str) -> list[str]:
             "--really-quiet",
             "--audio-display=no",
             "--cache=no",
+            "--ao=pipewire,pulse,alsa",
             mp3_path,
         ]
     if shutil.which("ffplay"):
@@ -449,14 +450,20 @@ def _find_audio_player(mp3_path: str) -> list[str]:
 
 
 async def _synth_edge_chunk(text: str, voice: str, rate: str, pitch: str, out_path: str) -> bool:
-    try:
-        import edge_tts
+    last_err = ""
+    for attempt in range(2):
+        try:
+            import edge_tts
 
-        comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
-        await asyncio.wait_for(comm.save(out_path), timeout=12.0)
-        return os.path.exists(out_path) and os.path.getsize(out_path) > 100
-    except Exception:
-        return False
+            comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
+            await asyncio.wait_for(comm.save(out_path), timeout=9.0 if attempt == 0 else 12.0)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 100:
+                return True
+            last_err = "EdgeTTS produced empty audio"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+    log_vetra_error("jarvis-tts", "EDGE_TTS_FAIL", last_err, f"voice={voice}")
+    return False
 
 
 def _fallback_offline_tts(text: str) -> None:
@@ -478,10 +485,117 @@ def _fallback_offline_tts(text: str) -> None:
         )
 
 
+async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -> bool:
+    """Streams EdgeTTS MP3 frames over IPv4 -> PyAV MP3 decode -> PipeWire pw-play for minimal time-to-first-audio."""
+    if not shutil.which("pw-play"):
+        return False
+    try:
+        import aiohttp
+        import av
+        import edge_tts
+        import socket
+    except Exception:
+        return False
+
+    proc = await asyncio.create_subprocess_exec(
+        "pw-play",
+        "--raw",
+        "--rate",
+        "24000",
+        "--channels",
+        "1",
+        "--format",
+        "s16",
+        "-",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        SPEAK_PID_FILE.write_text(str(proc.pid))
+    except Exception:
+        pass
+
+    codec = av.CodecContext.create("mp3", "r")
+    resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=24000)
+    conn = aiohttp.TCPConnector(family=socket.AF_INET)
+    got_audio = False
+    last_err = ""
+
+    async def _feed() -> None:
+        nonlocal got_audio
+        assert proc.stdin is not None
+        comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch, connector=conn)
+        stream_it = comm.stream().__aiter__()
+        while True:
+            wait_sec = 3.5 if not got_audio else 10.0
+            try:
+                msg = await asyncio.wait_for(stream_it.__anext__(), timeout=wait_sec)
+            except StopAsyncIteration:
+                break
+            if msg["type"] == "audio":
+                for pkt in codec.parse(msg["data"]):
+                    for frame in codec.decode(pkt):
+                        for rf in resampler.resample(frame):
+                            pcm = rf.to_ndarray().tobytes()
+                            if pcm:
+                                got_audio = True
+                                proc.stdin.write(pcm)
+                                await proc.stdin.drain()
+        for pkt in codec.parse(b""):
+            for frame in codec.decode(pkt):
+                for rf in resampler.resample(frame):
+                    pcm = rf.to_ndarray().tobytes()
+                    if pcm:
+                        got_audio = True
+                        proc.stdin.write(pcm)
+        for frame in codec.decode(None):
+            for rf in resampler.resample(frame):
+                pcm = rf.to_ndarray().tobytes()
+                if pcm:
+                    got_audio = True
+                    proc.stdin.write(pcm)
+        await proc.stdin.drain()
+
+    try:
+        await asyncio.wait_for(_feed(), timeout=45.0)
+    except Exception as e:
+        last_err = f"{type(e).__name__}: {e}"
+    finally:
+        try:
+            if proc.stdin and not proc.stdin.is_closing():
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            await conn.close()
+        except Exception:
+            pass
+
+    if not got_audio:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.5)
+        except Exception:
+            proc.kill()
+        if last_err:
+            log_vetra_error("jarvis-tts", "EDGE_STREAM_FAIL", last_err, f"voice={voice}")
+        return False
+
+    rc = await proc.wait()
+    if rc != 0:
+        log_vetra_error("jarvis-tts", "PWPLAY_FAIL", f"pw-play exited {rc}", f"voice={voice}")
+        return False
+    return True
+
+
 async def speak_streaming(
     raw_text: str, voice: str | None = None, rate: str | None = None, pitch: str | None = None
 ) -> bool:
-    """Synthesizes next sentence while current sentence plays — sub-second smooth Jarvis voice!"""
+    """Streams EdgeTTS audio directly into PipeWire on the very first frame for low-latency Jarvis voice."""
     cfg = load_jarvis_cfg()
     voice = voice or cfg.get("voice", "en-GB-RyanNeural")
     rate = rate or cfg.get("rate", "+6%")
@@ -495,12 +609,37 @@ async def speak_streaming(
     if not clean:
         return True
 
-    # Auto-switch to Egyptian Arabic neural voice if reply is predominantly Arabic (even short replies!)
+    # Auto-switch voice language when needed (and avoid stalled Arabic voice on pure-English replies)
     arabic_chars = len(re.findall(r"[\u0600-\u06FF]", clean))
-    if arabic_chars >= 3 and arabic_chars >= len(clean) * 0.25 and not voice.startswith("ar-") and "Multilingual" not in voice:
-        voice = "ar-EG-ShakirNeural"
+    is_arabic = arabic_chars >= 3 and arabic_chars >= len(clean) * 0.25
+    if is_arabic and not voice.startswith("ar-") and "Multilingual" not in voice:
+        voice = "ar-EG-SalmaNeural"
+    elif not is_arabic and voice.startswith("ar-"):
+        voice = "en-GB-RyanNeural"
 
     stop_speech()
+
+    # Fast path: true live IPv4 EdgeTTS stream -> PyAV -> PipeWire pw-play (starts playing on first frame!)
+    fallback_voice = "ar-EG-SalmaNeural" if is_arabic else "en-GB-RyanNeural"
+    try:
+        publish_live_state("speaking", 0.55)
+        if await _stream_edge_to_pwplay(clean, voice, rate, pitch):
+            return True
+        if voice != fallback_voice and await _stream_edge_to_pwplay(clean, fallback_voice, rate, pitch):
+            return True
+    finally:
+        publish_live_state("idle", 0.0)
+        try:
+            SPEAK_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # If live streaming failed on both voices, speak immediately via offline espeak-ng instead of hanging on EdgeTTS again
+    if shutil.which("espeak-ng") or shutil.which("spd-say"):
+        await asyncio.to_thread(_fallback_offline_tts, clean)
+        return True
+
+    # Secondary fallback path if pw-play/av/espeak-ng are unavailable
     chunks = split_sentences(clean)
     tmp_dir = tempfile.mkdtemp(prefix="vetra-jarvis-tts-")
     queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue(maxsize=2)
@@ -540,7 +679,12 @@ async def speak_streaming(
                     SPEAK_PID_FILE.write_text(str(proc.pid))
                 except Exception:
                     pass
-                await proc.wait()
+                rc = await proc.wait()
+                if rc != 0:
+                    log_vetra_error("jarvis-tts", "PLAYER_FAIL", f"Audio player exited {rc}", " ".join(cmd[:4]))
+                    rem_text = " ".join(chunks[idx:])
+                    await asyncio.to_thread(_fallback_offline_tts, rem_text)
+                    break
             else:
                 rem_text = " ".join(chunks[idx:])
                 await asyncio.to_thread(_fallback_offline_tts, rem_text)
@@ -1070,7 +1214,8 @@ def _pcm_rms(chunk: bytes) -> float:
     if n <= 0:
         return 0.0
     samples = struct.unpack("<" + "h" * n, chunk[: n * 2])
-    acc = sum(s * s for s in samples)
+    mean = sum(samples) / n
+    acc = sum((s - mean) * (s - mean) for s in samples)
     return math.sqrt(acc / n)
 
 
@@ -1179,6 +1324,7 @@ def record_voice_vad(
     speech_started = False
     silence_chunks = 0
     peak_rms = 0.0
+    noise_floor = 60.0
     started_at = time.monotonic()
     threshold = 120.0
 
@@ -1209,23 +1355,27 @@ def record_voice_vad(
                 rms = _pcm_rms(chunk)
                 if rms > peak_rms:
                     peak_rms = rms
-                publish_live_state("listening", min(1.0, rms / 1800.0))
+                publish_live_state("listening", min(1.0, rms / max(1800.0, noise_floor * 3.0)))
 
-                # Calibrate ambient noise floor over the first 0.3s
+                # Calibrate ambient noise floor over the first 0.3s (no low 1400 ceiling so high-gain mics still detect silence!)
                 if len(ambient_samples) < 3:
                     ambient_samples.append(rms)
                     if len(ambient_samples) == 3:
-                        noise_floor = sum(ambient_samples) / 3.0
-                        threshold = max(65.0, min(1400.0, noise_floor * 1.85 + 35.0))
+                        noise_floor = min(ambient_samples) * 0.7 + (sum(ambient_samples) / 3.0) * 0.3
+                        threshold = max(75.0, min(20000.0, noise_floor * 1.65 + 45.0))
                     continue
 
                 if rms >= threshold:
                     speech_started = True
                     silence_chunks = 0
-                elif speech_started:
-                    silence_chunks += 1
-                    if silence_chunks * 0.1 >= silence_sec:
-                        break
+                else:
+                    # Gently adapt noise floor downward/upward during quiet frames
+                    noise_floor = noise_floor * 0.88 + rms * 0.12
+                    threshold = max(75.0, min(20000.0, noise_floor * 1.65 + 45.0))
+                    if speech_started:
+                        silence_chunks += 1
+                        if silence_chunks * 0.1 >= silence_sec:
+                            break
             if speech_started and silence_chunks * 0.1 >= silence_sec:
                 break
         if len(buf) >= 2:
@@ -1271,6 +1421,23 @@ def record_voice_vad(
 _WHISPER_MODEL_CACHE: dict[str, object] = {}
 
 
+def _load_pcm16_wav_f32(wav_path: str):
+    """Loads 16kHz 16-bit PCM WAV directly into float32 numpy audio, avoiding PyAV 19+ av.open(metadata_errors=...) errors."""
+    try:
+        import numpy as np
+
+        with wave.open(wav_path, "rb") as wf:
+            if wf.getframerate() == 16000 and wf.getsampwidth() == 2 and wf.getnchannels() in (1, 2):
+                raw = wf.readframes(wf.getnframes())
+                pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                if wf.getnchannels() == 2:
+                    pcm = pcm.reshape(-1, 2).mean(axis=1)
+                return pcm
+    except Exception:
+        pass
+    return wav_path
+
+
 def transcribe_wav(wav_path: str, model_size: str = "base") -> tuple[bool, str]:
     """Transcribes speech locally using faster-whisper int8 on CPU (leaves GPU VRAM free for Ollama)."""
     try:
@@ -1282,19 +1449,20 @@ def transcribe_wav(wav_path: str, model_size: str = "base") -> tuple[bool, str]:
                 model_size,
                 device="cpu",
                 compute_type="int8",
-                cpu_threads=max(2, (os.cpu_count() or 4) // 2),
+                cpu_threads=min(8, max(4, os.cpu_count() or 4)),
             )
             _WHISPER_MODEL_CACHE[model_size] = model
+        audio_input = _load_pcm16_wav_f32(wav_path)
         segments, _info = model.transcribe(
-            wav_path,
-            beam_size=3,
+            audio_input,
+            beam_size=1,
             vad_filter=True,
             condition_on_previous_text=False,
         )
         text = " ".join(seg.text.strip() for seg in segments).strip()
         if not text:
             # Retry once with vad_filter=False for soft laptop microphones!
-            segments2, _ = model.transcribe(wav_path, beam_size=3, vad_filter=False)
+            segments2, _ = model.transcribe(audio_input, beam_size=1, vad_filter=False)
             text = " ".join(seg.text.strip() for seg in segments2).strip()
         if not text:
             log_vetra_error("jarvis-stt", "STT_EMPTY", "Whisper returned empty transcript after fallback", wav_path)
@@ -2089,8 +2257,8 @@ def main() -> None:
     parser.add_argument("--rate", type=str, default=None, help="Speech rate e.g. +6%%")
     parser.add_argument("--stop-speech", action="store_true", help="Immediately interrupt speech")
     parser.add_argument("--listen", action="store_true", help="Record with VAD & transcribe once (JSON)")
-    parser.add_argument("--max-sec", type=float, default=16.0)
-    parser.add_argument("--silence-sec", type=float, default=1.25)
+    parser.add_argument("--max-sec", type=float, default=12.0)
+    parser.add_argument("--silence-sec", type=float, default=0.9)
     parser.add_argument("--check-mic", action="store_true", help="Check microphone status (JSON)")
     parser.add_argument("--fix-mic", action="store_true", help="Auto-unmute & configure PipeWire mic (JSON)")
     parser.add_argument("--chime", type=str, choices=["wake", "start", "done", "error"])

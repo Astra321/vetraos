@@ -351,6 +351,15 @@ PY
   if [ -x /opt/vetra-jarvis/venv/bin/pip ]; then
     sudo /opt/vetra-jarvis/venv/bin/pip install --quiet --upgrade edge-tts faster-whisper 2>/dev/null || true
   fi
+  if [ "$DO_APT" -eq 1 ]; then
+    MISSING_PKGS=()
+    command -v espeak-ng >/dev/null 2>&1 || MISSING_PKGS+=(espeak-ng)
+    systemctl list-unit-files systemd-timesyncd.service >/dev/null 2>&1 || MISSING_PKGS+=(systemd-timesyncd)
+    if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}" 2>/dev/null || true
+    fi
+    sudo systemctl enable --now systemd-timesyncd 2>/dev/null || true
+  fi
   /opt/vetra-jarvis/venv/bin/python3 -c "import sys; sys.path.insert(0, '/usr/share/vibeos/jarvis'); import jarvis_engine; jarvis_engine.ensure_memory_vault()" 2>/dev/null || true
 
   # 6/7: System APT packages, Flatpak apps & AI Skills sync
@@ -375,12 +384,14 @@ PY
   echo "2.6 Obsidian ($NEW_SHA)" | sudo tee /etc/vetraos-version >/dev/null 2>&1 || true
 
   labwc --reconfigure 2>/dev/null || true
-  # Hot-reload koda-bar seamlessly (explicitly closing lock FD 9 so koda-bar NEVER holds vetra-update.lock!)
+  # Hot-reload koda-bar seamlessly without racing koda-desktop-start's watchdog supervisor
   if pgrep -u "$USER" -x koda-bar >/dev/null 2>&1; then
     pkill -u "$USER" -x koda-bar 2>/dev/null || true
-    sleep 0.3
-    nohup /usr/local/bin/koda-bar </dev/null >/tmp/koda-bar.log 2>&1 9>&- &
-    disown 2>/dev/null || true
+    sleep 1.5
+    if ! pgrep -u "$USER" -x koda-bar >/dev/null 2>&1; then
+      nohup /usr/local/bin/koda-bar </dev/null >/tmp/koda-bar.log 2>&1 9>&- &
+      disown 2>/dev/null || true
+    fi
   fi
 
   # Refresh cached status to "Up to date"
