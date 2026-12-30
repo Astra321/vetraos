@@ -2582,11 +2582,15 @@ mod tests {
         let turn_srv = Arc::clone(&turn);
 
         let srv_handle = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..8 {
                 let Ok((mut stream, _)) = listener.accept() else { break };
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut req_buf = [0u8; 8192];
-                let _ = stream.read(&mut req_buf);
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                // Ignore empty TCP readiness probe from ensure_ollama_ready()!
+                if n == 0 {
+                    continue;
+                }
                 let mut t = turn_srv.lock().unwrap();
                 *t += 1;
                 let step = *t;
@@ -2634,6 +2638,9 @@ mod tests {
                     body
                 );
                 let _ = stream.write_all(http.as_bytes());
+                if step >= 3 {
+                    break;
+                }
             }
         });
 
