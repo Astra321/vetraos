@@ -1,4 +1,4 @@
-# VetraOS 2.6 (Obsidian) interactive shell configuration
+# VetraOS interactive shell configuration
 case $- in
   *i*) ;;
   *) return ;;

@@ -1,5 +1,5 @@
 <?xml version="1.0"?>
-<!-- KodaOS 2.0 (Obsidian) — Smooth Windows/macOS-familiar Wayland compositor config -->
+<!-- VetraOS — Smooth Windows/macOS-familiar Wayland compositor config -->
 <labwc_config>
   <theme>
     <name>Adwaita-dark</name>
@@ -48,7 +48,7 @@
 
   <keyboard>
     <default/>
-    <!-- Core KodaOS Overlays & Power Tools -->
+    <!-- Core Overlays & Power Tools -->
     <keybind key="W-space">
       <action name="Execute" command="/usr/local/bin/koda-toggle-panel start"/>
     </keybind>
@@ -57,6 +57,9 @@
     </keybind>
     <keybind key="W-v">
       <action name="Execute" command="/usr/local/bin/koda-toggle-panel clip"/>
+    </keybind>
+    <keybind key="W-n">
+      <action name="Execute" command="/usr/local/bin/koda-toggle-panel notices"/>
     </keybind>
     <keybind key="W-i">
       <action name="Execute" command="/usr/local/bin/koda-toggle-panel settings"/>

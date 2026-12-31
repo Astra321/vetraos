@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Suspend, switch the screen off, or log out.
+set -u
+
+case "${1:-}" in
+  suspend)
+    # Locks first and checks it: an unlocked computer must not wake up in someone else's hands
+    /usr/local/bin/koda-lock --sleep
+    if ! pgrep -u "$(id -u)" -x swaylock >/dev/null 2>&1 && ! pgrep -u "$(id -u)" -x gtklock >/dev/null 2>&1; then
+      echo "The screen could not be locked, so the computer stays awake." >&2
+      exit 1
+    fi
+    exec systemctl suspend
+    ;;
+  screen-off)
+    for tool in wlopm swayidle; do
+      command -v "$tool" >/dev/null 2>&1 || { echo "$tool is not installed, so the screen stays on." >&2; exit 1; }
+    done
+    # `wlopm` does not switch it on again by itself: this second swayidle waits for the next key or
+    # mouse movement, does that, and ends
+    setsid -f swayidle -w \
+      timeout 1 "wlopm --off '*'" \
+      resume "wlopm --on '*'; kill \$PPID" </dev/null >/dev/null 2>&1
+    ;;
+  logout)
+    # .profile looks for this note: it tells a wanted end of the session from a crash
+    : >"${XDG_RUNTIME_DIR:?}/vetra-logout" || exit 1
+    if ! labwc --exit; then
+      rm -f "$XDG_RUNTIME_DIR/vetra-logout"
+      echo "The desktop did not end." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Usage: vetra-power suspend|screen-off|logout" >&2
+    exit 64
+    ;;
+esac

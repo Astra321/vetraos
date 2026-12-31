@@ -1,4 +1,4 @@
-# VetraOS 2.3 (Obsidian) — Pure Neutral OLED Obsidian Window Chrome (Linear / macOS Sequoia inspired)
+# VetraOS — Pure Neutral OLED Obsidian Window Chrome (Linear / macOS Sequoia inspired)
 border.width: 1
 window.active.border.color: #ffffff1f
 window.inactive.border.color: #ffffff0d

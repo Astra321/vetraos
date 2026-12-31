@@ -223,25 +223,43 @@ pub fn load_curated_manifest() -> SkillsManifest {
     SkillsManifest::default()
 }
 
-fn parse_skill_frontmatter(path: &Path) -> Option<(String, String)> {
-    let raw = fs::read_to_string(path).ok()?;
-    let mut name = None;
-    let mut description = None;
-
+/// `name` and `description` from the lines between `---`. A description may go on over several
+/// indented lines, with or without a `>-` or `|` in front.
+fn skill_header(raw: &str) -> Option<(Option<String>, Option<String>)> {
     let mut lines = raw.lines();
-    if lines.next()?.trim() == "---" {
-        for line in lines {
-            let trimmed = line.trim();
-            if trimmed == "---" {
-                break;
+    let (mut name, mut description): (Option<String>, Option<String>) = (None, None);
+    if lines.next()?.trim_start_matches('\u{feff}').trim() != "---" {
+        return Some((None, None));
+    }
+    let mut in_description = false;
+    for line in lines.take_while(|l| l.trim() != "---") {
+        let text = line.trim();
+        if line.starts_with([' ', '\t']) || text.is_empty() {
+            if let (true, Some(d), false) = (in_description, description.as_mut(), text.is_empty()) {
+                if !d.is_empty() {
+                    d.push(' ');
+                }
+                d.push_str(text);
             }
-            if let Some(val) = trimmed.strip_prefix("name:") {
-                name = Some(val.trim().trim_matches('"').trim_matches('\'').to_string());
-            } else if let Some(val) = trimmed.strip_prefix("description:") {
-                description = Some(val.trim().trim_matches('"').trim_matches('\'').to_string());
-            }
+            continue;
+        }
+        in_description = false;
+        if let Some(value) = text.strip_prefix("name:") {
+            name = Some(value.trim().to_string());
+        } else if let Some(value) = text.strip_prefix("description:") {
+            let value = value.trim();
+            let block = value.starts_with(['>', '|']) && value.len() <= 3;
+            description = Some(if block { String::new() } else { value.to_string() });
+            in_description = true;
         }
     }
+    let clean = |v: String| v.trim_matches('"').trim_matches('\'').to_string();
+    Some((name.map(clean), description.map(clean).filter(|d| !d.is_empty())))
+}
+
+fn parse_skill_frontmatter(path: &Path) -> Option<(String, String)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let (name, description) = skill_header(&raw)?;
 
     let fallback_name = path
         .parent()
@@ -295,5 +313,21 @@ fn infer_category(id: &str, desc: &str) -> String {
         "Agents & AI".into()
     } else {
         "Utilities".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptions_over_several_lines_are_read() {
+        let read = |raw: &str| skill_header(raw).unwrap();
+        let (name, text) = read("---\nname: \"one\"\ndescription: >-\n  First part\n  and the rest.\nmetadata:\n  name: other\n---\nBody");
+        assert_eq!((name.as_deref(), text.as_deref()), (Some("one"), Some("First part and the rest.")));
+        assert_eq!(read("---\ndescription: |\r\n  Windows lines\r\n---\n").1.as_deref(), Some("Windows lines"));
+        assert_eq!(read("---\ndescription: Starts here\n  goes on\n---\n").1.as_deref(), Some("Starts here goes on"));
+        assert_eq!(read("---\ndescription: 'Short'\nother: x\n  not this\n---\n").1.as_deref(), Some("Short"));
+        assert_eq!(read("No header"), (None, None));
     }
 }

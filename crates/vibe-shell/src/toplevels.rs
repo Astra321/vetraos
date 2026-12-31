@@ -33,7 +33,7 @@ struct SharedWindows {
     list: Vec<LiveHandle>,
 }
 
-/// Zero-polling, thread-safe Wayland window tracker for KodaOS's Smooth taskbar.
+/// Zero-polling, thread-safe Wayland window tracker for the VetraOS taskbar.
 /// Background thread uses `blocking_dispatch` (0% CPU); dock clicks flush directly
 /// over the shared `Connection` with <1ms latency.
 #[derive(Clone)]

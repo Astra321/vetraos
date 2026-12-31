@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use vibe_core::apps::{AppEntry, AppKind};
 
-/// Cached high-resolution PNG icon bank for KodaOS 1.1.
+/// Cached high-resolution PNG icon bank for VetraOS.
 /// Pre-loads icons from `/usr/share/kodaos/icons/` and auto-resolves dynamic window `app_id`s
 /// against system hicolor & pixmap directories.
 #[derive(Clone, Default)]
@@ -53,6 +53,9 @@ impl IconBank {
         if let Some(h) = self.cache.get(&app.id) {
             return Some(h.clone());
         }
+        if app.id.starts_with("desktop-") {
+            return None; // its letters say more than one terminal icon for every program
+        }
         let fallback_key = match app.id.as_str() {
             "opencode" | "claude-code" | "aider" | "goose" | "yazi" => "cli-agent",
             _ => match app.kind {
@@ -97,7 +100,7 @@ impl IconBank {
         if low.contains("ai-studio") || tlow.contains("vetra ai studio") {
             return self.get("ai-studio");
         }
-        if low.contains("install") || tlow.contains("vetraos 2.0 setup") {
+        if low.contains("install") || tlow.contains("vetraos setup") {
             return self.get("installer");
         }
         if low.contains("blueman") || low.contains("pavucontrol") || low.contains("settings") {

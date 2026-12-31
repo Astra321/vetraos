@@ -16,12 +16,14 @@ use theme::{
     ACCENT_SKY, ACCENT_VIOLET, BG_CANVAS, BG_SIDEBAR, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use vibe_core::agent::{
-    apply_staged_files, default_workspace, delete_session, discard_staged_files,
-    list_running_servers, list_staged_files, load_all_sessions, new_session, run_chat_turn,
-    save_session, stop_agent_server, AgentMode, ChatSession, RunningServer, StagedFile,
+    apply_staged_file, apply_staged_files, default_workspace, delete_session, discard_staged_file,
+    discard_staged_files, list_running_servers, list_staged_files, load_all_sessions, new_session,
+    run_chat_turn, save_session, staged_diff, stop_agent_server, AgentMode, ChatSession,
+    RunningServer, StagedFile,
 };
 use vibe_core::ai_monitor::{sample_ai_radar, AiRadarSnapshot};
 use vibe_core::clipboard::copy_to_clipboard;
+use vibe_core::diff::DiffLine;
 use vibe_core::harness::{
     list_harness_models, load_harness_config, save_harness_config, AiHarnessConfig,
     HarnessModelOption,
@@ -35,6 +37,9 @@ use vibe_core::memory::{
     delete_memory, ensure_vault, list_memories, open_vault_in_obsidian, remember, vault_stats,
     MemoryNote, VaultStats,
 };
+use vibe_core::turn::{run_in_turn, TurnHandle};
+use vibe_core::sandbox::refused_folders;
+use vibe_core::usage::{over_limit, usage_summary};
 
 fn main() -> iced::Result {
     vibe_core::diagnostics::install_panic_hook("vetra-ai-studio");
@@ -69,10 +74,38 @@ where
             thread::spawn(move || {
                 let _ = tx.send(f());
             });
-            rx.await.expect("background task dropped")
+            rx.await.ok()
         },
         |val| val,
     )
+    .then(|val| val.map_or_else(Task::none, Task::done))
+}
+
+fn launch(cmd: &str, args: &[&str]) -> Result<(), String> {
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{cmd} could not start: {e}"))?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn load_env(ws: String) -> Task<Message> {
+    spawn_bg(move || {
+        let staged = list_staged_files(&ws);
+        Message::LoadedEnv(
+            sample_ai_radar(),
+            list_running_servers(),
+            ws,
+            staged,
+            check_microphone(),
+        )
+    })
 }
 
 fn slim_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scrollable<'a, Message> {
@@ -88,7 +121,10 @@ fn slim_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scrollable::Scro
 
 #[derive(Debug, Clone)]
 enum Message {
-    LoadedEnv(AiRadarSnapshot, Vec<RunningServer>, Vec<StagedFile>, MicStatus),
+    /// The String is the workspace that the staged files belong to
+    LoadedEnv(AiRadarSnapshot, Vec<RunningServer>, String, Vec<StagedFile>, MicStatus),
+    /// First press of a button that cannot be undone: (what it is, what to tell the person)
+    Arm(String, String),
     RefreshEnv,
     ToggleHarnessView,
     ToggleJarvisView,
@@ -101,16 +137,21 @@ enum Message {
     ToggleStaging,
     ApplyStaging,
     DiscardStaging,
+    PreviewStaged(String),
+    ApplyStagedFile(String),
+    DiscardStagedFile(String),
     SelectHarnessModel(String, String), // (provider_short, model_id)
     WorkspaceChanged(String),
     OpenWorkspace,
     InputChanged(String),
     SendPrompt,
+    StopTurn,
     QuickPrompt(String),
     TurnFinished(ChatSession, Vec<RunningServer>, Vec<StagedFile>),
     PullModel(String),
     OpenUrl(String),
     StopServer(u16),
+    ServerStopped(String, Vec<RunningServer>),
     CopyText(String),
     // Jarvis Voice Mode
     StartVoiceListen,
@@ -148,6 +189,9 @@ enum Message {
     CustomKeyChanged(String),
     CustomModelChanged(String),
     SetAdvisorProvider(String),
+    ToggleSandbox,
+    SandboxExtraChanged(String),
+    TokenLimitChanged(String),
     SaveHarness,
     CliLogin(String),
 }
@@ -176,8 +220,15 @@ struct AiStudio {
     ai_radar: AiRadarSnapshot,
     servers: Vec<RunningServer>,
     staged_files: Vec<StagedFile>,
+    /// The staged file being looked at, and what it changes
+    preview: Option<(String, Result<Vec<DiffLine>, String>)>,
     input: String,
     busy: bool,
+    turn: TurnHandle,
+    /// Text and step of the running answer
+    live: (String, String),
+    usage_line: String,
+    armed: Option<String>,
     status_note: String,
 }
 
@@ -202,7 +253,7 @@ impl AiStudio {
         let staged = list_staged_files(&ws);
         let harness_models = list_harness_models(&harness, &[]);
 
-        let state = Self {
+        let mut state = Self {
             sessions,
             active_id,
             harness,
@@ -225,20 +276,30 @@ impl AiStudio {
             ai_radar: AiRadarSnapshot::default(),
             servers: list_running_servers(),
             staged_files: staged,
+            preview: None,
             input: String::new(),
             busy: false,
+            turn: TurnHandle::new(""),
+            live: Default::default(),
+            usage_line: String::new(),
+            armed: None,
             status_note: "Scanning Ollama, AI Harness, Jarvis Mic & Obsidian Memory Vault...".into(),
         };
 
-        let init = spawn_bg(move || {
-            Message::LoadedEnv(
-                sample_ai_radar(),
-                list_running_servers(),
-                list_staged_files(&ws),
-                check_microphone(),
-            )
-        });
+        state.refresh_usage();
+        let init = load_env(ws);
         (state, init)
+    }
+
+    fn refresh_usage(&mut self) {
+        let (month, chat) = usage_summary(&self.active_id);
+        self.usage_line = format!("Cloud use · this chat: {} · this month: {}", chat.describe(), month.describe());
+    }
+
+    /// Reads the staged files again after one of them was applied or thrown away.
+    fn refresh_staged(&mut self, workspace: &str) {
+        self.staged_files = list_staged_files(workspace);
+        self.preview = None;
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -246,6 +307,15 @@ impl AiStudio {
             iced::time::every(Duration::from_millis(33)).map(|_| Message::OrbTick)
         } else {
             Subscription::none()
+        }
+    }
+
+    /// For buttons that cannot be undone: the first press asks, the second one acts.
+    fn guarded(&self, what: &str, label: &'static str, note: &str, act: Message) -> (&'static str, Message) {
+        if self.armed.as_deref() == Some(what) {
+            ("Sure?", act)
+        } else {
+            (label, Message::Arm(what.into(), note.into()))
         }
     }
 
@@ -283,11 +353,19 @@ impl AiStudio {
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        let armed = if matches!(msg, Message::OrbTick) { None } else { self.armed.take() };
         match msg {
-            Message::LoadedEnv(radar, servers, staged, mic) => {
+            Message::Arm(what, note) => {
+                self.armed = Some(what);
+                self.status_note = note;
+            }
+            Message::LoadedEnv(radar, servers, ws, staged, mic) => {
                 self.ai_radar = radar;
                 self.servers = servers;
-                self.staged_files = staged;
+                // The person may have opened another chat while this was loading
+                if self.active_session().map(|s| &s.workspace) == Some(&ws) {
+                    self.staged_files = staged;
+                }
                 self.mic_status = mic;
                 self.rebuild_model_options();
                 let best = self.best_local_model();
@@ -327,14 +405,7 @@ impl AiStudio {
                     .map(|s| s.workspace.clone())
                     .unwrap_or_else(default_workspace);
                 self.status_note = "Refreshing models, accounts, mic & staged files...".into();
-                return spawn_bg(move || {
-                    Message::LoadedEnv(
-                        sample_ai_radar(),
-                        list_running_servers(),
-                        list_staged_files(&ws),
-                        check_microphone(),
-                    )
-                });
+                return load_env(ws);
             }
             Message::ToggleHarnessView => {
                 self.show_harness = !self.show_harness;
@@ -360,6 +431,9 @@ impl AiStudio {
                 }
             }
             Message::OrbTick => {
+                if self.busy {
+                    self.live = self.turn.progress();
+                }
                 self.orb_phase = (self.orb_phase + 0.05) % 628.0;
                 let live = read_jarvis_live_state();
                 let lvl = if live.level.is_finite() { live.level.clamp(0.0, 1.0) } else { 0.0 };
@@ -370,7 +444,7 @@ impl AiStudio {
                 }
             }
             Message::NewSession => {
-                if self.busy {
+                if self.busy || self.listening {
                     return Task::none();
                 }
                 let (prov, model, mode, ws, stg) = self
@@ -399,25 +473,28 @@ impl AiStudio {
                 let _ = save_session(&sess);
                 self.active_id = sess.id.clone();
                 self.sessions.insert(0, sess);
-                self.staged_files = list_staged_files(&ws);
+                self.refresh_staged(&ws);
+                self.refresh_usage();
                 self.show_harness = false;
                 self.show_jarvis = false;
                 self.show_memory = false;
                 self.input.clear();
             }
             Message::SelectSession(id) => {
-                if !self.busy {
+                // While Jarvis listens too: the spoken command belongs to the chat it was started in
+                if !self.busy && !self.listening {
                     self.active_id = id;
                     self.show_harness = false;
                     self.show_jarvis = false;
                     self.show_memory = false;
-                    if let Some(s) = self.active_session() {
-                        self.staged_files = list_staged_files(&s.workspace);
+                    if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
+                        self.refresh_staged(&ws);
                     }
+                    self.refresh_usage();
                 }
             }
             Message::DeleteSession(id) => {
-                if self.busy {
+                if self.busy || self.listening {
                     return Task::none();
                 }
                 delete_session(&id);
@@ -433,9 +510,10 @@ impl AiStudio {
                 } else if self.active_id == id {
                     self.active_id = self.sessions[0].id.clone();
                 }
-                if let Some(s) = self.active_session() {
-                    self.staged_files = list_staged_files(&s.workspace);
+                if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
+                    self.refresh_staged(&ws);
                 }
+                self.refresh_usage();
             }
             Message::SetMode(mode) => {
                 if self.busy {
@@ -458,7 +536,7 @@ impl AiStudio {
                     let on = sess.staging_enabled;
                     let _ = save_session(sess);
                     self.status_note = if on {
-                        "Staging ON — agent writes go to .vetra-staging/ for review before live apply.".into()
+                        "Staging ON — agent writes wait for your review before they reach the project.".into()
                     } else {
                         "Staging OFF — agent writes directly to workspace.".into()
                     };
@@ -472,9 +550,13 @@ impl AiStudio {
                     match apply_staged_files(&ws) {
                         Ok(n) => {
                             self.staged_files.clear();
+                            self.preview = None;
                             self.status_note = format!("Applied {n} staged file(s) to {ws}");
                         }
-                        Err(e) => self.status_note = format!("Staging apply error: {e}"),
+                        Err(e) => {
+                            self.refresh_staged(&ws);
+                            self.status_note = format!("Staging apply error: {e}");
+                        }
                     }
                 }
             }
@@ -485,7 +567,40 @@ impl AiStudio {
                 if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
                     discard_staged_files(&ws);
                     self.staged_files.clear();
-                    self.status_note = "Discarded .vetra-staging/ preview changes.".into();
+                    self.preview = None;
+                    self.status_note = "Discarded the staged changes.".into();
+                }
+            }
+            Message::PreviewStaged(rel) => {
+                if self.preview.as_ref().is_some_and(|(open, _)| *open == rel) {
+                    self.preview = None;
+                } else if let Some(s) = self.active_session() {
+                    let diff = staged_diff(&s.workspace, &rel);
+                    self.preview = Some((rel, diff));
+                }
+            }
+            Message::ApplyStagedFile(rel) => {
+                if self.busy {
+                    return Task::none();
+                }
+                if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
+                    self.status_note = match apply_staged_file(&ws, &rel) {
+                        Ok(()) => format!("Applied {rel}"),
+                        Err(e) => format!("Could not apply {rel}: {e}"),
+                    };
+                    self.refresh_staged(&ws);
+                }
+            }
+            Message::DiscardStagedFile(rel) => {
+                if self.busy {
+                    return Task::none();
+                }
+                if let Some(ws) = self.active_session().map(|s| s.workspace.clone()) {
+                    self.status_note = match discard_staged_file(&ws, &rel) {
+                        Ok(()) => format!("Discarded the staged change of {rel}"),
+                        Err(e) => format!("Could not discard {rel}: {e}"),
+                    };
+                    self.refresh_staged(&ws);
                 }
             }
             Message::SelectHarnessModel(prov, model) => {
@@ -505,8 +620,10 @@ impl AiStudio {
                 }
                 // Keep typing instantaneous: update in-memory only (persisted when prompt runs or mode changes)
                 if let Some(sess) = self.active_session_mut() {
-                    sess.workspace = ws;
+                    sess.workspace = ws.clone();
                 }
+                // Apply and Discard act on the folder in this field, so the list has to show that one
+                self.refresh_staged(&ws);
             }
             Message::OpenWorkspace => {
                 if let Some(sess) = self.active_session() {
@@ -543,8 +660,25 @@ impl AiStudio {
                 let Some(sess) = self.active_session().cloned() else {
                     return Task::none();
                 };
+                let may_use_cloud = sess.provider != "ollama"
+                    || matches!(sess.mode, AgentMode::Advisor | AgentMode::MultiAgent);
+                if may_use_cloud && armed.as_deref() != Some("over-limit") {
+                    if let Some(used) = over_limit(self.harness.monthly_token_limit) {
+                        self.armed = Some("over-limit".into());
+                        self.status_note = format!(
+                            "Your monthly limit is reached: {used} of {} tokens. Press Send again to go on anyway.",
+                            self.harness.monthly_token_limit
+                        );
+                        return Task::none();
+                    }
+                }
                 self.input.clear();
                 self.busy = true;
+                self.turn = TurnHandle::new(&sess.id);
+                if armed.as_deref() == Some("over-limit") {
+                    self.turn.allow_beyond_limit();
+                }
+                self.live = Default::default();
                 self.show_harness = false;
                 self.show_jarvis = false;
                 self.show_memory = false;
@@ -554,9 +688,10 @@ impl AiStudio {
                     AgentMode::Advisor => "Stage 1: Advisor planning -> Stage 2: Executor building...".into(),
                     AgentMode::MultiAgent => "Swarm active: Architect -> Builder -> Reviewer...".into(),
                 };
+                let turn = self.turn.clone();
                 return spawn_bg(move || {
                     let ws = sess.workspace.clone();
-                    let updated = run_chat_turn(sess, prompt);
+                    let updated = run_in_turn(&turn, || run_chat_turn(sess, prompt));
                     Message::TurnFinished(
                         updated,
                         list_running_servers(),
@@ -564,8 +699,17 @@ impl AiStudio {
                     )
                 });
             }
+            Message::StopTurn => {
+                if self.busy {
+                    self.turn.stop();
+                    self.status_note = "Stopping...".into();
+                }
+            }
             Message::TurnFinished(updated, servers, staged) => {
                 self.busy = false;
+                self.preview = None;
+                self.live = Default::default();
+                let stopped = self.turn.is_stopped();
                 self.servers = servers;
                 self.staged_files = staged;
                 let spoken_reply = updated
@@ -580,14 +724,17 @@ impl AiStudio {
                     self.active_id = updated.id.clone();
                     self.sessions.insert(0, updated);
                 }
-                if self.jarvis.enabled && self.jarvis.auto_speak {
+                self.refresh_usage();
+                if self.jarvis.enabled && self.jarvis.auto_speak && !stopped {
                     if let Some(reply) = spoken_reply {
                         speak_async(&reply, &self.jarvis.voice, &self.jarvis.rate);
                     }
                 }
-                self.status_note = if !self.staged_files.is_empty() {
+                self.status_note = if stopped {
+                    "Stopped. What was already done is in the chat.".into()
+                } else if !self.staged_files.is_empty() {
                     format!(
-                        "{} file(s) staged in .vetra-staging/ — review & click Apply All.",
+                        "{} file(s) staged — press View to see each change.",
                         self.staged_files.len()
                     )
                 } else if self.jarvis.enabled && self.jarvis.auto_speak {
@@ -726,26 +873,32 @@ impl AiStudio {
                 self.status_note = open_vault_in_obsidian();
             }
             Message::PullModel(model) => {
-                let _ = Command::new("alacritty")
-                    .args(["-e", "/usr/local/bin/vetra-ollama-chat", "pull", &model])
-                    .spawn();
-                self.status_note = format!("Pulling {model} — click Refresh when done.");
+                self.status_note = match launch("alacritty", &["-e", "/usr/local/bin/vetra-ollama-chat", "pull", &model]) {
+                    Ok(()) => format!("Pulling {model} — click Refresh when done."),
+                    Err(e) => e,
+                };
             }
             Message::OpenUrl(url) => {
-                let _ = Command::new("chromium")
-                    .args(["--ozone-platform-hint=auto", &url])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                if let Err(e) = launch("chromium", &["--ozone-platform-hint=auto", &url]) {
+                    self.status_note = e;
+                }
             }
             Message::StopServer(port) => {
-                self.status_note = stop_agent_server(port);
-                self.servers = list_running_servers();
+                self.status_note = format!("Stopping the server on port {port}...");
+                return spawn_bg(move || {
+                    let note = stop_agent_server(port);
+                    Message::ServerStopped(note, list_running_servers())
+                });
+            }
+            Message::ServerStopped(note, servers) => {
+                self.status_note = note;
+                self.servers = servers;
             }
             Message::CopyText(txt) => {
-                let _ = copy_to_clipboard(&txt);
-                self.status_note = "Copied to clipboard".into();
+                self.status_note = match copy_to_clipboard(&txt) {
+                    Ok(_) => "Copied to clipboard".into(),
+                    Err(e) => format!("Clipboard error: {e}"),
+                };
             }
             // Harness config mutations
             Message::AnthropicKeyChanged(v) => self.harness.anthropic_key = v,
@@ -760,6 +913,19 @@ impl AiStudio {
             Message::CustomKeyChanged(v) => self.harness.custom_key = v,
             Message::CustomModelChanged(v) => self.harness.custom_model = v,
             Message::SetAdvisorProvider(v) => self.harness.advisor_provider = v,
+            Message::ToggleSandbox => {
+                self.harness.agent_sandbox = !self.harness.agent_sandbox;
+                self.status_note = if self.harness.agent_sandbox {
+                    "Sandbox on: AI commands see only their project. Press Save to keep this.".into()
+                } else {
+                    "Sandbox off: AI commands can read and change everything you can. Press Save to keep this.".into()
+                };
+            }
+            Message::SandboxExtraChanged(v) => self.harness.sandbox_extra = v,
+            Message::TokenLimitChanged(v) => {
+                let digits: String = v.chars().filter(char::is_ascii_digit).take(12).collect();
+                self.harness.monthly_token_limit = digits.parse().unwrap_or(0);
+            }
             Message::SaveHarness => match save_harness_config(&self.harness) {
                 Ok(_) => {
                     self.rebuild_model_options();
@@ -767,6 +933,10 @@ impl AiStudio {
                         "Saved & synced AI Harness across VetraOS ({} models active)!",
                         self.harness_models.len()
                     );
+                    let refused = refused_folders(&self.harness.sandbox_extra);
+                    if !refused.is_empty() {
+                        self.status_note = format!("Saved, but the AI does not get these: {}.", refused.join("; "));
+                    }
                 }
                 Err(e) => self.status_note = format!("Save failed: {e}"),
             },
@@ -966,10 +1136,18 @@ impl AiStudio {
                     .padding([6, 9])
                     .style(move |t, st| sidebar_row_style(t, st, is_cur))
                     .on_press(Message::SelectSession(s.id.clone())),
-                    button(text("×").size(11))
-                        .padding([4, 6])
-                        .style(|t, s| ghost_pill_style(t, s, false))
-                        .on_press(Message::DeleteSession(s.id.clone())),
+                    {
+                        let (label, msg) = self.guarded(
+                            &format!("chat-{}", s.id),
+                            "×",
+                            "This deletes the chat for good. Press again to delete it.",
+                            Message::DeleteSession(s.id.clone()),
+                        );
+                        button(text(label).size(11))
+                            .padding([4, 6])
+                            .style(|t, s| ghost_pill_style(t, s, false))
+                            .on_press(msg)
+                    },
                 ]
                 .spacing(2)
                 .align_y(Alignment::Center),
@@ -1252,6 +1430,7 @@ impl AiStudio {
             .width(Length::Fill)
             .padding(12)
             .style(bento_card_style),
+            self.view_ai_limits(),
         ]
         .spacing(10);
 
@@ -1284,6 +1463,64 @@ impl AiStudio {
         .spacing(10)
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+    }
+
+    /// What the AI may touch, and how much it may use.
+    fn view_ai_limits(&self) -> Element<'_, Message> {
+        let on = self.harness.agent_sandbox;
+        let limit = match self.harness.monthly_token_limit {
+            0 => String::new(),
+            n => n.to_string(),
+        };
+        container(
+            column![
+                text("Safety and limits").size(12).color(ACCENT_EMERALD),
+                row![
+                    button(text(if on { "Command sandbox: ON" } else { "Command sandbox: OFF" }).size(11))
+                        .padding([7, 12])
+                        .style(move |t, s| pill_button_style(t, s, on))
+                        .on_press(Message::ToggleSandbox),
+                    text(if on {
+                        "Commands of the AI can change only the project folder. Your other files stay hidden."
+                    } else {
+                        "Commands of the AI can read and change everything you can."
+                    })
+                    .size(10)
+                    .color(if on { TEXT_SECONDARY } else { ACCENT_AMBER }),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text("More folders for the AI (separate them with commas)").size(10).color(TEXT_SECONDARY),
+                        text_input("~/Documents/designs", &self.harness.sandbox_extra)
+                            .on_input(Message::SandboxExtraChanged)
+                            .style(glass_input_style)
+                            .padding([6, 9])
+                            .size(11),
+                    ]
+                    .spacing(3)
+                    .width(Length::FillPortion(2)),
+                    column![
+                        text("Monthly token limit for cloud models").size(10).color(TEXT_SECONDARY),
+                        text_input("No limit", &limit)
+                            .on_input(Message::TokenLimitChanged)
+                            .style(glass_input_style)
+                            .padding([6, 9])
+                            .size(11),
+                    ]
+                    .spacing(3)
+                    .width(Length::FillPortion(1)),
+                ]
+                .spacing(8),
+                text(&self.usage_line).size(10).color(TEXT_MUTED),
+            ]
+            .spacing(9),
+        )
+        .width(Length::Fill)
+        .padding(12)
+        .style(bento_card_style)
         .into()
     }
 
@@ -1538,10 +1775,18 @@ impl AiStudio {
 
             if !protected {
                 hdr = hdr.push(
-                    button(text("x").size(9))
-                        .padding([2, 6])
-                        .style(danger_close_style)
-                        .on_press(Message::DeleteMemoryNote(note.rel_path.clone())),
+                    {
+                        let (label, msg) = self.guarded(
+                            &format!("note-{}", note.rel_path),
+                            "x",
+                            "This deletes the note for good. Press again to delete it.",
+                            Message::DeleteMemoryNote(note.rel_path.clone()),
+                        );
+                        button(text(label).size(9))
+                            .padding([2, 6])
+                            .style(danger_close_style)
+                            .on_press(msg)
+                    },
                 );
             }
 
@@ -1884,38 +2129,71 @@ impl AiStudio {
             }
 
             if self.busy {
-                feed = feed.push(
-                    container(text(&self.status_note).size(11).color(ACCENT_SKY))
-                        .padding([8, 12])
-                        .style(badge_chip_style),
-                );
+                let (written, step) = &self.live;
+                let step = if step.is_empty() { self.status_note.as_str() } else { step.as_str() };
+                let mut bubble = column![text(step.to_string()).size(11).color(ACCENT_SKY)].spacing(6);
+                // The end is what is new; laying out a very long text 30 times a second is slow
+                let skip = written.chars().count().saturating_sub(2400);
+                let tail: String = written.chars().skip(skip).collect();
+                if !tail.trim().is_empty() {
+                    bubble = bubble.push(text(tail).size(13).color(TEXT_PRIMARY));
+                }
+                feed = feed.push(container(bubble).padding([8, 12]).style(badge_chip_style));
             }
 
-            slim_scroll(feed).height(Length::Fill).into()
+            slim_scroll(feed).height(Length::Fill).anchor_bottom().into()
         };
 
         let mut pane = column![top_bar, chat_feed].spacing(10);
 
-        // Staging approval tray (auto-appears when agent staged files in .vetra-staging/)
+        // Staging approval tray (appears when the agent has staged files)
         if !self.staged_files.is_empty() {
-            let names: String = self
-                .staged_files
-                .iter()
-                .take(4)
-                .map(|f| format!("{}{}", if f.is_new { "+" } else { "~" }, f.rel_path))
-                .collect::<Vec<_>>()
-                .join("  ");
-            pane = pane.push(
-                container(
+            let mut files = column![].spacing(3);
+            for f in &self.staged_files {
+                let rel = f.rel_path.clone();
+                let open = self.preview.as_ref().is_some_and(|(p, _)| *p == rel);
+                files = files.push(
+                    row![
+                        text(format!("{} {}", if f.is_new { "new" } else { "changed" }, f.rel_path))
+                            .size(11)
+                            .color(TEXT_SECONDARY)
+                            .width(Length::Fill),
+                        button(text(if open { "Hide" } else { "View" }).size(10))
+                            .padding([3, 9])
+                            .style(move |t, s| ghost_pill_style(t, s, open))
+                            .on_press(Message::PreviewStaged(rel.clone())),
+                        button(text("Apply").size(10))
+                            .padding([3, 9])
+                            .style(|t, s| ghost_pill_style(t, s, true))
+                            .on_press(Message::ApplyStagedFile(rel.clone())),
+                        {
+                            let (label, msg) = self.guarded(
+                                &format!("discard:{rel}"),
+                                "Discard",
+                                "This throws away the staged change of this file. Press again to discard it.",
+                                Message::DiscardStagedFile(rel.clone()),
+                            );
+                            button(text(label).size(10))
+                                .padding([3, 9])
+                                .style(|t, s| ghost_pill_style(t, s, false))
+                                .on_press(msg)
+                        },
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                );
+            }
+            let listed = Length::Fixed(self.staged_files.len().min(4) as f32 * 26.0);
+            let tray = container(
+                column![
                     row![
                         column![
                             text(format!(
-                                "Staging Preview ({} file(s) pending in .vetra-staging/)",
+                                "Staging Preview ({} file(s) waiting for you)",
                                 self.staged_files.len()
                             ))
                             .size(11)
                             .color(ACCENT_AMBER),
-                            text(names).size(10).color(TEXT_SECONDARY),
                         ]
                         .spacing(2)
                         .width(Length::Fill),
@@ -1923,15 +2201,27 @@ impl AiStudio {
                             .padding([6, 12])
                             .style(|t, s| pill_button_style(t, s, true))
                             .on_press(Message::ApplyStaging),
-                        button(text("Discard").size(11))
-                            .padding([6, 10])
-                            .style(danger_close_style)
-                            .on_press(Message::DiscardStaging),
+                        {
+                            let (label, msg) = self.guarded(
+                                "discard-staging",
+                                "Discard",
+                                "This throws away all staged changes. Press again to discard them.",
+                                Message::DiscardStaging,
+                            );
+                            button(text(label).size(11))
+                                .padding([6, 10])
+                                .style(danger_close_style)
+                                .on_press(msg)
+                        },
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
+                    slim_scroll(files).height(listed),
+                ]
+                .spacing(6),
+            );
+            pane = pane.push(
+                tray.width(Length::Fill)
                 .padding([8, 12])
                 .style(|_| container::Style {
                     background: Some(Background::Color(Color::from_rgba(0.18, 0.13, 0.04, 0.75))),
@@ -1943,6 +2233,10 @@ impl AiStudio {
                     ..Default::default()
                 }),
             );
+        }
+
+        if let Some((rel, diff)) = &self.preview {
+            pane = pane.push(view_diff(rel, diff));
         }
 
         let composer_placeholder = format!(
@@ -2002,13 +2296,21 @@ impl AiStudio {
                         .style(|t, s| ghost_pill_style(t, s, false))
                         .on_press(Message::StopVoice),
                     horizontal_space(),
-                    button(text(if self.busy { "Working..." } else { "Send ↑" }).size(12))
-                        .padding([7, 16])
-                        .style(primary_cta_style)
-                        .on_press(Message::SendPrompt),
+                    if self.busy {
+                        button(text(if self.turn.is_stopped() { "Stopping..." } else { "Stop" }).size(12))
+                            .padding([7, 16])
+                            .style(danger_close_style)
+                            .on_press(Message::StopTurn)
+                    } else {
+                        button(text("Send ↑").size(12))
+                            .padding([7, 16])
+                            .style(primary_cta_style)
+                            .on_press(Message::SendPrompt)
+                    },
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
+                text(&self.usage_line).size(9).color(TEXT_MUTED),
             ]
             .spacing(8),
         )
@@ -2021,4 +2323,37 @@ impl AiStudio {
             .height(Length::Fill)
             .into()
     }
+}
+
+/// Removed lines in red, added ones in green, with what surrounds them.
+fn view_diff<'a>(rel: &'a str, diff: &'a Result<Vec<DiffLine>, String>) -> Element<'a, Message> {
+    const MAX_LINES: usize = 600;
+    let red = Color::from_rgb(0.98, 0.52, 0.52);
+    let mut lines = column![].spacing(1).width(Length::Fill);
+    match diff {
+        Err(why) => lines = lines.push(text(why).size(11).color(TEXT_SECONDARY)),
+        Ok(list) if list.is_empty() => {
+            lines = lines.push(text("The staged file is the same as the present one.").size(11).color(TEXT_SECONDARY));
+        }
+        Ok(list) => {
+            for line in list.iter().take(MAX_LINES) {
+                let (shown, color) = match line {
+                    DiffLine::Same(l) => (format!("  {l}"), TEXT_SECONDARY),
+                    DiffLine::Removed(l) => (format!("- {l}"), red),
+                    DiffLine::Added(l) => (format!("+ {l}"), ACCENT_EMERALD),
+                    DiffLine::Skipped(n) => (format!("  ... {n} unchanged line(s)"), TEXT_MUTED),
+                };
+                lines = lines.push(text(shown).size(11).color(color).font(iced::Font::MONOSPACE));
+            }
+            if list.len() > MAX_LINES {
+                let more = format!("{} more line(s). Open the file to see them.", list.len() - MAX_LINES);
+                lines = lines.push(text(more).size(11).color(ACCENT_AMBER));
+            }
+        }
+    }
+    container(column![text(rel).size(11).color(ACCENT_AMBER), slim_scroll(lines).height(Length::Fixed(240.0))].spacing(6))
+        .width(Length::Fill)
+        .padding([10, 12])
+        .style(bento_card_style)
+        .into()
 }

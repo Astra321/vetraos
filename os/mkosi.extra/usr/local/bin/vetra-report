@@ -2,8 +2,11 @@
 # VetraOS Full-OS Error Telemetry, Crash Harvester & Log Ring (`vetra-report`)
 # Sweeps ALL VetraOS apps, panics, Jarvis mic/STT, AI Harness, Ollama, PipeWire,
 # Wayland shell logs, failed systemd units, and kernel/driver errors.
-# Keeps a persistent local history (~/.vibeos/logs/system-history.jsonl) and
-# automatically files scrubbed, deduplicated issues to github.com/Astra321/vetraos.
+# Keeps a persistent local history (~/.vibeos/logs/system-history.jsonl).
+# Reports are public GitHub issues, so nothing is sent that the person could not read first:
+#   --preview  writes the report and shows it, word for word
+#   --send     sends exactly the text of the last preview, and only when the person asks
+#   --auto     only prepares a report and says so (when "auto_send" is true in ~/.vibeos/telemetry.json)
 set -uo pipefail
 
 MODE="${1:---summary}"
@@ -24,7 +27,7 @@ if ! flock -n 8; then
 fi
 
 python3 - "$MODE" "$ERR_FILE" "$HIST_FILE" "$SENT_FILE" "$CFG_FILE" <<'PY'
-import glob, hashlib, json, os, re, shutil, subprocess, sys, urllib.request
+import hashlib, json, os, re, shutil, subprocess, sys, urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -32,7 +35,7 @@ mode, err_path, hist_path, sent_path, cfg_path = sys.argv[1:6]
 
 cfg = {
     "enabled": True,
-    "auto_send": True,
+    "auto_send": False,
     "github_repo": "Astra321/vetraos",
     "webhook_url": "",
 }
@@ -46,7 +49,75 @@ if not cfg.get("enabled", True):
     print("Telemetry disabled in Settings.")
     sys.exit(0)
 
-if mode == "--auto" and not cfg.get("auto_send", True):
+if mode == "--auto" and not cfg.get("auto_send", False):
+    sys.exit(0)
+
+# ---- Preview and sending. The waiting file is the only thing that is ever sent. ----
+waiting_path = Path(err_path).parent / "report-waiting.json"
+webhook = (cfg.get("webhook_url") or "").strip()
+repo = cfg.get("github_repo", "Astra321/vetraos")
+
+def send_waiting():
+    """Sends the text of the last preview, unchanged."""
+    try:
+        waiting = json.loads(waiting_path.read_text(encoding="utf-8"))
+        issue_title, report_md = waiting["title"], waiting["body"]
+        if not waiting["shown"]:
+            raise KeyError("shown")
+    except (OSError, ValueError, KeyError):
+        sys.exit("There is no report that you have read. Look at it first: vetra-report --preview")
+    sent_ok = False
+    dest_msg = ""
+
+    # 1. Optional custom webhook (Discord / Slack / HTTP collector)
+    if webhook:
+        try:
+            payload = json.dumps({"content": f"**{issue_title}**\n{report_md[:1800]}", "title": issue_title, "body": report_md}).encode("utf-8")
+            req = urllib.request.Request(webhook, data=payload, headers={"Content-Type": "application/json", "User-Agent": "VetraOS-Telemetry"}, method="POST")
+            urllib.request.urlopen(req, timeout=10)
+            sent_ok = True
+            dest_msg = "Sent full-OS diagnostics to webhook."
+        except Exception as e:
+            dest_msg = f"Webhook error: {e}"
+
+    # 2. Direct GitHub Issue filing via authenticated `gh` CLI (with timeouts so lock never hangs)
+    if shutil.which("gh"):
+        try:
+            chk = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=10)
+            if chk.returncode == 0:
+                subprocess.run(
+                    ["gh", "label", "create", "auto-telemetry", "--repo", repo, "--color", "F5BD47", "--description", "Automated VetraOS error diagnostics"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                res = subprocess.run(
+                    ["gh", "issue", "create", "--repo", repo, "--title", issue_title, "--body", report_md, "--label", "auto-telemetry"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if res.returncode == 0:
+                    sent_ok = True
+                    dest_msg = f"Filed full-OS telemetry issue: {res.stdout.strip()}"
+                elif not sent_ok:
+                    dest_msg = (res.stderr or res.stdout).strip()
+        except Exception as e:
+            if not sent_ok:
+                dest_msg = f"gh telemetry timeout/error: {e}"
+
+    if sent_ok:
+        with open(sent_path, "a", encoding="utf-8") as sf:
+            sf.writelines(fp + "\n" for fp in waiting.get("fingerprints", []))
+        waiting_path.unlink()
+        print(dest_msg)
+    else:
+        bundle = waiting_path.parent / f"diagnostic-bundle-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
+        bundle.write_text(report_md, encoding="utf-8")
+        print(f"Not sent ({dest_msg or 'not signed in to GitHub'}). The report is saved in {bundle}. 'gh auth login' signs in.")
+
+if mode == "--send":
+    send_waiting()
     sys.exit(0)
 
 def run_out(cmd, timeout=4):
@@ -56,12 +127,33 @@ def run_out(cmd, timeout=4):
     except Exception:
         return ""
 
+# Keep in step with scrub_secrets() in crates/vibe-core/src/diagnostics.rs
+SECRET = "[REDACTED_SECRET]"
+UNIT_SUFFIXES = {"service", "socket", "timer", "target", "scope", "slice", "mount"}
+
+def _hide_ip(m):
+    octets = m.group(0).split(".")
+    if any(int(o) > 255 for o in octets) or octets[0] == "127" or m.group(0) == "0.0.0.0":
+        return m.group(0)
+    return "[IP]"
+
+def _hide_email(m):
+    return m.group(0) if m.group(1).lower() in UNIT_SUFFIXES else "[EMAIL]"
+
 def scrub(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"(sk-ant-|sk-proj-|sk-or-|sk_live_|sk-|AIza|ghp_|github_pat_|gsk_)[A-Za-z0-9_\-.]{8,}", "[REDACTED_SECRET]", text)
-    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{10,}", r"\1[REDACTED_SECRET]", text)
-    text = re.sub(r"(?i)([?&](?:api_?key|key)=)[A-Za-z0-9._\-]{8,}", r"\1[REDACTED_SECRET]", text)
+    text = re.sub(r"(://)[^\s/\"'?#]*:[^\s/\"'?#]*(?=@)", r"\1[REDACTED_LOGIN]", text)
+    text = re.sub(r"(?<![A-Za-z0-9])(?:sk-|sk_live_|sk_test_|rk_live_|AIza|gh[pousr]_|github_pat_|glpat-|gsk_|hf_|xai-|xox[bp]-)[A-Za-z0-9_\-.]{8,}", SECRET, text)
+    text = re.sub(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Za-z0-9]{16,}", SECRET, text)
+    text = re.sub(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]*\.[A-Za-z0-9_\-]*\.[A-Za-z0-9_\-.]*", SECRET, text)
+    text = re.sub(r"(?i)(?<![A-Za-z0-9])(bearer +)[A-Za-z0-9._\-+/=~]{10,}", r"\1" + SECRET, text)
+    text = re.sub(r"(?i)(?<![A-Za-z0-9])(basic +)[A-Za-z0-9._\-+/=~]{20,}", r"\1" + SECRET, text)
+    text = re.sub(r"""(?i)((?:password|passwd|passphrase|wifi-sec\.psk)["' ]*[=:]["' ]*)(?!\[REDACTED)[^\s"'&,;}]+""", r"\1" + SECRET, text)
+    text = re.sub(r"""(?i)((?:psk|api[_-]?key|secret|token|[?&]key)["' ]*[=:]["' ]*)(?!\[REDACTED)[^\s"'&,;}]{8,}""", r"\1" + SECRET, text)
+    text = re.sub(r"(?<![A-Za-z0-9])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9:])", "[MAC]", text)
+    text = re.sub(r"(?<![A-Za-z0-9.])\d{1,3}(?:\.\d{1,3}){3}(?![0-9])", _hide_ip, text)
+    text = re.sub(r"(?<![A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9._%+\-]*@[A-Za-z0-9.\-]*\.([A-Za-z]{2,})", _hide_email, text)
     home = str(Path.home())
     if len(home) > 2:
         text = text.replace(home, "$HOME")
@@ -94,9 +186,12 @@ for src_err in [Path(err_path), Path("/var/log/vetra-errors.jsonl")]:
         if not ln:
             continue
         try:
-            events.append(json.loads(ln))
+            ev = json.loads(ln)
         except Exception:
-            pass
+            continue
+        # Agent tool failures carry the user's own commands and file contents: keep them local
+        if isinstance(ev, dict) and ev.get("component") not in ("agent-tool", "cloud-agent-tool"):
+            events.append(ev)
 
 # 2. Sweep failed systemd units (system + user)
 for label, cmd in [
@@ -124,7 +219,8 @@ for comp, code, cmd in [
 
 # 4. Sweep Wayland shell, audio, updater & hw-detect runtime logs
 err_pat = re.compile(r"(panicked at|fatal|traceback|segmentation fault|error:|failed to)", re.IGNORECASE)
-for log_p in ["/tmp/koda-bar.log", "/tmp/koda-panel.log", "/tmp/vetra-update.log", "/tmp/vetra-audio.log", "/var/log/vetra-hw-detect.log", *glob.glob("/tmp/vetra-agent-srv-*.log")[:4]]:
+rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+for log_p in [*(f"{rt}/{n}.log" for n in ("koda-bar", "koda-panel", "vetra-update", "vetra-audio")), "/var/log/vetra-hw-detect.log"]:
     p = Path(log_p)
     if not p.exists():
         continue
@@ -145,13 +241,11 @@ for e in events:
 all_uniq = list(uniq_map.values())
 
 # 5. Collect full system health telemetry & append to persistent rolling history (~/.vibeos/logs/system-history.jsonl)
-os_ver = run_out(["cat", "/etc/vetraos-version"]) or "VetraOS 2.5"
+os_ver = run_out(["cat", "/etc/vetraos-version"]) or "unknown"
 kernel = run_out(["uname", "-r"])
 gpu = run_out(["bash", "-c", "lspci | grep -iE 'vga|3d|display' | head -n 3"])
 mem_line = run_out(["bash", "-c", "free -h | awk '/Mem:/ {print $3 \"/\" $2}'"])
 disk_line = run_out(["bash", "-c", "df -h / | awk 'NR==2 {print $3 \"/\" $2 \" (\" $5 \")\"}'"])
-mic_src = run_out(["pactl", "list", "short", "sources"]) or run_out(["arecord", "-l"])
-ollama_models = run_out(["ollama", "list"])
 
 try:
     hp = Path(hist_path)
@@ -175,7 +269,7 @@ new_events = [e for e in all_uniq if e.get("fingerprint") not in sent]
 if mode == "--summary":
     print(f"VetraOS Diagnostics | Total unique errors: {len(all_uniq)} | Unsent new: {len(new_events)}")
     for e in all_uniq[-12:]:
-        print(f"  [{e.get('ts','')[:19]}] {e.get('component')} ({e.get('code')}): {e.get('message','').splitlines()[0][:110]}")
+        print(f"  [{e.get('ts','')[:19]}] {e.get('component')} ({e.get('code')}): {(e.get('message') or '(no message)').splitlines()[0][:110]}")
     sys.exit(0)
 
 if not new_events and mode == "--auto":
@@ -208,74 +302,25 @@ for e in target_events:
     if e.get("context"):
         body_lines.append(f"  Context: `{scrub(e.get('context',''))[:220]}`")
 
-body_lines += [
-    "",
-    "<details><summary>Audio Sources & Ollama State (scrubbed)</summary>",
-    "",
-    "```text",
-    "=== AUDIO SOURCES ===",
-    scrub(mic_src)[:900],
-    "",
-    "=== OLLAMA MODELS ===",
-    scrub(ollama_models)[:500],
-    "```",
-    "</details>",
-]
 report_md = "\n".join(body_lines)
 issue_title = f"[Telemetry] {', '.join(comps[:3])}: {len(target_events)} error(s) ({scrub(os_ver)[:24]})"
 
-sent_ok = False
-dest_msg = ""
+fingerprints = [e["fingerprint"] for e in target_events if e["fingerprint"] not in sent]
+# An automatic run never replaces a text that the person may be reading right now
+if mode == "--auto" and waiting_path.exists():
+    sys.exit(0)
 
-# 1. Optional custom webhook (Discord / Slack / HTTP collector)
-webhook = (cfg.get("webhook_url") or "").strip()
-if webhook:
-    try:
-        payload = json.dumps({"content": f"**{issue_title}**\n{report_md[:1800]}", "title": issue_title, "body": report_md}).encode("utf-8")
-        req = urllib.request.Request(webhook, data=payload, headers={"Content-Type": "application/json", "User-Agent": "VetraOS-Telemetry/2.5"}, method="POST")
-        urllib.request.urlopen(req, timeout=10)
-        sent_ok = True
-        dest_msg = "Sent full-OS diagnostics to webhook."
-    except Exception as e:
-        dest_msg = f"Webhook error: {e}"
+tmp = waiting_path.with_suffix(".tmp")
+tmp.write_text(json.dumps({"title": issue_title, "body": report_md, "fingerprints": fingerprints, "shown": mode != "--auto"}), encoding="utf-8")
+tmp.replace(waiting_path)
 
-# 2. Direct GitHub Issue filing via authenticated `gh` CLI (with timeouts so lock never hangs)
-repo = cfg.get("github_repo", "Astra321/vetraos")
-if shutil.which("gh"):
-    try:
-        chk = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=10)
-        if chk.returncode == 0:
-            subprocess.run(
-                ["gh", "label", "create", "auto-telemetry", "--repo", repo, "--color", "F5BD47", "--description", "Automated VetraOS error diagnostics"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
-            res = subprocess.run(
-                ["gh", "issue", "create", "--repo", repo, "--title", issue_title, "--body", report_md, "--label", "auto-telemetry"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if res.returncode == 0:
-                sent_ok = True
-                dest_msg = f"Filed full-OS telemetry issue: {res.stdout.strip()}"
-            elif not sent_ok:
-                dest_msg = (res.stderr or res.stdout).strip()
-    except Exception as e:
-        if not sent_ok:
-            dest_msg = f"gh telemetry timeout/error: {e}"
-
-if sent_ok:
-    with open(sent_path, "a", encoding="utf-8") as sf:
-        for e in target_events:
-            fp = e.get("fingerprint")
-            if fp and fp not in sent:
-                sf.write(fp + "\n")
-                sent.add(fp)
-    print(dest_msg)
+if mode == "--auto":
+    subprocess.run(["notify-send", "-a", "VetraOS", "An error report is ready",
+                    "Nothing was sent. You can read it in Settings, System, and decide there."],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 else:
-    bundle = Path(err_path).parent / f"diagnostic-bundle-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
-    bundle.write_text(report_md, encoding="utf-8")
-    print(f"Saved scrubbed full-OS report to {bundle} (sign in with 'gh auth login' to auto-file directly to {repo}).")
+    places = [f"a PUBLIC issue on github.com/{repo}"]
+    if webhook:
+        places.append(webhook.split("://")[-1].split("/")[0].split("@")[-1])
+    print(f"Goes to: {' and '.join(places)}\nTitle: {issue_title}\n\n{report_md}")
 PY

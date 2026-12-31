@@ -1,5 +1,5 @@
 [Desktop Entry]
-Name=Install VetraOS 2.0
+Name=Install VetraOS
 Comment=Permanent Bare-Metal Dual-Boot NVMe Setup Wizard
 Exec=/usr/local/bin/vetra-install-gui
 Icon=/usr/share/kodaos/icons/koda.png

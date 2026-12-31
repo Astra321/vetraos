@@ -1,47 +1,58 @@
 #!/usr/bin/env bash
-# VetraOS 2.6 — Safe Offline NTFS Shrink (NEVER forces dirty NTFS!) + Btrfs Partition Creator
+# VetraOS — Safe Offline NTFS Shrink (NEVER forces dirty NTFS!) + Btrfs Partition Creator
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
   exec sudo "$0" "$@"
 fi
 
-trap 'ec=$?; if [ "$ec" -ne 0 ] && command -v vetra-log >/dev/null 2>&1; then vetra-log vetra-prep-disk DISK_PREP_FAIL "vetra-prep-disk exited with code $ec" ""; fi; echo ""; read -r -p "Press Enter to close..."' EXIT
+trap 'ec=$?; if [ "$ec" -ne 0 ] && command -v vetra-log >/dev/null 2>&1; then vetra-log vetra-prep-disk DISK_PREP_FAIL "vetra-prep-disk exited with code $ec" ""; fi; echo ""; read -r -p "Press Enter to close..." || true' EXIT
 
 SHRINK_GB="${1:-38}"
-if ! [[ "$SHRINK_GB" =~ ^[0-9]+$ ]] || [ "$SHRINK_GB" -lt 18 ]; then
-  echo "ERROR: Shrink size must be an integer >= 18 GB (got: '$SHRINK_GB')."
+if ! [[ "$SHRINK_GB" =~ ^[0-9]+$ ]] || [ "$SHRINK_GB" -lt 20 ]; then
+  echo "ERROR: Shrink size must be a whole number of at least 20 GB (got: '$SHRINK_GB')."
   exit 1
 fi
 
 echo "╔═══════════════════════════════════════════════════════════════════╗"
-echo "║   VetraOS 2.6 · Safe Offline NVMe Partition Prep (Moves \$Mft!)  ║"
+echo "║       VetraOS · Safe Offline NVMe Partition Prep (Moves \$Mft!)  ║"
 echo "╚═══════════════════════════════════════════════════════════════════╝"
 echo ""
 
-# 1. Detect largest NON-REMOVABLE internal Windows NTFS partition (skips external USB HDDs!)
-WIN_PART=""
-MAX_BYTES=0
+# 1. Find the internal partition that Windows itself is installed on. The largest NTFS partition is
+#    often a data drive (D:), so look inside each one, read-only.
+WIN_PARTS=()
+PROBE_DIR="$(mktemp -d)"
 for dev in $(blkid -t TYPE=ntfs -o device 2>/dev/null || true); do
   [ -b "$dev" ] || continue
   parent="/dev/$(lsblk -no PKNAME "$dev" | head -n1)"
   tran="$(lsblk -ndo TRAN "$parent" 2>/dev/null || true)"
-  rm_flag="$(lsblk -ndo RM "$parent" 2>/dev/null || echo 0)"
+  rm_flag="$(lsblk -ndo RM "$parent" 2>/dev/null | tr -d ' ' || echo 0)"
   if [ "$tran" = "usb" ] || [ "$rm_flag" = "1" ]; then
     continue
   fi
-  sz="$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)"
-  if [ "$sz" -gt "$MAX_BYTES" ]; then
-    MAX_BYTES="$sz"
-    WIN_PART="$dev"
+  if mount -t ntfs3 -o ro "$dev" "$PROBE_DIR" 2>/dev/null || mount -t ntfs-3g -o ro "$dev" "$PROBE_DIR" 2>/dev/null; then
+    if [ -d "$PROBE_DIR/Windows/System32" ]; then
+      WIN_PARTS+=("$dev")
+    fi
+    umount "$PROBE_DIR"
   fi
 done
+rmdir "$PROBE_DIR" 2>/dev/null || true
 
-if [ -z "$WIN_PART" ] || [ ! -b "$WIN_PART" ]; then
-  echo "ERROR: Could not detect an internal Windows NTFS partition."
+if [ "${#WIN_PARTS[@]}" -ne 1 ]; then
+  if [ "${#WIN_PARTS[@]}" -gt 1 ]; then
+    echo "ERROR: More than one Windows installation was found (${WIN_PARTS[*]}). Use GParted to choose which one to shrink."
+  elif blkid -t TYPE=BitLocker -o device >/dev/null 2>&1; then
+    echo "ERROR: Windows is encrypted with BitLocker. In Windows, open Disk Management and shrink C: there, then come back."
+  else
+    echo "ERROR: Could not find an internal partition with Windows on it."
+  fi
   lsblk -o PATH,SIZE,FSTYPE,TRAN,LABEL || true
   exit 1
 fi
+WIN_PART="${WIN_PARTS[0]}"
+MAX_BYTES="$(blockdev --getsize64 "$WIN_PART")"
 
 DISK="/dev/$(lsblk -no PKNAME "$WIN_PART" | head -n1)"
 PNUM="$(cat "/sys/class/block/$(basename "$WIN_PART")/partition")"
@@ -53,6 +64,10 @@ if [ "$PTABLE" != "gpt" ]; then
 fi
 
 umount "$WIN_PART" 2>/dev/null || true
+if lsblk -nro MOUNTPOINTS "$WIN_PART" | grep -q .; then
+  echo "SAFETY ABORT: $WIN_PART is in use. Close the file manager and try again."
+  exit 1
+fi
 
 CUR_BYTES="$MAX_BYTES"
 CUR_GB=$(( CUR_BYTES / 1073741824 ))
@@ -87,7 +102,7 @@ echo "Running read-only ntfsresize --no-action dry run to ${NEW_GB} GB..."
 if ! ntfsresize --no-action -s "${NEW_BYTES}" "$WIN_PART"; then
   echo ""
   echo "SAFETY ABORT: ntfsresize dry-run could not shrink to ${NEW_GB} GB. Zero bytes were changed."
-  echo "Tip: Try a smaller size like:  sudo vetra-prep-disk 30"
+  echo "Tip: Try a smaller size like:  sudo /usr/local/bin/vetra-prep-disk 30"
   exit 1
 fi
 
@@ -121,17 +136,36 @@ fi
 
 echo ""
 echo "[2/4] Relocating \$Mft & shrinking NTFS filesystem safely (takes ~15-30s)..."
-yes | ntfsresize -s "${NEW_BYTES}" "$WIN_PART"
+GPT_BACKUP="/var/tmp/vetra-gpt-backup-$(basename "$DISK").bin"
+sgdisk --backup="$GPT_BACKUP" "$DISK" >/dev/null
+# Not `yes | ntfsresize`: `yes` always dies when ntfsresize finishes, and with pipefail that
+# stopped this script right after Windows was shrunk, before the partition table was updated.
+ntfsresize -s "${NEW_BYTES}" "$WIN_PART" < <(yes 2>/dev/null)
 
 echo ""
 echo "[3/4] Updating GPT partition boundary and creating new ${SHRINK_GB} GB VetraOS partition..."
-printf "Yes\nYes\n" | parted ---pretend-input-tty "$DISK" unit s resizepart "$PNUM" "${NEW_END_SEC}s"
+printf "Yes\nYes\n" | parted ---pretend-input-tty "$DISK" unit s resizepart "$PNUM" "${NEW_END_SEC}s" || true
+# Judge by the result: the Windows partition must still start where it did and end at the new place
+if [ "$(parted -ms "$DISK" unit s print | awk -F: -v p="$PNUM" '$1==p {print $2 $3}')" != "${START_SEC}s${NEW_END_SEC}s" ]; then
+  echo "ERROR: The partition table could not be updated. Windows still works; it only shows less free space."
+  echo "A copy of the original partition table is in $GPT_BACKUP (lost when a live session ends)."
+  exit 1
+fi
 parted -s "$DISK" unit s mkpart "VetraOS" btrfs "${NEW_PART_START}s" "${OLD_END_SEC}s"
 partprobe "$DISK" || true
 udevadm settle || true
 sleep 2
 
-NEW_PART="$(lsblk -plnlo PATH,PARTLABEL "$DISK" | awk '$2=="VetraOS" {print $1}' | tail -n1 || true)"
+# Find the new partition by its position. Its name is no proof: an earlier VetraOS installation has
+# a partition with the same name, and that one must not be formatted.
+NEW_PART=""
+for dev in $(lsblk -nrpo NAME "$DISK"); do
+  sys="/sys/class/block/$(basename "$dev")"
+  [ -f "$sys/partition" ] || continue
+  if [ "$(( $(cat "$sys/start") * 512 ))" -eq "$(( NEW_PART_START * SEC_SIZE ))" ]; then
+    NEW_PART="$dev"
+  fi
+done
 if [ -n "$NEW_PART" ] && [ -b "$NEW_PART" ]; then
   echo "[4/4] Formatting $NEW_PART as Btrfs (VetraOS)..."
   mkfs.btrfs -f -L VetraOS "$NEW_PART"

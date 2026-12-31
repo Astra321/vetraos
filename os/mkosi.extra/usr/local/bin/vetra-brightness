@@ -2,7 +2,9 @@
 # VetraOS 2.6 — Zero-Failure Display Backlight Controller (AMD, Intel & NVIDIA MUX aware)
 set -u
 
-RT_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+# Private to this session; the shared /tmp is not
+RT_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -d "$RT_DIR" ] || { RT_DIR="$HOME/.vibeos/run"; mkdir -p "$RT_DIR" && chmod 700 "$RT_DIR"; }
 SAVED_FILE="${RT_DIR}/vetra-brightness.saved"
 
 pick_device() {

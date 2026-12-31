@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VetraOS 2.2 — Secret Leak Guard & .env Template Helper
+# VetraOS — Secret Leak Guard & .env Template Helper
 set -euo pipefail
 
 CMD="${1:-check}"
@@ -15,12 +15,29 @@ case "$CMD" in
       echo "✓ Clean! No exposed API keys detected in ${DIR}."
     else
       echo "⚠ Potential secrets found (ensure these files are in .gitignore!):"
-      echo "$FOUND" | head -n 25
+      # Shortened: the whole key would end up in the terminal history and in screenshots
+      echo "$FOUND" | head -n 25 \
+        | sed -E 's/(sk-ant-|sk-|AIza|ghp_|AKIA)([A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1\2.../g' | cut -c1-200
     fi
     ;;
   example)
     if [ -f "$DIR/.env" ]; then
-      sed -E 's/^([A-Za-z0-9_]+)=.+/\1=YOUR_\1_HERE/' "$DIR/.env" > "$DIR/.env.example"
+      # Only names are copied. Any line that is not a comment, a blank or NAME=value is left out, so
+      # "export KEY=...", "KEY = ..." and the rest of a multi-line key cannot slip through.
+      # Commented-out settings lose their value too.
+      awk '
+        /^[[:space:]]*$/ { print ""; next }
+        {
+          line = $0; hash = ""
+          if (line ~ /^[[:space:]]*#/) { hash = "# "; sub(/^[[:space:]]*#[[:space:]]*/, "", line) }
+          name = line; sub(/^export[[:space:]]+/, "", name)
+          if (name ~ /^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=/) {
+            sub(/[[:space:]]*=.*/, "", name)
+            print hash name "=YOUR_" name "_HERE"
+          } else if (hash != "" && line !~ /[A-Za-z0-9_\/+-]{20,}/) {
+            print hash line
+          }
+        }' "$DIR/.env" > "$DIR/.env.example"
       echo "✓ Generated $DIR/.env.example safely (values stripped)."
     else
       echo "No .env file found in $DIR"

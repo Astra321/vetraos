@@ -1,4 +1,4 @@
-# KodaOS 2.0 Obsidian — Floating Glass Desktop Notifications (mako)
+# VetraOS — Floating Glass Desktop Notifications (mako)
 font=Inter 10
 background-color=#090d16ee
 text-color=#eef4ff
@@ -11,6 +11,8 @@ width=330
 height=110
 default-timeout=5000
 ignore-timeout=0
+# Kept for the notification list (Win+N)
+max-history=50
 anchor=top-right
 layer=overlay
 icons=1

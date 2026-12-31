@@ -22,7 +22,7 @@
 
 ## 2. Architecture & Source Code Map (`~/Projects/VetraOS`)
 - **`crates/vibe-core/src/`** — Shared Rust OS core library:
-  - `agent.rs` — Persistent session store (`~/.vibeos/ai-sessions/`), Ollama `/api/chat` + multi-provider agentic tool loop (`list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `run_command`, `start_server`, `stop_server`, `open_url`), `.vetra-staging/` diff/apply workflow, **Advisor Mode**, and **3-Agent Swarm** (`Architect → Builder → Reviewer`).
+  - `agent.rs` — Persistent session store (`~/.vibeos/ai-sessions/`), Ollama `/api/chat` + multi-provider agentic tool loop (`list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `run_command`, `start_server`, `stop_server`, `open_url`), staging workflow (`~/.vibeos/staging/`, diff and apply), **Advisor Mode**, and **3-Agent Swarm** (`Architect → Builder → Reviewer`).
   - `harness.rs` — Universal AI Account Harness (`~/.vibeos/ai-harness.json`, `chmod 600` + `~/.vibeos/ai-env.sh`): Ollama + Anthropic + Gemini + OpenAI + OpenRouter + Custom OpenAI + Claude Code / Gemini / Codex Subscription CLIs.
   - `ai_monitor.rs` — Live Ollama `/api/ps` + `/api/tags` & API key status monitor.
   - `system_controls.rs` — PipeWire volume, `vetra-brightness` (`amdgpu_bl*`), Wi-Fi (`nmcli` auto-save `psk-flags=0` & `autoconnect=yes`), `wlr-randr` displays, Spotlight `?ai` / `/files`, battery, Focus Mode.
@@ -46,7 +46,7 @@ Once `~/Projects/VetraOS` is synced, you can modify and hot-deploy any OS binary
 cd ~/Projects/VetraOS
 cargo build --release -p vibe-shell --bin koda-bar --bin koda-panel --bin vetra-ai-studio
 sudo cp target/release/koda-bar target/release/koda-panel target/release/vetra-ai-studio /usr/local/bin/
-pkill -x koda-bar; nohup /usr/local/bin/koda-bar >/tmp/koda-bar.log 2>&1 &
+pkill -x koda-bar; nohup /usr/local/bin/koda-bar >"$XDG_RUNTIME_DIR/koda-bar.log" 2>&1 &
 ```
 To update the GRUB bootloader directly from inside VetraOS:
 ```bash

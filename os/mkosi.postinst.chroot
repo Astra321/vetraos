@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# A `curl ... | sh` that fails must not stop the build, but it must not go unnoticed either
+SKIPPED=()
+skipped() { SKIPPED+=("$1"); echo "[warn] $1 was not installed"; }
+
 echo "═══════════════════════════════════════════════════════════"
 echo "  VibeOS Post-Install Provisioner (Vibe Coder's Heaven)"
 echo "═══════════════════════════════════════════════════════════"
@@ -49,11 +53,16 @@ if ! id -u vibe >/dev/null 2>&1; then
   echo "vibe ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/vibe
   chmod 0440 /etc/sudoers.d/vibe
 fi
+# Written here and not shipped as a file, so that a software update can never replace the login
+# name that the installer stores in it
+mkdir -p /etc/systemd/system/getty@tty1.service.d
+printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin vibe --noclear %%I $TERM\n' \
+  > /etc/systemd/system/getty@tty1.service.d/autologin.conf
 
 # 4. Install IDEs, Desktop AI Apps, Wine32, and File Explorer
 echo "[3/7] Installing VS Code, Claude Desktop, Antigravity, gh, File Explorer, and Wine32..."
-apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" code gh thunar || true
-apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" wine32:i386 || true
+apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" code gh thunar || skipped "VS Code / GitHub CLI / Thunar"
+apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" wine32:i386 || skipped "wine32 (32-bit Windows programs)"
 apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" claude-desktop || echo "[warn] claude-desktop skipped; run 'sudo apt install claude-desktop' after boot"
 apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" antigravity-app || echo "[warn] antigravity-app skipped; run 'sudo apt install antigravity-app' after boot"
 apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confnew" cosmic-comp cosmic-files || echo "[info] cosmic-comp/cosmic-files unavailable in snapshot; labwc + thunar fallback ready"
@@ -64,38 +73,38 @@ if ! command -v cosmic-files >/dev/null 2>&1 && command -v thunar >/dev/null 2>&
 fi
 
 # Install Zed (Rust GPU Code Editor) for user 'vibe' and link globally
-su - vibe -c "curl -f https://zed.dev/install.sh | ZED_CHANNEL=stable sh" || true
+su - vibe -c "curl -f https://zed.dev/install.sh | ZED_CHANNEL=stable sh" || skipped "Zed"
 if [ -x /home/vibe/.local/bin/zed ]; then
   ln -sf /home/vibe/.local/bin/zed /usr/local/bin/zed
 fi
 
 # 5. Install Node.js 22 LTS (NodeSource) + React ecosystem (pnpm, bun) + Python uv + Vibe Coding CLIs
 echo "[4/7] Installing Node.js 22 LTS, Bun, pnpm, uv, Claude Code, OpenCode, Aider, Goose, skills.sh, Ollama..."
-curl -fsSL https://deb.nodesource.com/setup_22.x | bash - || true
-apt-get install -y --no-install-recommends nodejs || true
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash - || skipped "NodeSource repository"
+apt-get install -y --no-install-recommends nodejs || skipped "Node.js"
 if command -v npm >/dev/null 2>&1; then
-  npm install -g pnpm typescript vite create-vite create-next-app @anthropic-ai/claude-code @google/gemini-cli @openai/codex skills || true
+  npm install -g pnpm typescript vite create-vite create-next-app @anthropic-ai/claude-code @google/gemini-cli @openai/codex skills || skipped "Node command line tools (Claude Code, Gemini, Codex, pnpm)"
 fi
 
 # Bun (ultra-fast JS/TS/React runtime)
-curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash || true
+curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash || skipped "Bun"
 
 # uv (Rust-powered ultra-fast Python package & venv manager) + Aider
-curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh || true
-su - vibe -c "UV_TOOL_BIN_DIR=/home/vibe/.local/bin /usr/local/bin/uv tool install aider-chat" || true
+curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh || skipped "uv"
+su - vibe -c "UV_TOOL_BIN_DIR=/home/vibe/.local/bin /usr/local/bin/uv tool install aider-chat" || skipped "Aider"
 
 # OpenCode & Goose (open-source terminal coding agents) installed for user 'vibe'
-su - vibe -c "curl -fsSL https://opencode.ai/install | bash" || true
-su - vibe -c "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash" || true
+su - vibe -c "curl -fsSL https://opencode.ai/install | bash" || skipped "OpenCode"
+su - vibe -c "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash" || skipped "Goose"
 
-# Ollama (local LLM runner with NVIDIA GTX 1650 CUDA support)
-curl -fsSL https://ollama.com/install.sh | sh || true
+# Ollama (local LLM runner)
+curl -fsSL https://ollama.com/install.sh | sh || skipped "Ollama"
 
 # Vetra J.A.R.V.I.S. Neural Voice Engine (EdgeTTS + faster-whisper in isolated venv)
 echo "[4b/7] Installing Vetra J.A.R.V.I.S. (EdgeTTS + faster-whisper)..."
 mkdir -p /opt/vetra-jarvis
 python3 -m venv /opt/vetra-jarvis/venv || true
-/opt/vetra-jarvis/venv/bin/pip install --no-cache-dir --upgrade pip edge-tts faster-whisper || true
+/opt/vetra-jarvis/venv/bin/pip install --no-cache-dir --upgrade pip edge-tts faster-whisper || skipped "Jarvis voice engine"
 chmod +x /usr/local/bin/vetra-jarvis /usr/share/vibeos/jarvis/jarvis_engine.py 2>/dev/null || true
 
 # 6. Pre-warm React / Vite / Tailwind starter template dependencies
@@ -103,6 +112,9 @@ echo "[5/7] Pre-warming React 19 + Vite + TypeScript + Tailwind Vibe Starter..."
 if [ -d /home/vibe/Templates/react-vibe-starter ]; then
   su - vibe -c "cd /home/vibe/Templates/react-vibe-starter && (pnpm install || npm install)" || true
 fi
+
+# `vibe-stack export` leaves these out: every VetraOS has them
+apt-mark showmanual > /usr/share/vibeos/base-packages.txt || skipped "The package list for vibe-stack"
 
 # 7. Ensure ALL VetraOS binaries & scripts are executable, sync skills & update desktop MIME DB
 echo "[6/7] Setting permissions & syncing skills for user 'vibe'..."
@@ -133,6 +145,23 @@ systemctl enable bluetooth.service || true
 systemctl enable power-profiles-daemon.service || true
 systemctl enable ollama.service 2>/dev/null || true
 systemctl enable vetra-hw-detect.service 2>/dev/null || true
+
+# Where the App Store buttons and `flatpak install flathub ...` get their programs
+flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || skipped "Flathub (the App Store source)"
+
+# Compressed swap in memory (half of the RAM), and a guard that acts before memory runs out
+printf 'ALGO=zstd\nPERCENT=50\nPRIORITY=100\n' > /etc/default/zramswap
+systemctl enable zramswap.service earlyoom.service || skipped "zRAM / earlyoom services"
+
+# Podman without root needs a range of user ids for its containers
+for f in /etc/subuid /etc/subgid; do
+  grep -q '^vibe:' "$f" 2>/dev/null || echo 'vibe:100000:65536' >> "$f"
+done
+
+# Firewall: nothing on the network may connect in. `ufw enable` needs a running kernel, so set the
+# same switch it would set. koda-drop opens its port only while it is sharing.
+sed -i 's/^ENABLED=.*/ENABLED=yes/' /etc/ufw/ufw.conf
+systemctl enable ufw.service
 mkdir -p /etc/systemd/user/timers.target.wants
 ln -sf /etc/systemd/user/vetra-update-check.timer /etc/systemd/user/timers.target.wants/vetra-update-check.timer
 ln -sf /etc/systemd/user/vetra-telemetry.timer /etc/systemd/user/timers.target.wants/vetra-telemetry.timer
@@ -143,4 +172,9 @@ update-initramfs -u -k all
 # Clean apt caches inside image to keep ISO compact
 apt-get clean || true
 
-echo "✓ VibeOS image provisioning complete!"
+if [ "${#SKIPPED[@]}" -gt 0 ]; then
+  echo ""
+  echo "WARNING: this image is missing ${#SKIPPED[@]} optional item(s):"
+  printf '  - %s\n' "${SKIPPED[@]}"
+fi
+echo "✓ VetraOS image provisioning complete!"

@@ -15,7 +15,7 @@ use vibe_core::ai_monitor::{sample_ai_radar, AiRadarSnapshot};
 use vibe_core::apps::{default_apps, discover_windows_exes, AppEntry, AppKind};
 use vibe_core::blueprints::{builtin_blueprints, scaffold_blueprint, ProjectBlueprint};
 use vibe_core::clipboard::{
-    copy_to_clipboard, load_clipboard_history, poll_and_record_clipboard, ClipEntry,
+    copy_to_clipboard, load_clipboard_history, ClipEntry, ClipRecorder,
 };
 use vibe_core::ports::{kill_port, open_url, scan_dev_ports, share_port_tunnel, ActivePort};
 use vibe_core::skills::{
@@ -39,7 +39,7 @@ fn main() -> iced::Result {
         ..window::Settings::default()
     };
 
-    iced::application("KodaOS Shell", KodaShell::update, KodaShell::view)
+    iced::application("VetraOS Shell", KodaShell::update, KodaShell::view)
         .theme(|_| Theme::Dark)
         .subscription(KodaShell::subscription)
         .window(settings)
@@ -133,6 +133,7 @@ struct KodaShell {
     active_ports: Vec<ActivePort>,
     ai_radar: AiRadarSnapshot,
     clipboard_history: Vec<ClipEntry>,
+    clipboard: ClipRecorder,
     rewind_items: Vec<RewindItem>,
     sys_controls: SystemControlsState,
     exe_gpu_turbo: bool,
@@ -193,6 +194,7 @@ impl KodaShell {
             active_ports,
             ai_radar,
             clipboard_history,
+            clipboard: ClipRecorder::default(),
             rewind_items,
             sys_controls,
             exe_gpu_turbo: true,
@@ -207,7 +209,7 @@ impl KodaShell {
             clock_str: now.format("%H:%M").to_string(),
             date_str: now.format("%a, %b %d").to_string(),
             status_toast: format!(
-                "KodaOS 1.0 Obsidian · {} skills · Wine 12 ntsync · Time-Machine active",
+                "VetraOS · {} skills · Time-Machine",
                 enabled_skills
             ),
             tick_count: 0,
@@ -233,7 +235,7 @@ impl KodaShell {
         self.snapshot
             .running_procs
             .iter()
-            .any(|p| p.contains(needle) || (app.id == "files" && p.contains("cosmic-files")))
+            .any(|p| p.contains(needle) || (app.id == "files" && p.contains("/usr/local/bin/vetra-files-launch")))
     }
 
     fn update(&mut self, message: Message) -> iced::Task<Message> {
@@ -242,7 +244,8 @@ impl KodaShell {
                 self.tick_count = self.tick_count.wrapping_add(1);
                 self.snapshot = self.telemetry.sample();
                 self.active_ports = scan_dev_ports();
-                poll_and_record_clipboard(&mut self.clipboard_history);
+                self.clipboard.poll();
+                self.clipboard_history = load_clipboard_history();
                 if self.tick_count % 3 == 0 {
                     self.ai_radar = sample_ai_radar();
                 }
@@ -335,7 +338,7 @@ impl KodaShell {
                 } else {
                     vibe_home().join("wine/default/drive_c")
                 };
-                let _ = Command::new("cosmic-files").arg(&target).spawn();
+                let _ = Command::new("/usr/local/bin/vetra-files-launch").arg(&target).spawn();
                 self.status_toast = format!("Opened Windows C:\\ Drive ({})", target.display());
             }
             Message::PinExe(path) => {
@@ -603,7 +606,7 @@ impl KodaShell {
             );
         }
         hero = hero
-            .push(text("KodaOS 1.0").size(26).color(Color::from_rgba(1.0, 1.0, 1.0, 0.92)))
+            .push(text("VetraOS").size(26).color(Color::from_rgba(1.0, 1.0, 1.0, 0.92)))
             .push(
                 text(&self.status_toast)
                     .size(12)
@@ -625,7 +628,7 @@ impl KodaShell {
 
     /// Smooth-inspired floating glass taskbar islands.
     fn view_smooth_taskbar(&self) -> Element<'_, Message> {
-        // 1. Left Island — KodaOS Emblem + Start/Spotlight Pill
+        // 1. Left Island — VetraOS Emblem + Start/Spotlight Pill
         let start_active = self.panel == ActivePanel::Start;
         let mut start_row = row![].spacing(7).align_y(Alignment::Center);
         if let Some(handle) = &self.logo_handle {
@@ -637,7 +640,7 @@ impl KodaShell {
         } else {
             start_row = start_row.push(text("❖").size(15).color(Color::from_rgb(0.35, 0.78, 1.0)));
         }
-        start_row = start_row.push(text("KodaOS").size(12));
+        start_row = start_row.push(text("VetraOS").size(12));
 
         let left_island = container(
             button(start_row)
@@ -934,7 +937,7 @@ impl KodaShell {
         let card = container(
             column![
                 row![
-                    text("KodaOS · Spotlight & Start").size(18),
+                    text("VetraOS · Spotlight & Start").size(18),
                     horizontal_space(),
                     text("Rust + Wine 12 ntsync")
                         .size(12)
@@ -1380,7 +1383,7 @@ impl KodaShell {
         let top_bar = container(
             row![
                 column![
-                    text("KodaOS Time-Machine (Undo Anything)").size(14),
+                    text("VetraOS Time-Machine (Undo Anything)").size(14),
                     text("Every AI agent launched via Safe Box automatically saves a checkpoint here first.")
                         .size(11)
                         .color(Color::from_rgba(1.0, 1.0, 1.0, 0.62)),
@@ -1756,12 +1759,12 @@ impl KodaShell {
                 gpu.name, gpu.temp_c, gpu.vram_used_mb, gpu.vram_total_mb
             )
         } else {
-            "GPU: AMD Radeon iGPU (PRIME Ready)".into()
+            format!("GPU: {}", vibe_core::telemetry::graphics_maker())
         };
 
         let card = container(
             column![
-                text("Quick Settings · KodaOS 1.0").size(17),
+                text("Quick Settings · VetraOS").size(17),
                 container(
                     column![
                         row![

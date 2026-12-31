@@ -90,7 +90,12 @@ fn is_nvidia_gpu_suspended() -> bool {
     for ent in entries.flatten() {
         let p = ent.path();
         if let Ok(vendor) = std::fs::read_to_string(p.join("vendor")) {
-            if vendor.trim().eq_ignore_ascii_case("0x10de") {
+            // PCI class 0x03 is a display controller. The card's audio and USB functions share the
+            // vendor ID and sleep on their own, which made a working GPU look suspended.
+            let is_gpu = std::fs::read_to_string(p.join("class"))
+                .map(|c| c.trim().starts_with("0x03"))
+                .unwrap_or(false);
+            if is_gpu && vendor.trim().eq_ignore_ascii_case("0x10de") {
                 if let Ok(status) = std::fs::read_to_string(p.join("power/runtime_status")) {
                     if status.trim() == "suspended" {
                         return true;
@@ -144,4 +149,42 @@ fn which_exists(bin: &str) -> bool {
         }
     }
     false
+}
+
+/// Who made the graphics chip that draws the screen, for computers without a running NVIDIA card
+pub fn graphics_maker() -> &'static str {
+    use std::sync::OnceLock;
+    static NAME: OnceLock<&str> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let ids: Vec<String> = std::fs::read_dir("/sys/class/drm")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path().join("device/vendor")).ok())
+            .collect();
+        graphics_maker_of(&ids)
+    })
+}
+
+fn graphics_maker_of(vendor_ids: &[String]) -> &'static str {
+    let has = |id: &str| vendor_ids.iter().any(|v| v.trim() == id);
+    match () {
+        _ if has("0x1002") => "AMD graphics",
+        _ if has("0x8086") => "Intel graphics",
+        _ if has("0x10de") => "NVIDIA graphics (no readings)",
+        _ => "Basic graphics",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_are_named_only_when_they_exist() {
+        assert_eq!(graphics_maker_of(&["0x1002\n".into(), "0x10de\n".into()]), "AMD graphics");
+        assert_eq!(graphics_maker_of(&["0x8086\n".into()]), "Intel graphics");
+        assert_eq!(graphics_maker_of(&["0x1234\n".into()]), "Basic graphics");
+        assert_eq!(graphics_maker_of(&[]), "Basic graphics");
+    }
 }

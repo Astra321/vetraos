@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# VetraOS 2.6 Safe Windows C:\ Bridge
-# Picks the LARGEST Windows NTFS partition (skips 500MB WinRE recovery!), mounts safely
+# VetraOS Safe Windows C:\ Bridge
+# Picks the NTFS partition that holds Windows (the largest one if none does), mounts safely
 # with ntfs-3g or kernel ntfs3 fallback (read-only if Fast Startup/hibernation is active),
 # links ~/Windows-C, and opens Vetra Files.
 set -euo pipefail
@@ -8,8 +8,24 @@ set -euo pipefail
 MOUNT_PT="/mnt/windows-c"
 LINK_PT="${HOME}/Windows-C"
 
-# Select the LARGEST NTFS partition so we never accidentally mount WinRE Recovery!
-WIN_DEV="$(lsblk -b -rpno NAME,FSTYPE,SIZE | awk '$2=="ntfs" || $2=="ntfs3" {print $3, $1}' | sort -rn | awk 'NR==1 {print $2}' || true)"
+# Largest first. A data drive can be larger than C:, so look (read-only) for the one with Windows on it
+mapfile -t CANDIDATES < <(lsblk -b -rpno SIZE,NAME,FSTYPE | awk '$3=="ntfs" || $3=="ntfs3" {print $1, $2}' | sort -rn | awk '{print $2}')
+WIN_DEV="${CANDIDATES[0]:-}"
+if [ "${#CANDIDATES[@]}" -gt 1 ] && ! mountpoint -q "$MOUNT_PT" 2>/dev/null; then
+  PROBE="$(mktemp -d)"
+  for dev in "${CANDIDATES[@]}"; do
+    sudo mount -t ntfs3 -o ro "$dev" "$PROBE" 2>/dev/null || sudo mount -t ntfs-3g -o ro "$dev" "$PROBE" 2>/dev/null || continue
+    found=0
+    [ -d "$PROBE/Windows/System32" ] && found=1
+    sudo umount "$PROBE" || break
+    if [ "$found" -eq 1 ]; then WIN_DEV="$dev"; break; fi
+  done
+  rmdir "$PROBE" 2>/dev/null || true
+fi
+if [ -z "$WIN_DEV" ] && lsblk -rno FSTYPE | grep -qi '^bitlocker$'; then
+  notify-send -a "Windows Bridge" "Windows C: is locked by BitLocker" "Turn BitLocker off in Windows to open the drive here" 2>/dev/null || echo "Windows C: is locked by BitLocker."
+  exit 1
+fi
 if [ -z "$WIN_DEV" ]; then
   notify-send -a "Windows Bridge" "No Windows NTFS drive found" 2>/dev/null || echo "No Windows NTFS drive found."
   exit 1

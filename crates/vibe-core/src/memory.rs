@@ -89,7 +89,7 @@ pub fn ensure_vault() -> PathBuf {
         let _ = fs::write(
             &profile,
             format!(
-                "---\ntitle: User Profile\ncategory: Profile\ntags: [profile, core]\nupdated: {today}\n---\n\n# User Profile\n\n- **OS:** [[VetraOS]] 2.2 (Obsidian · Rust Wayland)\n- **Workspace:** `~/Projects`\n- **AI Assistant:** [[J.A.R.V.I.S.]] linked to Local Ollama + Cloud AI Harness\n\n> Say *\"Jarvis, remember my name is ... and my main stack is ...\"* to update this vault anytime.\n"
+                "---\ntitle: User Profile\ncategory: Profile\ntags: [profile, core]\nupdated: {today}\n---\n\n# User Profile\n\n- **OS:** [[VetraOS]] (Obsidian · Rust Wayland)\n- **Workspace:** `~/Projects`\n- **AI Assistant:** [[J.A.R.V.I.S.]] linked to Local Ollama + Cloud AI Harness\n\n> Say *\"Jarvis, remember my name is ... and my main stack is ...\"* to update this vault anytime.\n"
             ),
         );
     }
@@ -314,7 +314,22 @@ pub fn remember(
     if full.exists() {
         let existing = fs::read_to_string(&full).unwrap_or_default();
         let entry = format!("\n- **[{now_date} {now_time}]** {}\n", fact.trim());
-        fs::write(&full, format!("{existing}{entry}")).map_err(|e| e.to_string())?;
+        // Recall sorts by this date, so a note that just grew must count as recent
+        let mut in_header = existing.starts_with("---");
+        let mut text = String::with_capacity(existing.len() + entry.len());
+        for (i, line) in existing.lines().enumerate() {
+            if in_header && line.starts_with("updated:") {
+                text.push_str(&format!("updated: {now_date}\n"));
+            } else {
+                text.push_str(line);
+                text.push('\n');
+            }
+            if i > 0 && line == "---" {
+                in_header = false;
+            }
+        }
+        text.push_str(&entry);
+        fs::write(&full, text).map_err(|e| e.to_string())?;
     } else {
         let mut all_tags = vec![default_tag.to_string()];
         for t in extra_tags {
@@ -450,6 +465,19 @@ pub fn recall_for_prompt(query: &str, max_notes: usize) -> Vec<MemoryNote> {
         .collect()
 }
 
+/// New facts are appended to a note, so a long one is shortened in the middle: the heading and
+/// the newest entries stay.
+fn note_excerpt(content: &str, max_chars: usize) -> String {
+    let total = content.chars().count();
+    if total <= max_chars {
+        return content.to_string();
+    }
+    let head: String = content.chars().take(max_chars / 4).collect();
+    let tail: String = content.chars().skip(total - max_chars * 3 / 4).collect();
+    let tail = tail.split_once('\n').map(|(_, rest)| rest).unwrap_or(&tail);
+    format!("{head}\n[...]\n{tail}")
+}
+
 /// Formats recalled Obsidian memories into a compact system-prompt block + list of wikilink titles.
 pub fn build_memory_context(query: &str) -> (String, Vec<String>) {
     let notes = recall_for_prompt(query, 5);
@@ -462,7 +490,7 @@ pub fn build_memory_context(query: &str) -> (String, Vec<String>) {
     );
     for n in notes {
         titles.push(n.title.clone());
-        let snippet: String = n.content.chars().take(520).collect();
+        let snippet = note_excerpt(&n.content, 1200);
         out.push_str(&format!("\n### [[{}]] ({})\n{}\n", n.title, n.category, snippet));
     }
     out.push_str("--- END MEMORY VAULT ---\n");
@@ -515,33 +543,56 @@ pub fn open_vault_in_obsidian() -> String {
     let path_str = root.to_string_lossy().to_string();
     let uri = format!("obsidian://open?path={}", path_str.replace(' ', "%20"));
 
-    if Command::new("obsidian")
-        .arg(&uri)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-    {
+    let launch = |bin: &str, args: &[&str]| -> bool {
+        match Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                true
+            }
+            Err(_) => false,
+        }
+    };
+
+    if launch("obsidian", &[&uri]) {
         return format!("Opened {path_str} in Obsidian.");
     }
 
-    if Command::new("flatpak")
-        .args(["run", "md.obsidian.Obsidian", &uri])
-        .stdin(Stdio::null())
+    // `flatpak run` starts even when the app is missing, so ask first
+    let has_flatpak = Command::new("flatpak")
+        .args(["info", "md.obsidian.Obsidian"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-    {
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if has_flatpak && launch("flatpak", &["run", "md.obsidian.Obsidian", &uri]) {
         return format!("Opened {path_str} in Obsidian (Flatpak).");
     }
 
-    let _ = Command::new("cosmic-files")
-        .arg(&path_str)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    if !launch("vetra-files", &[&path_str]) && !launch("cosmic-files", &[&path_str]) {
+        return format!("Could not open a file manager. Your notes are in {path_str}.");
+    }
     format!("Opened {path_str} in Files (install Obsidian from Vetra Store for Graph View).")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_facts_survive_shortening() {
+        let note: String = (1..200).map(|n| format!("- fact number {n}\n")).collect();
+        let e = note_excerpt(&note, 1200);
+        assert!(e.contains("fact number 1\n") && e.contains("fact number 199"));
+        assert!(e.chars().count() < 1300);
+        assert_eq!(note_excerpt("short", 1200), "short");
+    }
 }

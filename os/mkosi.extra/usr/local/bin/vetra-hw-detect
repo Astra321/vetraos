@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VetraOS 2.2 — Universal Worldwide Hardware & Driver Auto-Detection Engine
+# VetraOS — Universal Worldwide Hardware & Driver Auto-Detection Engine
 # Runs automatically on first boot (and anytime via `sudo vetra-hw-detect`) on ANY x86_64 PC,
 # laptop, legacy BIOS machine, or VM — installs & configures the exact drivers for the detected hardware.
 set -uo pipefail
@@ -130,7 +130,18 @@ if [ ${#PKGS[@]} -gt 0 ]; then
   echo "→ Missing hardware packages detected: ${PKGS[*]}"
   if ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 || curl -sf --max-time 3 https://deb.debian.org >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    if apt-get update -qq && apt-get install -y --no-install-recommends "${PKGS[@]}"; then
+    APT=(apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+    # Finish what a power cut or an earlier time limit left half installed
+    dpkg --configure -a || true
+    INSTALL_OK=1
+    "${APT[@]}" update -qq || true
+    if ! "${APT[@]}" install -y --no-install-recommends "${PKGS[@]}"; then
+      # One unavailable package must not keep back all other drivers
+      for p in "${PKGS[@]}"; do
+        "${APT[@]}" install -y --no-install-recommends "$p" || { INSTALL_OK=0; echo "  Could not install $p"; }
+      done
+    fi
+    if [ "$INSTALL_OK" -eq 1 ]; then
       if [ "$HAS_NVIDIA" -eq 1 ]; then
         printf "nvidia-uvm\n" > /etc/modules-load.d/vetra-nvidia-cuda.conf
         update-initramfs -u >/dev/null 2>&1 || true
@@ -141,7 +152,7 @@ if [ ${#PKGS[@]} -gt 0 ]; then
     fi
   else
     ALL_INSTALLED=0
-    echo "  (Offline right now — will retry automatically on next boot once Wi-Fi connects, or run 'sudo vetra-hw-detect'.)"
+    echo "  (Offline right now — will retry automatically on next boot once Wi-Fi connects, or run 'sudo /usr/local/bin/vetra-hw-detect'.)"
   fi
 else
   echo "✓ All detected hardware drivers & firmware are already installed!"
@@ -150,6 +161,10 @@ fi
 # 7. Auto-Tune Local Ollama Backend for Detected GPU (Zero CUDA mismatch on ANY GPU!)
 OLLAMA_BACKEND="cpu"
 OLLAMA_FA="0"
+NVIDIA_PENDING=0
+if [ "$HAS_NVIDIA" -eq 1 ] && [ "$VIRT" = "none" ] && ! nvidia-smi >/dev/null 2>&1; then
+  NVIDIA_PENDING=1
+fi
 if [ "$HAS_NVIDIA" -eq 1 ] && command -v nvidia-smi >/dev/null 2>&1; then
   NV_MAJOR="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 || echo 0)"
   if [ "${NV_MAJOR:-0}" -ge 570 ] 2>/dev/null; then
@@ -188,7 +203,11 @@ systemctl restart ollama 2>/dev/null || true
 # 8. Refresh Backlight permissions (audio init runs inside user PipeWire session)
 [ -x /usr/local/bin/vetra-brightness ] && /usr/local/bin/vetra-brightness init 2>/dev/null || true
 
-if [ "$ALL_INSTALLED" -eq 1 ]; then
+if [ "$NVIDIA_PENDING" -eq 1 ] && [ "$ALL_INSTALLED" -eq 1 ] && [ ! -f /var/lib/vetra-hw-nvidia-reboot ]; then
+  # A new NVIDIA driver works only after a restart; look once more then, to give Ollama the GPU
+  touch /var/lib/vetra-hw-nvidia-reboot
+  echo "→ Restart the computer to use the NVIDIA driver."
+elif [ "$ALL_INSTALLED" -eq 1 ]; then
   touch /var/lib/vetra-hw-detected
 fi
 echo "✓ VetraOS Universal Hardware Auto-Detection complete! (Log: ${LOG})"

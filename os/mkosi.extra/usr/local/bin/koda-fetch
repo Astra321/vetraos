@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VetraOS 2.0 branded terminal hardware & skills banner
+# VetraOS branded terminal hardware & skills banner
 set -u
 
 CYAN='\033[1;36m'
@@ -11,18 +11,20 @@ RESET='\033[0m'
 KERNEL="$(uname -r)"
 MEM="$(free -m | awk '/Mem:/ {printf "%d MB / %d MB", $3, $2}')"
 CPU="$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed 's/^ //')"
-GPU="$(nvidia-smi --query-gpu=name,temperature.gpu --format=csv,noheader 2>/dev/null | head -n 1 || echo 'AMD Radeon iGPU')"
+GPU="$(nvidia-smi --query-gpu=name,temperature.gpu --format=csv,noheader 2>/dev/null | head -n 1 || true)"
+[ -n "$GPU" ] || GPU="$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n 1 | sed 's/^[^:]*:[^:]*: //')"
+VER="$(. /etc/os-release 2>/dev/null; echo "${VERSION_ID:-}")"
 NTSYNC="$([ -e /dev/ntsync ] && echo 'ACTIVE (/dev/ntsync)' || echo 'fallback')"
 SKILLS="$(vibe-skills stats 2>/dev/null | awk '/Discovered skills/ {print $4}' || echo '200+')"
 
 printf "\n"
-printf "${CYAN}   ▄▄▄▄   ▄▄▄▄  ${RESET}  ${CYAN}VetraOS 2.0${RESET} ${DIM}(Obsidian · Rust + Wine 12)${RESET}\n"
+printf "${CYAN}   ▄▄▄▄   ▄▄▄▄  ${RESET}  ${CYAN}VetraOS %s${RESET} ${DIM}(Obsidian · Rust + Wine)${RESET}\n" "$VER"
 printf "${CYAN}   ████   ████  ${RESET}  ${DIM}──────────────────────────────────────────${RESET}\n"
 printf "${INDIGO}   ████ ${AMBER}✦${INDIGO} ████  ${RESET}  ${CYAN}Kernel${RESET}   : %s\n" "$KERNEL"
-printf "${INDIGO}   ▀▀▀▀   ▀▀▀▀  ${RESET}  ${CYAN}CPU${RESET}      : %s\n" "${CPU:-AMD Ryzen}"
-printf "${CYAN}                ${RESET}  ${CYAN}GPU${RESET}      : %s\n" "$GPU"
+printf "${INDIGO}   ▀▀▀▀   ▀▀▀▀  ${RESET}  ${CYAN}CPU${RESET}      : %s\n" "${CPU:-unknown}"
+printf "${CYAN}                ${RESET}  ${CYAN}GPU${RESET}      : %s\n" "${GPU:-unknown}"
 printf "${CYAN}  V E T R A O S ${RESET}  ${CYAN}Memory${RESET}   : %s\n" "$MEM"
-printf "${DIM}  Vibe Coder OS ${RESET}  ${CYAN}Win32${RESET}    : Wine 12 · %s\n" "$NTSYNC"
+printf "${DIM}  Vibe Coder OS ${RESET}  ${CYAN}Win32${RESET}    : Wine · %s\n" "$NTSYNC"
 printf "                  ${CYAN}Skills${RESET}   : %s synced across all agents\n" "$SKILLS"
 printf "\n"
 printf "  ${DIM}Commands: vetra-doctor · vetra-wizard · vetra-exe · vetra-box · vetra-snip · vetra-gpu${RESET}\n\n"

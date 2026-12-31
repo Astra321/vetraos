@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+# The boot menu of an installed VetraOS. Windows' own files in EFI/Microsoft are never touched.
+#   vetra-boot-setup menu                     Write the VetraOS entries again (kernel updates call this)
+#   vetra-boot-setup install --mnt DIR --root PART [--efi PART]   For koda-installer
+#   vetra-boot-setup repair [--root PART] [--efi PART] [--yes]    From the live USB stick
+#   vetra-boot-setup remove [--efi PART] [--yes]                  Take VetraOS out of the start-up
+#   vetra-boot-setup systems                                      Lists the installed VetraOS systems
+#
+# Only the menu program is on the EFI partition, because Windows makes that as small as 100 MB.
+# Kernels are read from VetraOS' own partition: /boot/grub/vetra.cfg there lists them.
+set -euo pipefail
+
+CONF=/etc/vetra-boot.conf
+OURS=EFI/VetraOS
+LOADER='\EFI\VetraOS\grubx64.efi'
+# Everything the menu needs. The full set would make it four times as large.
+MODULES="part_gpt part_msdos fat ntfs btrfs ext2 zstd gzio search search_fs_uuid search_fs_file normal linux chain configfile all_video efi_gop gfxterm gfxterm_background png font test echo true sleep reboot halt efifwsetup minicmd ls cat"
+
+die() { echo "ERROR: $1"; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"; }
+
+# The newest kernel first; one without its initrd cannot start and is left out
+kernels() {
+  local k v
+  for k in $(ls -1 "$1"/boot/vmlinuz-* 2>/dev/null | sort -rV); do
+    v="${k##*/vmlinuz-}"
+    [ -s "$1/boot/initrd.img-$v" ] && echo "$v"
+  done
+  return 0
+}
+
+entry() { # title, folder of the system on the partition, subvolume, kernel version, options
+  local flags=""
+  [ -z "$3" ] || flags="rootflags=subvol=$3 "
+  cat <<EOF
+menuentry "  $1" {
+    search --no-floppy --fs-uuid --set=root ${ROOT_UUID}
+    linux ${2}/boot/vmlinuz-$4 root=UUID=${ROOT_UUID} ${flags}rw $5
+    initrd ${2}/boot/initrd.img-$4
+}
+EOF
+}
+
+snapshot_entries() { # folder that holds the snapshots
+  local s name v title
+  for s in $(ls -1d "$1"/vetra-* 2>/dev/null | sort -r); do
+    name="$(basename "$s")"
+    v="$(kernels "$s" | head -n1)"
+    [ -n "$v" ] || continue
+    # Only plain characters: this text ends up inside the menu's own language
+    title="$(head -n1 "$s/etc/vetra-snapshot" 2>/dev/null | tr -cd 'A-Za-z0-9 .:,()-' | cut -c1-60)"
+    entry "${title:-$name}" "/@snapshots/$name" "@snapshots/$name" "$v" "$QUIET $HW_FLAGS"
+  done
+}
+
+write_menu() { # root folder of the system
+  local mnt="$1" sub="" dir="" out v list first="" old
+  [ -f "$mnt$CONF" ] || return 0
+  ROOT_UUID="" FS="" HW_FLAGS="" MODE=""
+  # shellcheck disable=SC1090
+  . "$mnt$CONF"
+  QUIET="quiet loglevel=3 rd.udev.log_level=3 systemd.show_status=error vt.global_cursor_default=0"
+  [ "$FS" = btrfs ] && { sub=@; dir=/@; }
+  # While an old state is being looked at, the menu belongs to the normal system
+  if [ -z "$mnt" ] && [ "$FS" = btrfs ] && ! findmnt -no OPTIONS / | grep -qE 'subvol=/@(,|$)'; then
+    return 0
+  fi
+  mkdir -p "$mnt/boot/grub"
+  out="$mnt/boot/grub/vetra.cfg"
+  list="$(kernels "$mnt")"
+  [ -n "$list" ] || die "No kernel with an initrd was found in $mnt/boot."
+  {
+    if [ "$MODE" = uefi ]; then
+      first="$(head -n1 <<<"$list")"
+      entry "VetraOS (Obsidian)" "$dir" "$sub" "$first" "$QUIET $HW_FLAGS"
+      entry "VetraOS - Safe Graphics Mode" "$dir" "$sub" "$first" "nomodeset pcie_aspm=off"
+      old="$(tail -n +2 <<<"$list")"
+      if [ -n "$old" ]; then
+        echo 'submenu "  VetraOS - older kernels" {'
+        for v in $old; do entry "VetraOS, kernel $v" "$dir" "$sub" "$v" "$QUIET $HW_FLAGS"; done
+        echo '}'
+      fi
+    fi
+    old="$(snapshot_entries "${SNAPSHOTS:-$mnt/.snapshots}")"
+    [ -z "$old" ] || printf 'submenu "  VetraOS - as it was before an update" {\n%s\n}\n' "$old"
+  } > "$out.new"
+  sync "$out.new" && mv -f "$out.new" "$out"
+  # Debian's own menu (Legacy BIOS) includes this file by itself
+  [ "$MODE" = uefi ] || cp "$out" "$mnt/boot/grub/custom.cfg"
+}
+
+hardware_flags() {
+  # Each option only where the hardware needs it: pcie_aspm=off, for example, drains the battery
+  local f=""
+  grep -q AuthenticAMD /proc/cpuinfo && f="$f amd_pstate=active"
+  if lspci -n 2>/dev/null | grep -qE ' 03[0-9a-f]{2}: 10de:'; then
+    f="$f nvidia-drm.modeset=1 nvidia-drm.fbdev=1"
+  fi
+  if grep -qi asus /sys/class/dmi/id/sys_vendor 2>/dev/null && grep -qi tuf /sys/class/dmi/id/product_name 2>/dev/null; then
+    f="$f acpi_backlight=native pcie_aspm=off"
+  fi
+  echo "${f# }"
+}
+
+# The firmware's entries for VetraOS on this one EFI partition. Another disk can have its own.
+our_boot_entries() { # EFI partition
+  local id
+  id="$(lsblk -dnro PARTUUID "$1" | head -n1)"
+  [ -n "$id" ] || return 0
+  # On a disk with an old (MBR) partition table: the number of the disk
+  [[ ! "$id" =~ ^([0-9A-Fa-f]{8})-[0-9A-Fa-f]+$ ]] || id="0x${BASH_REMATCH[1]}"
+  efibootmgr -v 2>/dev/null | FILE="$LOADER" ID=",$id," awk '
+    BEGIN {file = tolower(ENVIRON["FILE"]); id = tolower(ENVIRON["ID"])}
+    {line = tolower($0)}
+    index(line, file) && index(line, id) && /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ {print substr($0, 5, 4)}' || true
+}
+
+efi_partitions() { lsblk -pnro NAME,PARTTYPE | awk 'tolower($2) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || $2 == "0xef" {print $1}'; }
+
+# Menu entries for the other installed systems. Without them, this menu would hide them.
+other_systems() { # partition of the system that this menu belongs to
+  local dev v uuid fs _efi menu n=0 path
+  while IFS=$'\t' read -r dev v uuid fs _efi menu; do
+    [ "$menu" = yes ] || continue
+    n=$((n + 1)); path=/boot/grub/vetra.cfg
+    [ "$fs" != btrfs ] || path=/@$path
+    v="$(tr -cd 'A-Za-z0-9 .()-' <<<"$v" | cut -c1-40)"
+    cat <<EOF
+search --no-floppy --fs-uuid --set=other${n} ${uuid}
+if [ -s (\$other${n})${path} ]; then
+submenu "  Other VetraOS: ${v} on ${dev##*/}" {
+    search --no-floppy --fs-uuid --set=other_root ${uuid}
+    source (\$other_root)${path}
+}
+fi
+EOF
+  done < <(find_systems "$1")
+}
+
+kernel_hooks() { # root folder, one more command
+  local mnt="$1" hook
+  mkdir -p "$mnt/etc/kernel/postinst.d" "$mnt/etc/kernel/postrm.d"
+  for hook in "$mnt/etc/kernel/postinst.d/zz-vetra-boot-menu" "$mnt/etc/kernel/postrm.d/zz-vetra-boot-menu"; do
+    printf '#!/bin/sh\n# Lists the installed kernels in the boot menu\n/usr/local/bin/vetra-boot-setup menu || true\n%s\n' "${2:-}" > "$hook"
+    chmod 0755 "$hook"
+  done
+  # The hooks of earlier versions copied every kernel to the EFI partition
+  rm -f "$mnt"/etc/kernel/post{inst,rm}.d/zz-vetra-efi-sync "$mnt/etc/initramfs/post-update.d/zz-vetra-efi-sync"
+}
+
+copy_menu() { # root folder: puts the finished boot program on the EFI partition, in one step
+  local from="$1/boot/grub/vetra-grubx64.efi" to="$1/boot/efi/$OURS"
+  cp "$from" "$to/grubx64.new" 2>/dev/null && sync -f "$to" && cmp -s "$from" "$to/grubx64.new" \
+    && mv -f "$to/grubx64.new" "$to/grubx64.efi" && sync -f "$to" || { rm -f "$to/grubx64.new"; return 1; }
+}
+
+install_boot() { # root folder, root partition, EFI partition (empty: Legacy BIOS)
+  local mnt="$1" root="$2" efi="$3" fs uuid efi_uuid mode=bios disk b old ok=0 dir="" m have="" others kept
+  fs="$(blkid -s TYPE -o value "$root")"
+  uuid="$(blkid -s UUID -o value "$root")"
+  [ -n "$fs" ] && [ -n "$uuid" ] || die "$root cannot be read."
+  [ -z "$efi" ] || mode=uefi
+  printf 'ROOT_UUID=%s\nFS=%s\nMODE=%s\nHW_FLAGS="%s"\n' "$uuid" "$fs" "$mode" "$(hardware_flags)" > "$mnt$CONF"
+  write_menu "$mnt"
+
+  if [ "$mode" = bios ]; then
+    disk="/dev/$(lsblk -dnro PKNAME "$root" | head -n1)"
+    grep -q "GRUB_DISABLE_OS_PROBER=false" "$mnt/etc/default/grub" 2>/dev/null || echo "GRUB_DISABLE_OS_PROBER=false" >> "$mnt/etc/default/grub"
+    # The menu first: without one, the new start program would start neither system
+    chroot "$mnt" update-grub
+    grep -q vmlinuz "$mnt/boot/grub/grub.cfg" 2>/dev/null || die "The boot menu could not be written. The start-up of this computer was not changed."
+    kernel_hooks "$mnt" 'update-grub || true'
+    chroot "$mnt" grub-install --target=i386-pc --recheck "$disk"
+    return 0
+  fi
+
+  efi_uuid="$(blkid -s UUID -o value "$efi")"
+  [ "$fs" = btrfs ] && dir=/@
+  mkdir -p "$mnt/boot/efi/$OURS"
+  [ ! -f "$mnt/usr/share/kodaos/assets/boot-splash.png" ] || cp "$mnt/usr/share/kodaos/assets/boot-splash.png" "$mnt/boot/efi/$OURS/boot-splash.png"
+  others="$(other_systems "$root")"
+  cat > "$mnt/boot/grub/vetra-efi.cfg" <<EOF
+# Built into $OURS/grubx64.efi. The VetraOS entries come from vetra.cfg on the VetraOS partition;
+# Windows stays in the menu even when that partition cannot be read.
+insmod all_video
+insmod gfxterm
+insmod gfxterm_background
+insmod png
+# Without a font every line and arrow of the menu is a box
+loadfont \${prefix}/fonts/unicode.pf2
+set timeout=5
+set default=0
+set gfxmode=auto
+set gfxpayload=keep
+terminal_output gfxterm
+
+search --no-floppy --fs-uuid --set=efi_root ${efi_uuid}
+if [ -f (\$efi_root)/$OURS/boot-splash.png ]; then
+    background_image (\$efi_root)/$OURS/boot-splash.png
+fi
+set color_normal=light-gray/black
+set color_highlight=black/light-cyan
+set menu_color_normal=light-gray/black
+set menu_color_highlight=black/light-cyan
+
+search --no-floppy --fs-uuid --set=vetra_root ${uuid}
+if [ -s (\$vetra_root)${dir}/boot/grub/vetra.cfg ]; then
+    source (\$vetra_root)${dir}/boot/grub/vetra.cfg
+fi
+${others}
+
+if search --no-floppy --file --set=win_root /EFI/Microsoft/Boot/bootmgfw.efi; then
+menuentry "  Windows 11" {
+    search --no-floppy --file --set=root /EFI/Microsoft/Boot/bootmgfw.efi
+    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+}
+fi
+
+menuentry "  UEFI Firmware Settings (BIOS)" {
+    fwsetup
+}
+EOF
+  # One name that this GRUB version does not know would stop the whole build
+  for m in $MODULES; do [ -e "$mnt/usr/lib/grub/x86_64-efi/$m.mod" ] && have="$have $m" || echo "NOTE: This GRUB has no module $m."; done
+  # Built on the VetraOS partition first: a full EFI partition must not leave half a file there
+  chroot "$mnt" grub-mkstandalone --format=x86_64-efi --output=/boot/grub/vetra-grubx64.efi \
+    --locales="" --themes="" --fonts="unicode" --install-modules="${have# }" --modules="part_gpt part_msdos" \
+    "boot/grub/grub.cfg=/boot/grub/vetra-efi.cfg" || rm -f "$mnt/boot/grub/vetra-grubx64.efi"
+  [ -s "$mnt/boot/grub/vetra-grubx64.efi" ] || die "The boot program could not be built. What starts the computer now was not changed."
+  # Kernels that earlier versions kept here. They go last, so that a failure leaves the old menu
+  # with everything it needs; only when there is no room for the new one they go before.
+  kept=("$mnt/boot/efi/$OURS"/{vmlinuz,initrd.img,vmlinuz.new,initrd.new,grub.cfg})
+  copy_menu "$mnt" || { rm -f "${kept[@]}"; copy_menu "$mnt"; } || die "The boot menu could not be written to the EFI partition $efi."
+  kernel_hooks "$mnt"
+  rm -f "${kept[@]}"
+  rm -f "$mnt/boot/grub/vetra-grubx64.efi"
+
+  # A new entry at the top of the start order, then the old ones of VetraOS away
+  if command -v efibootmgr >/dev/null 2>&1; then
+    old="$(our_boot_entries "$efi")"
+    if efibootmgr -c -d "/dev/$(lsblk -dnro PKNAME "$efi" | head -n1)" -p "$(cat "/sys/class/block/$(basename "$efi")/partition")" \
+      -L VetraOS -l "$LOADER" >/dev/null; then
+      ok=1
+      for b in $old; do efibootmgr -q -b "$b" -B 2>/dev/null || true; done
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    echo ""
+    echo "WARNING: This computer refused the new boot entry."
+    echo "In the firmware (BIOS) settings, add a boot option for $LOADER on $efi."
+  fi
+}
+
+confirm() {
+  [ "$YES" -eq 0 ] || return 0
+  local a
+  read -r -p "$1 Type YES to go on: " a
+  [ "$a" = YES ] || { echo "Cancelled. Nothing was changed."; exit 0; }
+}
+
+# Every installed VetraOS except the running one and the one on $1, one line each, with tabs:
+# partition, version, UUID, filesystem, UUID of its EFI partition, "yes" if it has a menu of its own
+find_systems() {
+  local dev fs t v uuid efi menu running
+  running="$(findmnt -no SOURCE / | sed 's/\[.*//')"
+  t="$(mktemp -d)"
+  while read -r dev fs; do
+    case "$fs" in btrfs|ext4) ;; *) continue ;; esac
+    [ "$dev" != "$running" ] && [ "$dev" != "${1:-}" ] || continue
+    # The second try is for a partition that the file manager has open for writing
+    if [ "$fs" = btrfs ]; then mount -o ro,subvol=@ "$dev" "$t" 2>/dev/null || mount -o subvol=@ "$dev" "$t" 2>/dev/null || continue
+    else mount -o ro,noload "$dev" "$t" 2>/dev/null || mount "$dev" "$t" 2>/dev/null || continue; fi
+    v="" menu=no
+    # The first versions had no version file
+    [ ! -x "$t/usr/local/bin/vibe-session" ] || v="$(head -n1 "$t/etc/vetraos-version" 2>/dev/null || echo "(old version)")"
+    [ ! -s "$t/boot/grub/vetra.cfg" ] || menu=yes
+    efi="$(awk '$1 !~ /^#/ && $2 == "/boot/efi" {sub(/^UUID=/, "", $1); print $1}' "$t/etc/fstab" 2>/dev/null | head -n1)" || efi=""
+    umount "$t"
+    uuid="$(blkid -s UUID -o value "$dev")"
+    [ -z "$v" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$dev" "$v" "$uuid" "$fs" "${efi:--}" "$menu"
+  done < <(lsblk -pnro NAME,FSTYPE | sort -u)
+  rmdir "$t"
+}
+
+# The EFI partition for a repair: the one that was asked for, the one in the system's own list, or
+# the only one there is. Windows makes a new one when it is installed again.
+choose_efi() { # what /etc/fstab says
+  local found live="" p
+  if [ -n "$EFI" ]; then echo "$EFI"; return; fi
+  if [ -n "$1" ] && found="$(findfs "$1" 2>/dev/null)"; then echo "$found"; return; fi
+  # The USB stick itself has one as well
+  live="$(findmnt -no SOURCE /run/live/medium 2>/dev/null || true)"
+  [ -z "$live" ] || live="$(lsblk -dnro PKNAME "$live" | head -n1)"
+  found=""
+  for p in $(efi_partitions); do
+    [ -z "$live" ] || [ "$(lsblk -dnro PKNAME "$p" | head -n1)" != "$live" ] || continue
+    [ "$(blkid -s TYPE -o value "$p")" != vfat ] || found="$found $p"
+  done
+  # shellcheck disable=SC2086
+  set -- $found
+  case $# in
+    1) echo "NOTE: The EFI partition of this system is gone. The one on $1 is used from now on." >&2; echo "$1" ;;
+    0) echo "ERROR: This computer has no EFI partition." >&2; return 1 ;;
+    *) echo "ERROR: The EFI partition of this system is gone, and there are several others: $*" >&2
+       echo "Say which one: vetra-boot-setup repair --root $ROOT --efi <partition>" >&2; return 1 ;;
+  esac
+}
+
+# The system starts without this partition, so a missing one must not stop it
+write_efi_line() { # fstab, UUID of the EFI partition
+  awk '$1 ~ /^#/ || $2 != "/boot/efi"' "$1" > "$1.new"
+  printf 'UUID=%s   /boot/efi   vfat   umask=0077,nofail   0  1\n' "$2" >> "$1.new"
+  mv -f "$1.new" "$1"
+}
+
+repair() {
+  local systems mnt=/mnt/vetraos-repair fs efi="" running used
+  # In an installed system, that system is meant. The live system does not run from a partition of its own.
+  running="$(findmnt -no SOURCE / | sed 's/\[.*//')"
+  [ -b "$running" ] || running=""
+  [ -n "$ROOT" ] || ROOT="$running"
+  if [ -z "$ROOT" ]; then
+    systems="$(find_systems)"
+    [ -n "$systems" ] || die "No installed VetraOS was found. Start this from the VetraOS USB stick."
+    if [ "$(wc -l <<<"$systems")" -gt 1 ]; then
+      echo "More than one VetraOS was found:"; echo "$systems"
+      die "Say which one: vetra-boot-setup repair --root <partition>"
+    fi
+    ROOT="$(cut -f1 <<<"$systems")"
+    echo "Found VetraOS $(cut -f2 <<<"$systems") on $ROOT."
+  fi
+  [ -b "$ROOT" ] || die "$ROOT does not exist."
+  if [ "$ROOT" = "$running" ]; then
+    case "$(findmnt -no FSROOT /)" in
+      /|/@) ;;
+      *) die "A saved state is running. Restart, choose VetraOS in the menu, and repair then." ;;
+    esac
+  elif findmnt -S "$ROOT" >/dev/null 2>&1; then
+    die "$ROOT is in use."
+  fi
+  fs="$(blkid -s TYPE -o value "$ROOT")"
+  mkdir -p "$mnt"
+  trap "umount -R '$mnt' 2>/dev/null || true" EXIT
+  case "$fs" in
+    btrfs) mount -o subvol=@ "$ROOT" "$mnt" && mount -o subvol=@snapshots "$ROOT" "$mnt/.snapshots" ;;
+    ext4) mount "$ROOT" "$mnt" ;;
+    *) die "$ROOT does not hold VetraOS." ;;
+  esac
+  [ -x "$mnt/usr/local/bin/vibe-session" ] || die "$ROOT does not hold VetraOS."
+  if [ -d /sys/firmware/efi ]; then
+    efi="$(choose_efi "$(awk '$1 !~ /^#/ && $2 == "/boot/efi" {print $1}' "$mnt/etc/fstab" | head -n1)")" || exit 1
+    [ "$(blkid -s TYPE -o value "$efi")" = vfat ] || die "$efi is not an EFI partition."
+    # The running system has its own EFI partition open, which is as it should be
+    used="$(findmnt -no TARGET -S "$efi" 2>/dev/null || true)"
+    [ "$ROOT" != "$running" ] || used="$(grep -vx /boot/efi <<<"$used" || true)"
+    [ -z "$used" ] || die "$efi is in use. Close the file manager first."
+  fi
+  echo "The boot menu will be written again${efi:+ to $efi}. Your files and Windows stay as they are."
+  confirm "Repair the start-up of VetraOS on $ROOT?"
+  if [ -n "$efi" ]; then
+    mkdir -p "$mnt/boot/efi"; mount "$efi" "$mnt/boot/efi"
+    write_efi_line "$mnt/etc/fstab" "$(blkid -s UUID -o value "$efi")"
+  fi
+  mount --bind /dev "$mnt/dev"; mount --bind /run "$mnt/run"
+  # Otherwise services that start meanwhile mount something in here as well, and it could not be closed
+  mount --make-private "$mnt/run"
+  mount -t proc proc "$mnt/proc"; mount -t sysfs sys "$mnt/sys"
+  mount -t efivarfs efivarfs "$mnt/sys/firmware/efi/efivars" 2>/dev/null || true
+  # An older system does not have this program yet, but its kernel hooks will call it
+  [ "$(readlink -f "$0")" -ef "$mnt/usr/local/bin/vetra-boot-setup" ] || install -m 0755 "$(readlink -f "$0")" "$mnt/usr/local/bin/vetra-boot-setup"
+  chroot "$mnt" update-initramfs -u -k all
+  install_boot "$mnt" "$ROOT" "$efi"
+  echo ""; echo "Done. $([ "$ROOT" = "$running" ] || echo "Take out the USB stick. ")Restart to see the menu."
+}
+
+remove() {
+  local t efi b win="" ours="" systems
+  [ -d /sys/firmware/efi ] || die "This computer starts in Legacy BIOS mode. There, Windows' own repair disk puts its start-up back (bootrec /fixmbr)."
+  t="$(mktemp -d)"
+  trap "umount '$t' 2>/dev/null || true; rmdir '$t' 2>/dev/null || true" EXIT
+  for efi in $(efi_partitions); do
+    mount -o ro "$efi" "$t" >/dev/null 2>&1 || mount "$efi" "$t" || continue
+    [ ! -s "$t/EFI/Microsoft/Boot/bootmgfw.efi" ] || win="$efi"
+    [ ! -f "$t/$OURS/grubx64.efi" ] || ours="$ours $efi"
+    umount "$t"
+  done
+  # shellcheck disable=SC2086
+  set -- $ours
+  if [ -n "$EFI" ]; then
+    set -- "$EFI"
+  elif [ $# -gt 1 ]; then
+    echo "The VetraOS boot menu is on more than one disk: $*"
+    die "Say which one goes: vetra-boot-setup remove --efi <partition>"
+  elif [ $# -eq 0 ]; then
+    # Entries can be left over although the files are gone
+    # shellcheck disable=SC2046
+    set -- $(efi_partitions)
+  fi
+  systems="$(find_systems | cut -f1,2)"
+  [ -z "$systems" ] || printf 'Installed VetraOS systems that this menu may start:\n%s\n\n' "$systems"
+  echo "This takes the VetraOS boot menu off the computer. The VetraOS partition and your files on it stay"
+  echo "until you delete the partition yourself in Windows: Disk Management, right-click on it, Delete Volume,"
+  echo "then right-click on the Windows partition, Extend Volume."
+  if [ -z "$win" ]; then
+    echo ""; echo "WARNING: No Windows was found. After this, the computer has nothing left to start."
+  fi
+  confirm "Remove the VetraOS boot menu?"
+  for efi in "$@"; do
+    mount "$efi" "$t" || { echo "WARNING: $efi could not be opened."; continue; }
+    # Exactly this one folder, and only when it is ours
+    [ ! -f "$t/$OURS/grubx64.efi" ] || rm -rf "${t:?}/EFI/VetraOS"
+    sync -f "$t"; umount "$t"
+    for b in $(our_boot_entries "$efi"); do efibootmgr -q -b "$b" -B || echo "WARNING: The entry $b could not be removed."; done
+  done
+  # Without an entry of its own, the firmware might not find Windows
+  if [ -n "$win" ] && ! efibootmgr -v 2>/dev/null | grep -qiF 'bootmgfw.efi'; then
+    efibootmgr -q -c -d "/dev/$(lsblk -dnro PKNAME "$win" | head -n1)" -p "$(cat "/sys/class/block/$(basename "$win")/partition")" \
+      -L "Windows Boot Manager" -l '\EFI\Microsoft\Boot\bootmgfw.efi' || echo "WARNING: Choose Windows in the firmware (BIOS) start menu."
+  fi
+  echo ""; echo "Done. $( [ -n "$win" ] && echo "The computer now starts Windows." || echo "Install another system before you need this computer again.")"
+}
+
+CMD="${1:-}"; [ $# -eq 0 ] || shift
+MNT="" ROOT="" EFI="" SNAPSHOTS="" YES=0
+ALL=("$CMD" "$@")
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mnt) MNT="${2:?}"; shift 2 ;;
+    --root) ROOT="${2:?}"; shift 2 ;;
+    --efi) EFI="${2:?}"; shift 2 ;;
+    --snapshots) SNAPSHOTS="${2:?}"; shift 2 ;;
+    --yes) YES=1; shift ;;
+    *) die "Unknown option: $1" ;;
+  esac
+done
+case "$CMD" in
+  menu) need_root "${ALL[@]}"; write_menu "$MNT" ;;
+  install) need_root "${ALL[@]}"; mountpoint -q "$MNT" && [ -b "$ROOT" ] || die "Use --mnt and --root."; install_boot "$MNT" "$ROOT" "$EFI" ;;
+  repair) need_root "${ALL[@]}"; repair ;;
+  remove) need_root "${ALL[@]}"; remove ;;
+  systems) need_root "${ALL[@]}"; find_systems "$ROOT" ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

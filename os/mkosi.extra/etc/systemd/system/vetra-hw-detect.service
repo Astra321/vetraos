@@ -8,7 +8,8 @@ ConditionPathExists=!/var/lib/vetra-hw-detected
 Type=oneshot
 ExecStart=/usr/local/bin/vetra-hw-detect
 RemainAfterExit=yes
-TimeoutStartSec=300
+# Downloading and compiling the NVIDIA driver takes long; killing apt half-way breaks the package system
+TimeoutStartSec=3600
 
 [Install]
 WantedBy=multi-user.target

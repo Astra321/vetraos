@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
-# KodaOS live Wayland wallpaper switcher (Obsidian Flow / Aurora Prism)
+# VetraOS live Wayland wallpaper switcher (Obsidian Flow / Aurora Prism)
+#   koda-wallpaper obsidian|aurora|/path/to/image   Set and remember a wallpaper
+#   koda-wallpaper --restore                        Show the remembered one (at login)
 set -euo pipefail
 
 THEME="${1:-obsidian}"
 ASSETS="/usr/share/kodaos/assets"
+CHOICE_FILE="$HOME/.vibeos/wallpaper"
+REMEMBER=1
+
+if [ "$THEME" = "--restore" ]; then
+  THEME="$(cat "$CHOICE_FILE" 2>/dev/null || true)"
+  case "$THEME" in
+    aurora|obsidian) ;;
+    *) [ -f "$THEME" ] || THEME="obsidian" ;;
+  esac
+  REMEMBER=0
+fi
 
 case "$THEME" in
   aurora)   IMG="${ASSETS}/wallpaper-aurora.png" ;;
@@ -12,11 +25,19 @@ case "$THEME" in
 esac
 
 if [ ! -f "$IMG" ]; then
-  echo "[koda-wallpaper] Wallpaper not found: $IMG"
-  exit 0
+  echo "[koda-wallpaper] Wallpaper not found: $IMG" >&2
+  exit 1
 fi
 
-pkill -x swaybg 2>/dev/null || true
+if [ "$REMEMBER" -eq 1 ]; then
+  mkdir -p "$(dirname "$CHOICE_FILE")"
+  case "$THEME" in
+    aurora|obsidian) echo "$THEME" ;;
+    *) readlink -f "$IMG" ;;
+  esac >"$CHOICE_FILE"
+fi
+
+pkill -u "$(id -u)" -x swaybg 2>/dev/null || true
 if command -v swaybg >/dev/null 2>&1; then
   swaybg -i "$IMG" -m fill >/dev/null 2>&1 &
 fi

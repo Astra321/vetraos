@@ -22,7 +22,7 @@ Below are clean, zero-fluff launch posts tailored to each community's culture, p
   >
   > A few technical details:
   > - **Native Rust desktop (Iced 0.13 + Wayland):** The floating dock (`koda-bar`), Spotlight/Control Center/Settings (`koda-panel`), file explorer (`vetra-files`, plus `yazi`), dual-boot installer (`vetra-install-gui`), AI Studio (`vetra-ai-studio`), and 60 FPS voice HUD (`vetra-jarvis-hud`) are compiled Rust binaries using `wlr-layer-shell` and `zwlr_foreign_toplevel_manager_v1`.
-  > - **Hardened multi-model AI harness:** Connects local Ollama (auto-tuned per GPU via `vetra-hw-detect`—for example, switching to `OLLAMA_VULKAN=1` on NVIDIA drivers <570 to avoid CUDA 12.8 mismatches) alongside Anthropic, Gemini, OpenAI, OpenRouter, and CLI tools. Includes backoff retry + provider failover, declarative JSON plugin tools (`~/.vibeos/harness-plugins/`), loop circuit-breakers, automatic context compaction, `.vetra-staging/` diff approval, and JSONL audit logs.
+  > - **Hardened multi-model AI harness:** Connects local Ollama (auto-tuned per GPU via `vetra-hw-detect`—for example, switching to `OLLAMA_VULKAN=1` on NVIDIA drivers <570 to avoid CUDA 12.8 mismatches) alongside Anthropic, Gemini, OpenAI, OpenRouter, and CLI tools. Includes backoff retry + provider failover, declarative JSON plugin tools (`~/.vibeos/harness-plugins/`), loop circuit-breakers, automatic context compaction, diff approval before files change, and JSONL audit logs.
   > - **Voice + Obsidian memory vault:** `Win+J` opens a mic-reactive HUD using PipeWire `pw-record` + local `faster-whisper` (CPU `int8`) + streaming EdgeTTS. All long-term memories are stored as plain Obsidian Markdown notes with `[[wikilinks]]` in `~/VetraMemory/`.
   > - **1-click OTA updates:** `Settings -> Software Update` takes a Btrfs snapshot first, downloads prebuilt release binaries (`vetraos-bins-amd64.tar.gz`), swaps them atomically, and hot-reloads the shell.
   >
@@ -43,7 +43,7 @@ Below are clean, zero-fluff launch posts tailored to each community's culture, p
   > Highlights for Rust folks:
   > - `koda-bar` / `koda-panel`: `iced_layershell` + `zwlr_foreign_toplevel_manager_v1` window tracking with zero busy-polling (`blocking_dispatch` in a background thread).
   > - `vetra-files`: Native Iced file explorer with live text/code preview, breadcrumbs, and 1-click handoff to `yazi`, VS Code, or Wine 12.
-  > - `vetra-jarvis-hud`: Iced `Canvas` 60 FPS Arc-Reactor orb reacting to live PipeWire mic RMS amplitude via `/tmp/vetra-jarvis-state.json`.
+  > - `vetra-jarvis-hud`: Iced `Canvas` 60 FPS Arc-Reactor orb reacting to live PipeWire mic RMS amplitude.
   > - `vibe-core`: Provider failover, JSON tool plugins, context compaction, loop circuit-breakers, Obsidian Markdown memory vault (`~/VetraMemory`), and a Btrfs-backed OTA updater.
   >
   > Release builds use `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, and publish `vetraos-bins-amd64.tar.gz` via GitHub Actions. Happy to answer questions or take PRs!

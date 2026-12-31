@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Repair VetraOS Start-up
+Comment=Writes the VetraOS boot menu again, for example to change over to the new menu. If VetraOS no longer starts, open this from the USB stick
+Exec=alacritty -e bash -c "/usr/local/bin/vetra-boot-setup repair; echo; read -r -p 'Press Enter to close...'"
+Icon=/usr/share/kodaos/icons/koda.png
+Terminal=false
+Type=Application
+Categories=System;

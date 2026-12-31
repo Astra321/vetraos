@@ -6,14 +6,25 @@ use std::time::Instant;
 use vibe_core::telemetry::TelemetryMonitor;
 use vibe_core::vibe_home;
 
-/// Minimal Rust Wayland session supervisor for KodaOS 1.0.
+/// Minimal Rust Wayland session supervisor for VetraOS.
 /// Ensures XDG_RUNTIME_DIR + GPU/Wayland env are set, then starts `labwc -s /usr/local/bin/koda-desktop-start`
 /// (or `cosmic-comp`) so `WAYLAND_DISPLAY` and XWayland `DISPLAY` are exported to `vibe-shell` and all apps.
 fn main() -> Result<()> {
     vibe_core::diagnostics::install_panic_hook("vibe-session");
+    // Also called by `vetra-update`
+    if std::env::args().nth(1).as_deref() == Some("--sync-settings") {
+        for line in vibe_core::labwc::sync_settings() {
+            println!("[vetra-session] Settings: {line}");
+        }
+        return Ok(());
+    }
     let started = Instant::now();
-    println!("[vetra-session] Starting VetraOS 2.0 (Obsidian) Rust Wayland session...");
+    println!("[vetra-session] Starting the VetraOS Wayland session...");
 
+    // Settings that an update brought. In a process of its own: a crash there must not stop the login.
+    if let Ok(me) = std::env::current_exe() {
+        let _ = Command::new(me).arg("--sync-settings").status();
+    }
     load_vibe_env();
 
     // Ensure XDG_RUNTIME_DIR always exists and is non-empty
@@ -33,7 +44,8 @@ fn main() -> Result<()> {
         let runtime_dir = if Path::new(&run_user).is_dir() {
             run_user
         } else {
-            let fallback = format!("/tmp/vetra-runtime-{uid}");
+            // In the home folder: anyone could prepare a folder of this name in /tmp
+            let fallback = vibe_core::vibe_home().join("run").display().to_string();
             let _ = fs::create_dir_all(&fallback);
             #[cfg(unix)]
             {

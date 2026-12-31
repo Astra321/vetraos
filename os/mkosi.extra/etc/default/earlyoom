@@ -1,2 +1,2 @@
-# VetraOS 2.6 EarlyOOM protection (protects compositor, shell, audio & Ollama — no literal single quotes!)
+# VetraOS EarlyOOM protection (protects compositor, shell, audio & Ollama — no literal single quotes!)
 EARLYOOM_ARGS="-r 3600 -m 3 -s 3 --avoid ^(init|systemd|dbus-daemon|seatd|labwc|Xwayland|koda-bar|koda-panel|vetra-ai-studio|vetra-jarvis-hu|ollama|pipewire|pipewire-pulse|wireplumber)$"

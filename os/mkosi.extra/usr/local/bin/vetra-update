@@ -1,19 +1,33 @@
 #!/usr/bin/env bash
-# VetraOS 2.2 (Obsidian) — Official Over-The-Air (OTA) Software Updater
+# VetraOS — Official Over-The-Air (OTA) Software Updater
 # Modes:
-#   vetra-update --check [--notify]   Check GitHub + APT + Flatpak and update /tmp/vetra-update-status.json
+#   vetra-update --check [--notify]   Check GitHub + APT + Flatpak and update the status for the panel
 #   vetra-update --apply [flags]      Run full 7-step automatic OS, Rust shell, Jarvis, APT & Flatpak update
 #   vetra-update                      Interactive terminal update
+#   vetra-update --rollback           Put back the OS programs that the last update replaced
 set -uo pipefail
 
 REPO_SLUG="Astra321/vetraos"
 REPO_URL="https://github.com/${REPO_SLUG}.git"
 VIBE_HOME="$HOME/.vibeos"
 OTA_REPO="$VIBE_HOME/ota-repo"
-STATUS_FILE="/tmp/vetra-update-status.json"
-PROGRESS_FILE="/tmp/vetra-update-progress.json"
-LOG_FILE="/tmp/vetra-update.log"
-LOCK_FILE="/tmp/vetra-update.lock"
+# Private to this session; the shared /tmp is not
+RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -d "$RT" ] || { RT="$HOME/.vibeos/run"; mkdir -p "$RT" && chmod 700 "$RT"; }
+STATUS_FILE="$RT/vetra-update-status.json"
+PROGRESS_FILE="$RT/vetra-update-progress.json"
+LOG_FILE="$RT/vetra-update.log"
+LOCK_FILE="$RT/vetra-update.lock"
+# Keys that may sign a stable version. Without this file only the checksum is tested.
+SIGNERS="/usr/share/vibeos/update-signers"
+# Copies of everything the last update replaced, laid out like the real file system
+PREVIOUS_DIR="/var/lib/vetraos/previous"
+# Exists from the first changed file until the update is complete
+UNFINISHED="/var/lib/vetraos/update-unfinished"
+OS_BINS=(koda-bar koda-panel vetra-ai-studio vetra-jarvis-hud vetra-files vetra-install-gui vibe-shell vibe-session vibe-skills vibe-exe koda-rewind vibe-stack vibe-box vibe-wizard)
+WORK_DIR=""
+FINISHED=0
+WARNINGS=0
 
 mkdir -p "$VIBE_HOME"
 
@@ -27,10 +41,12 @@ for arg in "$@"; do
   case "$arg" in
     --check) MODE="check" ;;
     --apply) MODE="apply" ;;
+    --rollback) MODE="rollback" ;;
     --notify) DO_NOTIFY=1 ;;
     --no-snapshot) DO_SNAPSHOT=0 ;;
     --no-apt) DO_APT=0 ;;
     --no-flatpak) DO_FLATPAK=0 ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
 
@@ -56,20 +72,181 @@ os.replace(tmp, p)
 PY
 }
 
+# The one in /etc goes back together with the system; the one in the home folder does not
 current_commit() {
-  if [ -f "$VIBE_HOME/installed-commit" ]; then
-    head -c 7 "$VIBE_HOME/installed-commit" | tr -d '[:space:]'
+  local f
+  for f in "${COMMIT_FILE:-/etc/vetraos-commit}" "$VIBE_HOME/installed-commit"; do
+    [ -s "$f" ] || continue
+    head -c 7 "$f" | tr -d '[:space:]'
     return
-  fi
-  if [ -f /etc/vetraos-commit ]; then
-    head -c 7 /etc/vetraos-commit | tr -d '[:space:]'
-    return
-  fi
-  if [ -d "$HOME/Projects/VetraOS/.git" ]; then
-    git -C "$HOME/Projects/VetraOS" rev-parse --short=7 HEAD 2>/dev/null || echo "base-iso"
-    return
-  fi
+  done
   echo "base-iso"
+}
+
+current_version() {
+  if [ -s /etc/vetraos-version ]; then
+    head -n 1 /etc/vetraos-version
+  else
+    (. /etc/os-release 2>/dev/null && echo "${VERSION:-unknown}") || echo "unknown"
+  fi
+}
+
+warn() {
+  WARNINGS=$((WARNINGS + 1))
+  echo "  [warn] $*"
+}
+
+# Replaces one system file in a single step and keeps the old one for --rollback.
+# The running copy of this script is safe: its old file stays on disk until it exits.
+install_file() {
+  local mode="$1" src="$2" dest="$3"
+  if [ -f "$dest" ]; then
+    cmp -s "$src" "$dest" && return 0
+    # A file that comes twice in one update: what was there before the update stays saved
+    if ! sudo test -e "$PREVIOUS_DIR$dest" && ! sudo grep -qxF -- "$dest" "$PREVIOUS_DIR/added-files" 2>/dev/null; then
+      sudo mkdir -p "$PREVIOUS_DIR$(dirname "$dest")" || return 1
+      sudo cp -a --remove-destination "$dest" "$PREVIOUS_DIR$dest" || return 1
+    fi
+  else
+    sudo mkdir -p "$(dirname "$dest")" "$PREVIOUS_DIR" || return 1
+    echo "$dest" | sudo tee -a "$PREVIOUS_DIR/added-files" >/dev/null || return 1
+  fi
+  sudo install -m "$mode" "$src" "$dest.new" && sudo mv -f "$dest.new" "$dest"
+}
+
+# After an interrupted update the files from before it are still the ones to go back to
+begin_install() {
+  if sudo test -e "$UNFINISHED" && sudo test -d "$PREVIOUS_DIR"; then
+    echo "  The last update was interrupted. This one completes it."
+    return 0
+  fi
+  sudo rm -rf "$PREVIOUS_DIR"
+  sudo mkdir -p "$PREVIOUS_DIR" && sudo touch "$UNFINISHED" || return 1
+  if [ -f "$VIBE_HOME/installed-commit" ]; then
+    cp "$VIBE_HOME/installed-commit" "$VIBE_HOME/previous-commit"
+  else
+    rm -f "$VIBE_HOME/previous-commit"
+  fi
+}
+
+# Same for every file below a folder. Extra arguments go to `find`.
+install_tree() {
+  local src_dir="$1" dest_dir="$2" mode="$3" f
+  shift 3
+  [ -d "$src_dir" ] || return 0
+  while IFS= read -r -d '' f; do
+    install_file "$mode" "$f" "$dest_dir/${f#"$src_dir"/}" || return 1
+  done < <(find "$src_dir" -type f "$@" -print0)
+}
+
+restart_dock() {
+  pgrep -u "$USER" -x koda-bar >/dev/null 2>&1 || return 0
+  pkill -u "$USER" -x koda-bar 2>/dev/null || true
+  # The desktop session starts it again; do so here only if it did not
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.3
+    pgrep -u "$USER" -x koda-bar >/dev/null 2>&1 && return 0
+  done
+  nohup /usr/local/bin/koda-bar </dev/null >"$RT/koda-bar.log" 2>&1 9>&- &
+  disown 2>/dev/null || true
+}
+
+rollback() {
+  if ! sudo test -d "$PREVIOUS_DIR"; then
+    echo "There is no earlier version to go back to."
+    return 1
+  fi
+  echo "Putting back the OS programs from before the last update..."
+  local f failed=0
+  while IFS= read -r -d '' f; do
+    sudo install -D -m "$(sudo stat -c %a "$PREVIOUS_DIR/$f")" "$PREVIOUS_DIR/$f" "/$f.new" \
+      && sudo mv -f "/$f.new" "/$f" || { echo "  Could not restore /$f"; failed=1; }
+  done < <(cd / && sudo find "$PREVIOUS_DIR" -type f ! -name added-files -printf '%P\0')
+  while IFS= read -r f; do
+    case "$f" in /usr/*|/etc/*) sudo rm -f -- "$f" ;; esac
+  done < <(sudo cat "$PREVIOUS_DIR/added-files" 2>/dev/null)
+  if [ "$failed" -ne 0 ]; then
+    echo "Some files could not be restored. The saved copies are in $PREVIOUS_DIR."
+    return 1
+  fi
+  if [ -f "$VIBE_HOME/previous-commit" ]; then
+    cp "$VIBE_HOME/previous-commit" "$VIBE_HOME/installed-commit"
+  else
+    rm -f "$VIBE_HOME/installed-commit"
+  fi
+  sudo rm -rf "$PREVIOUS_DIR" "$UNFINISHED"
+  sudo systemctl daemon-reload 2>/dev/null || true
+  restart_dock
+  echo "Done. Debian and Flatpak packages were not changed by this."
+}
+
+# stable: tagged versions (default). edge: every change on `main`.
+update_channel() {
+  python3 -c 'import json,sys; print("edge" if json.load(open(sys.argv[1])).get("channel") == "edge" else "stable")' \
+    "$VIBE_HOME/updater.json" 2>/dev/null || echo stable
+}
+
+# Prints what the channel offers, as JSON: sha, ref, date, commits, count and
+# state = new | current | older (older: what is installed is ahead of it), or only "error"
+update_target() {
+  python3 - "$REPO_SLUG" "$(update_channel)" "$(current_commit)" "$(current_version)" <<'PY'
+import json, sys, urllib.error, urllib.request
+
+repo, channel, installed, version = sys.argv[1:5]
+API = "https://api.github.com"
+
+def get(path):
+    req = urllib.request.Request(
+        f"{API}/repos/{repo}/{path}",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "VetraOS-Updater"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+def title(c):
+    first = (c["commit"].get("message") or "").splitlines()[:1]
+    return f"[{c['sha'][:7]}] {first[0].strip() if first else ''}"
+
+try:
+    ref = "main" if channel == "edge" else get("releases/latest")["tag_name"]
+    commit = get(f"commits/{ref}")
+    out = {
+        "sha": commit["sha"],
+        "ref": ref if channel == "edge" else f"refs/tags/{ref}",
+        "date": (commit["commit"]["committer"].get("date") or "")[:10],
+        "state": "new",
+        "commits": [title(commit)],
+        "count": 1,
+    }
+    if installed == "base-iso":
+        if channel == "stable" and version.split()[:1] == [ref.lstrip("v")]:
+            out["state"] = "current"
+    else:
+        try:
+            diff = get(f"compare/{installed}...{commit['sha']}")
+            out["state"] = {"identical": "current", "behind": "older"}.get(diff["status"], "new")
+            out["commits"] = [title(c) for c in reversed(diff["commits"])][:6] or out["commits"]
+            out["count"] = max(1, diff.get("ahead_by", 1))
+        except urllib.error.HTTPError as e:
+            if e.code != 404:  # 404: GitHub does not know the installed commit
+                raise
+except Exception as e:
+    out = {"error": f"GitHub could not be asked for updates: {e}"}
+print(json.dumps(out))
+PY
+}
+
+# $1: folder with SHA256SUMS and SHA256SUMS.sig, $2: full commit id.
+# The commit id is part of the signed file, and it covers every script and setting in the source.
+signature_ok() {
+  ssh-keygen -Y verify -f "$SIGNERS" -I vetraos -n vetraos-update -s "$1/SHA256SUMS.sig" \
+    <"$1/SHA256SUMS" >/dev/null 2>&1 && grep -qxF "# commit $2" "$1/SHA256SUMS"
+}
+
+# Is version $1 lower than version $2?
+is_lower_version() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
 }
 
 check_updates_json() {
@@ -84,11 +261,12 @@ check_updates_json() {
 
   local cur_sha
   cur_sha="$(current_commit)"
-  python3 - "$REPO_SLUG" "$cur_sha" "$STATUS_FILE" "$DO_NOTIFY" <<'PY'
-import json, subprocess, sys, urllib.request
+  python3 - "$cur_sha" "$STATUS_FILE" "$DO_NOTIFY" "$(current_version)" "$(update_target)" <<'PY'
+import json, os, subprocess, sys
 from datetime import datetime
 
-repo, cur_sha, out_path, notify = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+cur_sha, out_path, notify, version = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
+target = json.loads(sys.argv[5])
 now_str = datetime.now().strftime("%b %d · %H:%M")
 
 def count_apt():
@@ -108,7 +286,7 @@ def count_flatpak():
 status = {
     "checked": True,
     "checked_at": now_str,
-    "current_version": "2.5 Obsidian",
+    "current_version": version,
     "current_commit": cur_sha,
     "latest_commit": cur_sha,
     "latest_date": "",
@@ -120,34 +298,20 @@ status = {
     "error": None,
 }
 
-try:
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/commits?sha=main&per_page=8",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "VetraOS-Updater/2.2"},
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        commits = json.loads(resp.read().decode("utf-8", errors="ignore"))
-    if commits:
-        latest = commits[0]["sha"][:7]
-        status["latest_commit"] = latest
-        status["latest_date"] = (commits[0].get("commit", {}).get("committer", {}).get("date") or "")[:10]
-        unseen = []
-        for c in commits:
-            sha = c.get("sha", "")
-            if cur_sha and cur_sha != "base-iso" and sha.startswith(cur_sha):
-                break
-            msg = (c.get("commit", {}).get("message") or "").splitlines()[0].strip()
-            if msg:
-                unseen.append(f"[{sha[:7]}] {msg}")
-        if latest and latest != cur_sha:
-            status["os_update_available"] = True
-            status["commits_behind"] = max(1, len(unseen))
-            status["changelog"] = unseen[:6]
-except Exception as e:
-    status["error"] = str(e)
+if "error" in target:
+    status["error"] = target["error"]
+else:
+    status["latest_date"] = target["date"]
+    if target["state"] == "new":
+        status["latest_commit"] = target["sha"][:7]
+        status["os_update_available"] = True
+        status["commits_behind"] = target["count"]
+        status["changelog"] = target["commits"]
 
-with open(out_path, "w", encoding="utf-8") as f:
+tmp = f"{out_path}.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(status, f, indent=2)
+os.replace(tmp, out_path)
 
 print(json.dumps(status, indent=2))
 
@@ -172,41 +336,164 @@ fi
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   echo "A VetraOS update is already in progress. Check $LOG_FILE."
-  exit 0
+  exit 3
 fi
 
-run_full_update() {
-  echo "═══════════════════════════════════════════════════════════════"
-  echo "  VetraOS 2.2 (Obsidian) · Automatic Over-The-Air OS Updater"
-  echo "═══════════════════════════════════════════════════════════════"
+on_exit() {
+  local ec=$?
+  [ -n "$WORK_DIR" ] && rm -rf "$WORK_DIR"
+  # Killed or crashed half-way: do not leave Settings showing a running update for ever
+  if [ "$FINISHED" -eq 0 ] && [ "$MODE" != "rollback" ]; then
+    write_progress 0 7 100 "The update was interrupted. Check the log and run it again." 1 0
+  fi
+  exit "$ec"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
-  # 1/7: Safe Btrfs Time-Machine Pre-Update Snapshot
-  write_progress 1 1 10 "Creating Time-Machine safety snapshot..." 0 1
-  echo ""
-  echo "[1/7] Creating pre-update safety snapshot..."
-  if [ "$DO_SNAPSHOT" -eq 1 ] && command -v koda-rewind >/dev/null 2>&1 && [ -d "$HOME/Projects" ]; then
-    koda-rewind snap --dir "$HOME/Projects" --note "pre-update-$(date +%Y%m%d-%H%M)" || true
-  else
-    echo "  (snapshot skipped)"
+if [ "$MODE" = "rollback" ]; then
+  rollback
+  exit
+fi
+
+# Release whose notes name exactly this commit: prints the URLs of archive, checksum and signature
+find_release_for() {
+  curl -fsSL --max-time 15 "https://api.github.com/repos/${REPO_SLUG}/releases?per_page=20" 2>/dev/null \
+    | python3 -c '
+import json, sys
+sha = sys.argv[1]
+for rel in json.load(sys.stdin):
+    if rel.get("draft") or sha not in (rel.get("body") or ""):
+        continue
+    urls = {a.get("name"): a.get("browser_download_url") for a in rel.get("assets", [])}
+    if urls.get("vetraos-bins-amd64.tar.gz") and urls.get("SHA256SUMS"):
+        print(urls["vetraos-bins-amd64.tar.gz"], urls["SHA256SUMS"], urls.get("SHA256SUMS.sig") or "")
+        break
+' "$1" 2>/dev/null
+}
+
+# Leaves all OS programs for commit $1 in $WORK_DIR/bins, or fails without touching the system
+prepare_binaries() {
+  local sha="$1" tar_url="" sums_url="" sig_url="" b must_be_signed=0
+  # Development versions are not signed; whoever chooses them knows that from Settings
+  [ -s "$SIGNERS" ] && [ "$(update_channel)" = stable ] && must_be_signed=1
+  mkdir -p "$WORK_DIR/bins"
+  read -r tar_url sums_url sig_url < <(find_release_for "$sha") || true
+  if [ -n "$tar_url" ] && [ -n "$sums_url" ]; then
+    echo "  Downloading prebuilt programs for this version..."
+    if curl -fsSL --retry 2 "$tar_url" -o "$WORK_DIR/vetraos-bins-amd64.tar.gz" \
+      && curl -fsSL --retry 2 "$sums_url" -o "$WORK_DIR/SHA256SUMS" \
+      && { [ "$must_be_signed" -eq 0 ] || { curl -fsSL --retry 2 "$sig_url" -o "$WORK_DIR/SHA256SUMS.sig" && signature_ok "$WORK_DIR" "$sha"; }; } \
+      && (cd "$WORK_DIR" && grep -E '[ *]vetraos-bins-amd64\.tar\.gz$' SHA256SUMS | sha256sum -c --status -) \
+      && tar --no-same-owner -xzf "$WORK_DIR/vetraos-bins-amd64.tar.gz" -C "$WORK_DIR/bins"; then
+      echo "  ✓ Download complete, checksum correct"
+      [ "$must_be_signed" -eq 1 ] && echo "  ✓ Signed by the VetraOS project"
+    elif [ "$must_be_signed" -eq 1 ]; then
+      echo "  ERROR: This version is damaged or not signed by the VetraOS project."
+      return 1
+    else
+      warn "The prebuilt programs could not be downloaded or failed the checksum. Building them here instead."
+      rm -rf "$WORK_DIR/bins"
+      mkdir -p "$WORK_DIR/bins"
+    fi
   fi
 
+  if [ ! -f "$WORK_DIR/bins/koda-bar" ] && [ "$must_be_signed" -eq 1 ]; then
+    echo "  ERROR: There is no signed build of this version yet. Try again later."
+    return 1
+  fi
+  if [ ! -f "$WORK_DIR/bins/koda-bar" ]; then
+    # The rustup package brings a `cargo` that does nothing until a toolchain is chosen
+    if ! cargo --version >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
+      rustup default stable || return 1
+    fi
+    if ! cargo --version >/dev/null 2>&1; then
+      echo "  Installing the Rust toolchain (one time only)..."
+      curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$WORK_DIR/rustup.sh" \
+        && sh "$WORK_DIR/rustup.sh" -y --profile minimal || return 1
+      export PATH="$HOME/.cargo/bin:$PATH"
+    fi
+    sudo apt-get install -y --no-install-recommends \
+      pkg-config libxkbcommon-dev libwayland-dev libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev \
+      || warn "Some build libraries could not be installed."
+    echo "  Compiling the OS programs (this can take several minutes)..."
+    (cd "$OTA_REPO" && cargo build --release --locked --workspace) || return 1
+    for b in "${OS_BINS[@]}"; do
+      cp "$OTA_REPO/target/release/$b" "$WORK_DIR/bins/" || return 1
+    done
+  fi
+
+  for b in "${OS_BINS[@]}"; do
+    if [ "$(head -c 4 "$WORK_DIR/bins/$b" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
+      echo "  ERROR: $b is missing or damaged."
+      return 1
+    fi
+  done
+}
+
+# Steps 2 to 5. Leaves NEW_SHA empty when the installed version is already ahead.
+# The whole system, where the disk can do that. `vetra-snapshot restore` or the boot menu goes back.
+# Called right before the first change: a download that fails must not push out an older state.
+STATE_SAVED=0
+save_system_state() {
+  [ "$STATE_SAVED" -eq 0 ] || return 0
+  STATE_SAVED=1
+  save_state_if_possible
+  # A disk that runs full in the middle of a package update leaves a broken system
+  if [ "$(df -Pk / | awk 'NR==2 {print $4}')" -lt "${NEED_KB:-2097152}" ]; then
+    echo "ERROR: Less than 2 GB are free, too little for an update. Delete large files or saved states (Settings, Software Update) first."
+    return 1
+  fi
+}
+
+save_state_if_possible() {
+  command -v vetra-snapshot >/dev/null 2>&1 && vetra-snapshot supported || return 0
+  sudo /usr/local/bin/vetra-snapshot create "before an update" || warn "The state of the system could not be saved."
+}
+
+update_os_files() {
   # 2/7: Sync latest VetraOS source from GitHub into dedicated OTA mirror (~/.vibeos/ota-repo)
   write_progress 1 2 22 "Downloading latest VetraOS updates from GitHub..." 0 1
   echo ""
   echo "[2/7] Syncing latest VetraOS release from $REPO_URL..."
-  if [ -d "$OTA_REPO/.git" ]; then
-    git -C "$OTA_REPO" fetch --depth=20 origin main || return 1
-    git -C "$OTA_REPO" reset --hard origin/main || return 1
-  else
-    rm -rf "$OTA_REPO"
-    git clone --depth=20 "$REPO_URL" "$OTA_REPO" || return 1
-  fi
-  NEW_SHA="$(git -C "$OTA_REPO" rev-parse --short=7 HEAD || true)"
-  if [ -z "$NEW_SHA" ]; then
-    echo "ERROR: Could not resolve latest commit SHA from GitHub."
+  local target sha ref state
+  target="$(update_target)"
+  read -r sha ref state < <(python3 -c '
+import json, sys
+t = json.loads(sys.argv[1])
+print(t["sha"], t["ref"], t["state"]) if "error" not in t else sys.exit(t["error"])' "$target") || true
+  if [ -z "$state" ]; then
+    echo "ERROR: GitHub did not say which version is the newest. Check the internet connection."
     return 1
   fi
-  echo "  Latest commit: $NEW_SHA"
+  if [ "$state" = older ]; then
+    echo "  The installed VetraOS is already newer than the latest stable version. It stays as it is."
+    NEW_SHA=""
+    return 0
+  fi
+  if [ ! -d "$OTA_REPO/.git" ]; then
+    rm -rf "$OTA_REPO"
+    git init -q "$OTA_REPO" && git -C "$OTA_REPO" remote add origin "$REPO_URL" || return 1
+  fi
+  git -C "$OTA_REPO" remote set-url origin "$REPO_URL" || return 1
+  git -C "$OTA_REPO" fetch --depth=20 origin "$ref" || return 1
+  git -C "$OTA_REPO" reset --hard "$sha" || return 1
+  FULL_SHA="$(git -C "$OTA_REPO" rev-parse HEAD || true)"
+  NEW_SHA="${FULL_SHA:0:7}"
+  NEW_VERSION="$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' "$OTA_REPO/Cargo.toml" | head -n 1)"
+  if [ -z "$NEW_SHA" ] || [ -z "$NEW_VERSION" ]; then
+    echo "ERROR: Could not read the latest version from GitHub."
+    return 1
+  fi
+  echo "  Latest version: $NEW_VERSION ($NEW_SHA)"
+  # An old version with a genuine old signature must not come back this way
+  local installed
+  installed="$(current_version)"
+  if is_lower_version "$NEW_VERSION" "${installed%% *}"; then
+    echo "ERROR: Version $NEW_VERSION is older than the installed one. Nothing was changed."
+    return 1
+  fi
 
   # Also fast-forward ~/Projects/VetraOS ONLY if it exists and has a clean working tree
   if [ -d "$HOME/Projects/VetraOS/.git" ]; then
@@ -215,130 +502,74 @@ run_full_update() {
     fi
   fi
 
-  # 3/7: Install updated OS scripts atomically (NEVER overwrite running script in-place!)
-  write_progress 1 3 40 "Installing updated OS scripts, UI Vault, Jarvis & configs..." 0 1
+  # 3/7: Get the new programs first. If this fails, the system is still exactly as it was.
+  write_progress 1 3 35 "Getting the new OS programs..." 0 1
   echo ""
-  echo "[3/7] Installing updated OS scripts, Jarvis engine, UI Vault & desktop configs..."
-  if [ -d "$OTA_REPO/os/mkosi.extra/usr/local/bin" ]; then
-    for f in "$OTA_REPO/os/mkosi.extra/usr/local/bin/"*; do
-      [ -f "$f" ] || continue
-      if head -c 4 "$f" | grep -q $'\x7fELF' 2>/dev/null; then
-        continue
-      fi
-      base="$(basename "$f")"
-      sudo install -m 0755 "$f" "/usr/local/bin/$base.new"
-      sudo mv -f "/usr/local/bin/$base.new" "/usr/local/bin/$base"
-    done
-  fi
-
-  sudo mkdir -p /usr/share/vibeos/jarvis /usr/share/vibeos/ui-vault /usr/share/vibeos/skills /usr/share/applications
-  if [ -d "$OTA_REPO/os/mkosi.extra/usr/share/vibeos/jarvis" ]; then
-    sudo cp -r "$OTA_REPO/os/mkosi.extra/usr/share/vibeos/jarvis/." /usr/share/vibeos/jarvis/
-    sudo chmod +x /usr/share/vibeos/jarvis/jarvis_engine.py 2>/dev/null || true
-  fi
-  if [ -d "$OTA_REPO/os/mkosi.extra/usr/share/vibeos/ui-vault" ]; then
-    sudo cp -r "$OTA_REPO/os/mkosi.extra/usr/share/vibeos/ui-vault/." /usr/share/vibeos/ui-vault/
-  fi
-  if [ -d "$OTA_REPO/os/mkosi.extra/usr/share/vibeos/skills/vetra-ui-vault" ]; then
-    sudo cp -r "$OTA_REPO/os/mkosi.extra/usr/share/vibeos/skills/vetra-ui-vault" /usr/share/vibeos/skills/
-  fi
-  if [ -d "$OTA_REPO/os/mkosi.extra/usr/share/applications" ]; then
-    sudo cp "$OTA_REPO/os/mkosi.extra/usr/share/applications/"*.desktop /usr/share/applications/ 2>/dev/null || true
-  fi
-  if [ -d "$OTA_REPO/os/mkosi.extra/etc/systemd/system" ]; then
-    sudo cp -r "$OTA_REPO/os/mkosi.extra/etc/systemd/system/." /etc/systemd/system/ 2>/dev/null || true
-    sudo systemctl daemon-reload 2>/dev/null || true
-  fi
-  if [ -d "$OTA_REPO/os/mkosi.extra/etc/systemd/user" ]; then
-    sudo mkdir -p /etc/systemd/user
-    sudo cp -r "$OTA_REPO/os/mkosi.extra/etc/systemd/user/." /etc/systemd/user/ 2>/dev/null || true
-    systemctl --user daemon-reload 2>/dev/null || true
-    systemctl --user enable --now vetra-update-check.timer 2>/dev/null || true
-    systemctl --user enable --now vetra-telemetry.timer 2>/dev/null || true
-  fi
-  if [ -d "$OTA_REPO/os/mkosi.extra/etc/NetworkManager/conf.d" ]; then
-    sudo mkdir -p /etc/NetworkManager/conf.d
-    sudo cp "$OTA_REPO/os/mkosi.extra/etc/NetworkManager/conf.d/"*.conf /etc/NetworkManager/conf.d/ 2>/dev/null || true
-  fi
-  if [ -f "$OTA_REPO/os/mkosi.extra/etc/skel/.config/labwc/themerc-override" ]; then
-    mkdir -p "$HOME/.config/labwc"
-    cp "$OTA_REPO/os/mkosi.extra/etc/skel/.config/labwc/themerc-override" "$HOME/.config/labwc/themerc-override" 2>/dev/null || true
-  fi
-
-  # Wire Win+J Jarvis HUD shortcut into active user's labwc rc.xml if missing
-  LABWC_RC="$HOME/.config/labwc/rc.xml"
-  if [ -f "$LABWC_RC" ] && ! grep -q 'vetra-jarvis-hud' "$LABWC_RC"; then
-    python3 - "$LABWC_RC" <<'PY' 2>/dev/null || true
-import sys
-p = sys.argv[1]
-s = open(p, encoding="utf-8").read()
-anchor = 'command="/usr/local/bin/vetra-ai-studio"/>\n    </keybind>'
-inject = anchor + '''
-    <keybind key="W-j">
-      <action name="Execute" command="bash -c '/usr/local/bin/vetra-jarvis-hud || alacritty --title Vetra-JARVIS -e /usr/local/bin/vetra-jarvis'"/>
-    </keybind>
-    <keybind key="W-S-j">
-      <action name="Execute" command="bash -c '/usr/local/bin/vetra-jarvis-hud --hands-free || alacritty --title Vetra-JARVIS -e /usr/local/bin/vetra-jarvis --hands-free'"/>
-    </keybind>'''
-if anchor in s and "vetra-jarvis-hud" not in s:
-    open(p, "w", encoding="utf-8").write(s.replace(anchor, inject, 1))
-PY
-  fi
-
-  # 4/7: Update Native Rust OS Shell, AI Studio, Jarvis HUD & Tools
-  write_progress 1 4 62 "Building & installing native Rust OS apps (Shell, AI Studio, Jarvis HUD)..." 0 1
-  echo ""
-  echo "[4/7] Updating native Rust OS shell & apps..."
+  echo "[3/7] Getting the new OS programs..."
   export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
-
-  # Try fast prebuilt release binaries first if available for this exact commit (3-second OTA!)
-  PREBUILT_OK=0
-  REL_JSON="$(curl -fsSL --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
-  REL_URL="$(printf '%s' "$REL_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next((a['browser_download_url'] for a in d.get('assets',[]) if a.get('name')=='vetraos-bins-amd64.tar.gz'), ''))" 2>/dev/null || true)"
-  REL_BODY="$(printf '%s' "$REL_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print((d.get('body') or '') + ' ' + (d.get('name') or '') + ' ' + (d.get('tag_name') or ''))" 2>/dev/null || true)"
-  if [ -n "$REL_URL" ] && { printf '%s' "$REL_BODY" | grep -q "$NEW_SHA" || ! command -v cargo >/dev/null 2>&1; }; then
-    echo "  Fast-path: downloading prebuilt VetraOS Rust binaries from GitHub Release..."
-    TMP_TAR="/tmp/vetraos-bins.tar.gz"
-    TMP_DIR="/tmp/vetraos-bins-unpack"
-    rm -rf "$TMP_DIR"
-    mkdir -p "$TMP_DIR"
-    if curl -fsSL "$REL_URL" -o "$TMP_TAR" && tar -xzf "$TMP_TAR" -C "$TMP_DIR"; then
-      for f in "$TMP_DIR/"*; do
-        [ -f "$f" ] || continue
-        base="$(basename "$f")"
-        sudo install -m 0755 "$f" "/usr/local/bin/$base.new"
-        sudo mv -f "/usr/local/bin/$base.new" "/usr/local/bin/$base"
-      done
-      PREBUILT_OK=1
-      echo "  ✓ Fast-path prebuilt binaries installed atomically!"
-    fi
-    rm -rf "$TMP_TAR" "$TMP_DIR"
+  if ! prepare_binaries "$FULL_SHA"; then
+    echo "ERROR: The new OS programs could not be prepared. Nothing was changed."
+    return 1
   fi
 
-  if [ "$PREBUILT_OK" -eq 0 ]; then
-    if ! command -v cargo >/dev/null 2>&1; then
-      echo "  Installing Rust toolchain (one-time) so VetraOS can self-update natively..."
-      curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal || true
-      export PATH="$HOME/.cargo/bin:$PATH"
-    fi
-    if command -v cargo >/dev/null 2>&1; then
-      sudo apt-get install -y --no-install-recommends \
-        pkg-config libxkbcommon-dev libwayland-dev libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev 2>/dev/null || true
-      echo "  Compiling updated Rust OS components..."
-      (
-        cd "$OTA_REPO"
-        cargo build --release --workspace
-        for bin in koda-bar koda-panel vetra-ai-studio vetra-jarvis-hud vetra-files vetra-install-gui vibe-shell vibe-session vibe-skills vibe-exe koda-rewind vibe-stack vibe-box vibe-wizard; do
-          if [ -f "target/release/$bin" ]; then
-            sudo install -m 0755 "target/release/$bin" "/usr/local/bin/$bin.new"
-            sudo mv -f "/usr/local/bin/$bin.new" "/usr/local/bin/$bin"
-          fi
-        done
-      ) && echo "  ✓ Native Rust OS binaries updated!" || echo "  [warn] Rust compile had an issue — keeping previous working binaries."
-    else
-      echo "  [info] Cargo unavailable — OS scripts, Jarvis & system packages still updated."
-    fi
+  # 4/7: Install programs, scripts and settings of the same version together
+  write_progress 1 4 62 "Installing OS programs, scripts & settings..." 0 1
+  echo ""
+  echo "[4/7] Installing OS programs, scripts, Jarvis engine & desktop settings..."
+  local extra="$OTA_REPO/os/mkosi.extra" b
+  save_system_state || return 1
+  begin_install || return 1
+  # A build from source leaves binaries in target/, never here, so this folder is scripts only
+  if ! {
+    for b in "${OS_BINS[@]}"; do
+      install_file 0755 "$WORK_DIR/bins/$b" "/usr/local/bin/$b" || break
+    done
+    [ "$b" = "${OS_BINS[-1]}" ] && cmp -s "$WORK_DIR/bins/$b" "/usr/local/bin/$b" \
+      && install_tree "$extra/usr/local/bin" /usr/local/bin 0755 \
+      && install_tree "$extra/usr/share/vibeos/jarvis" /usr/share/vibeos/jarvis 0755 \
+      && install_tree "$extra/usr/share/vibeos/ui-vault" /usr/share/vibeos/ui-vault 0644 \
+      && install_tree "$extra/usr/share/vibeos/skills/vetra-ui-vault" /usr/share/vibeos/skills/vetra-ui-vault 0644 \
+      && { [ ! -f "$extra$SIGNERS" ] || install_file 0644 "$extra$SIGNERS" "$SIGNERS"; } \
+      && install_tree "$extra/usr/share/kodaos" /usr/share/kodaos 0644 \
+      && install_tree "$extra/usr/share/applications" /usr/share/applications 0644 \
+      && install_tree "$extra/etc/systemd/system" /etc/systemd/system 0644 \
+      && install_tree "$extra/etc/systemd/user" /etc/systemd/user 0644 \
+      && install_tree "$extra/etc/NetworkManager/conf.d" /etc/NetworkManager/conf.d 0644
+  }; then
+    echo "ERROR: Installing failed part-way."
+    rollback || echo "Run 'vetra-update --rollback' to try that again."
+    return 1
   fi
+
+  # Earlier updates overwrote the automatic login with "vibe"; repair that where no such user exists
+  local getty=/etc/systemd/system/getty@tty1.service.d/autologin.conf
+  if grep -q -- '--autologin vibe ' "$getty" 2>/dev/null && ! id -u vibe >/dev/null 2>&1; then
+    sudo sed -i "s/--autologin vibe /--autologin $USER /" "$getty"
+  fi
+  sudo systemctl daemon-reload 2>/dev/null || true
+  systemctl --user daemon-reload 2>/dev/null || true
+  systemctl --user enable --now vetra-update-check.timer 2>/dev/null || true
+
+  # Window theme: replaced only where the user has not changed it
+  local theme=.config/labwc/themerc-override
+  if [ -f "$extra/etc/skel/$theme" ]; then
+    if [ ! -f "$HOME/$theme" ] || cmp -s "$HOME/$theme" "/etc/skel/$theme"; then
+      mkdir -p "$HOME/.config/labwc" && cp "$extra/etc/skel/$theme" "$HOME/$theme"
+    fi
+    install_file 0644 "$extra/etc/skel/$theme" "/etc/skel/$theme" || warn "Theme defaults not updated."
+  fi
+
+  # Shortcuts, menu, notifications and login: what was delivered until now is kept first, so that
+  # `vibe-session` can tell a file the user changed from one that is only old
+  local name delivered="$VIBE_HOME/delivered"
+  for name in .config/labwc/rc.xml .config/labwc/menu.xml .config/mako/config .profile; do
+    [ -f "$extra/etc/skel/$name" ] || continue
+    if [ ! -f "$delivered/$name" ] && [ -f "/etc/skel/$name" ]; then
+      mkdir -p "$(dirname "$delivered/$name")" && cp "/etc/skel/$name" "$delivered/$name"
+    fi
+    install_file 0644 "$extra/etc/skel/$name" "/etc/skel/$name" || warn "$name was not updated."
+  done
+  /usr/local/bin/vibe-session --sync-settings || warn "The desktop settings were not updated."
 
   # 5/7: Update Jarvis Voice Engine (EdgeTTS + faster-whisper) & Obsidian Memory Vault
   write_progress 1 5 76 "Updating Jarvis EdgeTTS voice engine & Obsidian Memory Vault..." 0 1
@@ -346,76 +577,131 @@ PY
   echo "[5/7] Ensuring Jarvis Neural Voice & Obsidian Memory Vault (~/VetraMemory)..."
   if [ ! -x /opt/vetra-jarvis/venv/bin/python3 ]; then
     sudo mkdir -p /opt/vetra-jarvis
-    sudo python3 -m venv /opt/vetra-jarvis/venv 2>/dev/null || true
+    sudo python3 -m venv /opt/vetra-jarvis/venv || warn "The voice engine folder could not be created."
   fi
   if [ -x /opt/vetra-jarvis/venv/bin/pip ]; then
-    sudo /opt/vetra-jarvis/venv/bin/pip install --quiet --upgrade edge-tts faster-whisper 2>/dev/null || true
-  fi
-  if [ "$DO_APT" -eq 1 ]; then
-    MISSING_PKGS=()
-    command -v espeak-ng >/dev/null 2>&1 || MISSING_PKGS+=(espeak-ng)
-    systemctl list-unit-files systemd-timesyncd.service >/dev/null 2>&1 || MISSING_PKGS+=(systemd-timesyncd)
-    if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
-      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}" 2>/dev/null || true
-    fi
-    sudo systemctl enable --now systemd-timesyncd 2>/dev/null || true
+    sudo /opt/vetra-jarvis/venv/bin/pip install --quiet --upgrade edge-tts faster-whisper || warn "The voice engine could not be updated."
   fi
   /opt/vetra-jarvis/venv/bin/python3 -c "import sys; sys.path.insert(0, '/usr/share/vibeos/jarvis'); import jarvis_engine; jarvis_engine.ensure_memory_vault()" 2>/dev/null || true
+}
+
+run_full_update() {
+  echo "═══════════════════════════════════════════════════════════════"
+  echo "  VetraOS (Obsidian) · Over-The-Air OS Updater"
+  echo "═══════════════════════════════════════════════════════════════"
+
+  # Otherwise the last good state would be changed, and the next start would not have the update
+  if findmnt -no OPTIONS / 2>/dev/null | grep -q 'subvol=/@snapshots/'; then
+    echo "ERROR: This is the system as it was before an update. Go back to it for good in Settings, Software Update, and restart. Then update."
+    return 1
+  fi
+
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/var/tmp}/vetra-update.XXXXXX")" || return 1
+
+  # 1/7: Checkpoint of ~/Projects (the OS programs are saved separately, see --rollback)
+  write_progress 1 1 10 "Saving a checkpoint of your projects..." 0 1
+  echo ""
+  echo "[1/7] Saving a checkpoint of ~/Projects..."
+  if [ "$DO_SNAPSHOT" -eq 1 ] && command -v koda-rewind >/dev/null 2>&1 && [ -d "$HOME/Projects" ]; then
+    koda-rewind snap --dir "$HOME/Projects" --note "pre-update-$(date +%Y%m%d-%H%M)" || warn "The checkpoint could not be saved."
+  else
+    echo "  (snapshot skipped)"
+  fi
+
+  update_os_files || return 1
+  save_system_state || return 1
+
+  # Programs that newer versions need and older images do not have. Without bubblewrap the AI could
+  # not run any command, because its sandbox is on by default.
+  local pkg missing=()
+  for pkg in bubblewrap swayidle wlopm kanshi wl-clipboard udisks2 espeak-ng; do
+    dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'ok installed' || missing+=("$pkg")
+  done
+  # The clock. Another program for it, such as chrony, would be removed by this one
+  dpkg-query -W -f='${db:Status-Status} ${Package} ${Provides}\n' 2>/dev/null | grep -E '^installed .*time-daemon' >/dev/null || missing+=(systemd-timesyncd)
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "  Installing: ${missing[*]}"
+    { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"; } \
+      || warn "Some helper programs could not be installed: ${missing[*]}"
+  fi
+
+  if systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+    sudo systemctl enable --now systemd-timesyncd >/dev/null 2>&1 || warn "The clock is not set over the internet."
+  fi
 
   # 6/7: System APT packages, Flatpak apps & AI Skills sync
   write_progress 1 6 88 "Updating system packages (APT), Flatpak apps & AI skills..." 0 1
   echo ""
   echo "[6/7] Updating system packages, Flatpak apps & AI skills..."
   if [ "$DO_APT" -eq 1 ]; then
-    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
-    sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq || true
+    # Keep changed settings files: without these options a question nobody can answer stops the update
+    local apt_opts=(-y -qq -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+    sudo dpkg --configure -a || true
+    sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" update || warn "The package list could not be refreshed."
+    sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" upgrade || warn "Some system packages could not be updated."
   fi
   if [ "$DO_FLATPAK" -eq 1 ] && command -v flatpak >/dev/null 2>&1; then
-    flatpak update -y --noninteractive 2>/dev/null || true
+    # Images before 2.7.2 did not have the App Store source
+    sudo flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo \
+      || warn "Flathub, the App Store source, could not be added."
+    flatpak update -y --noninteractive || warn "Some Flatpak apps could not be updated."
   fi
   vibe-skills sync 2>/dev/null || true
 
   # 7/7: Record installed version, hot-reload desktop shell & notify user!
   write_progress 1 7 96 "Finalizing & hot-reloading VetraOS Obsidian shell..." 0 1
   echo ""
-  echo "[7/7] Recording version ($NEW_SHA) & hot-reloading VetraOS desktop..."
-  echo "$NEW_SHA" > "$VIBE_HOME/installed-commit"
-  echo "$NEW_SHA" | sudo tee /etc/vetraos-commit >/dev/null 2>&1 || true
-  echo "2.6 Obsidian ($NEW_SHA)" | sudo tee /etc/vetraos-version >/dev/null 2>&1 || true
+  echo "[7/7] Recording version & hot-reloading VetraOS desktop..."
+  local summary="System packages and apps are up to date." b
+  if [ -n "$NEW_SHA" ]; then
+    echo "$NEW_SHA" > "$VIBE_HOME/installed-commit"
+    echo "$NEW_SHA" >"$WORK_DIR/vetraos-commit"
+    echo "$NEW_VERSION Obsidian ($NEW_SHA)" >"$WORK_DIR/vetraos-version"
+    sed -E "s/[0-9]+(\.[0-9]+)+ \(Obsidian\)/$NEW_VERSION (Obsidian)/; s/^VERSION_ID=.*/VERSION_ID=\"$NEW_VERSION\"/" \
+      "$OTA_REPO/os/mkosi.extra/etc/os-release" >"$WORK_DIR/os-release"
+    for b in vetraos-commit vetraos-version os-release; do
+      install_file 0644 "$WORK_DIR/$b" "/etc/$b" || warn "/etc/$b could not be written."
+    done
+    sudo rm -f "$UNFINISHED"
+    summary="VetraOS $NEW_VERSION ($NEW_SHA) is installed."
+  fi
 
   labwc --reconfigure 2>/dev/null || true
-  # Hot-reload koda-bar seamlessly without racing koda-desktop-start's watchdog supervisor
-  if pgrep -u "$USER" -x koda-bar >/dev/null 2>&1; then
-    pkill -u "$USER" -x koda-bar 2>/dev/null || true
-    sleep 1.5
-    if ! pgrep -u "$USER" -x koda-bar >/dev/null 2>&1; then
-      nohup /usr/local/bin/koda-bar </dev/null >/tmp/koda-bar.log 2>&1 9>&- &
-      disown 2>/dev/null || true
-    fi
-  fi
+  restart_dock
 
   # Refresh cached status to "Up to date"
   DO_NOTIFY=0 check_updates_json >/dev/null 2>&1 || true
-  write_progress 0 7 100 "VetraOS 2.6 ($NEW_SHA) is completely up to date!" 1 1
+  [ "$WARNINGS" -gt 0 ] && summary="${summary%.}, with $WARNINGS warning(s) in the log."
+  FINISHED=1
+  write_progress 0 7 100 "$summary" 1 1
 
-  notify-send -a "VetraOS Updater" "VetraOS Updated!" "Installed latest build ($NEW_SHA). Shell hot-reloaded with zero reboot required." 2>/dev/null || true
-  nohup /usr/local/bin/vetra-jarvis --speak="VetraOS software update complete. All features and apps are now up to date." </dev/null >/dev/null 2>&1 9>&- &
+  notify-send -a "VetraOS Updater" "VetraOS Updated" "$summary" 2>/dev/null || true
+  nohup /usr/local/bin/vetra-jarvis --speak="VetraOS software update complete." </dev/null >/dev/null 2>&1 9>&- &
 
   echo ""
   echo "═══════════════════════════════════════════════════════════════"
-  echo "  ✓ VetraOS 2.6 ($NEW_SHA) is completely up to date!"
+  echo "  ✓ $summary"
   echo "═══════════════════════════════════════════════════════════════"
 }
 
 if [ "$MODE" = "apply" ]; then
   run_full_update >"$LOG_FILE" 2>&1 || {
-    write_progress 0 7 100 "Update finished with warnings — check log." 1 0
+    FINISHED=1
+    write_progress 0 7 100 "The update failed — check the log." 1 0
     /usr/local/bin/vetra-log "ota-updater" "UPDATE_APPLY_FAIL" "vetra-update --apply exited non-zero" "$(tail -n 6 "$LOG_FILE" 2>/dev/null || true)" || true
     nohup /usr/local/bin/vetra-report --auto </dev/null >/dev/null 2>&1 9>&- &
     exit 1
   }
 else
-  run_full_update 2>&1 | tee "$LOG_FILE"
+  # No pipe here: run_full_update must run in this shell so that its result is known
+  run_full_update > >(tee "$LOG_FILE") 2>&1
+  UPDATE_RC=$?
+  if [ "$UPDATE_RC" -ne 0 ]; then
+    FINISHED=1
+    write_progress 0 7 100 "The update failed — check the log." 1 0
+  fi
+  sleep 0.2
   echo ""
-  read -r -p "Press Enter to close..."
+  read -r -p "Press Enter to close..." || true
+  exit "$UPDATE_RC"
 fi

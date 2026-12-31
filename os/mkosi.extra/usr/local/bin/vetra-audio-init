@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
-# VetraOS 2.6 Universal Audio & Microphone Auto-Initializer (PipeWire + WirePlumber + ALSA)
+# VetraOS Universal Audio & Microphone Auto-Initializer (PipeWire + WirePlumber + ALSA)
 # 1. Unmutes hardware ALSA playback AND Capture/Mic channels on every sound card
 # 2. Waits until WirePlumber publishes a real non-null PipeWire audio sink
 # 3. Only switches away from unplugged HDMI/auto_null (never clobbers active USB/BT headsets!)
 # 4. Unmutes PipeWire default sink & default microphone source
 set -u
 
+# Levels are set once, on the first login. After that they are the user's choice: a login that turns
+# the sound up to 80% and switches a muted microphone on again is a nuisance and a privacy problem.
+# `vetra-audio-init --force` sets everything again (used by "Fix sound").
+DONE_FILE="$HOME/.vibeos/audio-initialized"
+FIRST_RUN=0
+if [ ! -f "$DONE_FILE" ] || [ "${1:-}" = "--force" ]; then
+  FIRST_RUN=1
+fi
+
+if [ "$FIRST_RUN" -eq 1 ]; then
 # 1. Unmute hardware ALSA playback + capture controls on all sound cards
 for card in /proc/asound/card[0-9]*; do
   [ -d "$card" ] || continue
@@ -27,6 +37,7 @@ for card in /proc/asound/card[0-9]*; do
     amixer -c "$cnum" sset "$src_ctrl" "Internal Mic" >/dev/null 2>&1 || true
   done
 done
+fi
 
 # 1b. Ensure PipeWire analog sound cards use a Duplex (+input:) profile via NATIVE pw-dump/wpctl (zero pactl dependency!)
 if command -v pw-dump >/dev/null 2>&1 && command -v wpctl >/dev/null 2>&1; then
@@ -96,6 +107,13 @@ if command -v pactl >/dev/null 2>&1; then
       pactl set-sink-volume "$ANALOG_SINK" 80% 2>/dev/null || true
     fi
   fi
+fi
+
+if [ "$FIRST_RUN" -eq 0 ]; then
+  exit 0
+fi
+
+if command -v pactl >/dev/null 2>&1; then
   # Prefer a real hardware microphone over .monitor sinks
   REAL_SRC="$(pactl list short sources 2>/dev/null | awk '$2 !~ /\.monitor$/ {print $2}' | head -n1 || true)"
   if [ -n "$REAL_SRC" ]; then
@@ -110,3 +128,7 @@ wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 2>/dev/null || true
 wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 0.80 2>/dev/null || true
 wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0 2>/dev/null || true
 wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.95 2>/dev/null || true
+
+if [ "$READY" -eq 1 ]; then
+  mkdir -p "$(dirname "$DONE_FILE")" && touch "$DONE_FILE"
+fi

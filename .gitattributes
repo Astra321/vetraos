@@ -1,4 +1,9 @@
 * text=auto
+# Files that go into the image or into new projects are read by Linux: a .profile with Windows line
+# ends would break the sign-in of an image built from a Windows checkout
+os/mkosi.extra/etc/** text=auto eol=lf
+os/mkosi.extra/usr/share/** text=auto eol=lf
+crates/vibe-core/blueprints/** text=auto eol=lf
 *.sh text eol=lf
 *.py text eol=lf
 *.rs text eol=lf

@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Vetra WinBox (.exe Runner)
-Comment=Run Windows .exe and .msi applications via Wine 12 + NTSync + GTX 1650
+Comment=Run Windows .exe and .msi applications with Wine
 Exec=/usr/local/bin/vibe-exe run %f
 Icon=/usr/share/kodaos/icons/wine.png
 Terminal=false

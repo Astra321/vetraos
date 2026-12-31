@@ -1,0 +1,3 @@
+# cargo installs this by itself the first time
+[toolchain]
+channel = "stable"

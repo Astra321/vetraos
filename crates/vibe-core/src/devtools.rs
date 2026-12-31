@@ -2,17 +2,75 @@ use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn format_json(input: &str) -> String {
-    match serde_json::from_str::<Value>(input.trim()) {
-        Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_else(|e| format!("Error: {e}")),
-        Err(e) => format!("Invalid JSON: {e}"),
-    }
+    respace_json(input, true)
 }
 
 pub fn minify_json(input: &str) -> String {
-    match serde_json::from_str::<Value>(input.trim()) {
-        Ok(val) => serde_json::to_string(&val).unwrap_or_else(|e| format!("Error: {e}")),
-        Err(e) => format!("Invalid JSON: {e}"),
+    respace_json(input, false)
+}
+
+/// Checks the JSON, then changes only the white space. Rebuilding it from parsed values would
+/// sort the keys and round long numbers such as database IDs.
+fn respace_json(input: &str, pretty: bool) -> String {
+    let src = input.trim();
+    if let Err(e) = serde_json::from_str::<Value>(src) {
+        return format!("Invalid JSON: {e}");
     }
+    let mut out = String::with_capacity(src.len() * 2);
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = src.chars().peekable();
+    let newline = |out: &mut String, depth: usize| {
+        if pretty {
+            out.push('\n');
+            out.push_str(&"  ".repeat(depth));
+        }
+    };
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                out.push(c);
+                while chars.peek().is_some_and(|n| n.is_whitespace()) {
+                    chars.next();
+                }
+                if matches!(chars.peek(), Some('}') | Some(']')) {
+                    out.push(chars.next().unwrap_or(' '));
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(if pretty { ": " } else { ":" }),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn base64_encode(input: &str) -> String {
@@ -48,6 +106,10 @@ pub fn base64_decode(input: &str) -> Result<String, String> {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
+    let clean = clean.trim_end_matches('=');
+    if clean.contains('=') || clean.len() % 4 == 1 {
+        return Err("Not valid base64: wrong length or padding".into());
+    }
     let pad = (4 - (clean.len() % 4)) % 4;
     let padded = format!("{clean}{}", "=".repeat(pad));
     let mut out = Vec::new();
@@ -93,7 +155,9 @@ pub fn decode_jwt(token: &str) -> String {
     let payload = base64_decode(parts[1])
         .map(|s| format_json(&s))
         .unwrap_or_else(|e| format!("Payload error: {e}"));
-    format!("=== HEADER ===\n{header}\n\n=== PAYLOAD ===\n{payload}")
+    format!(
+        "=== HEADER ===\n{header}\n\n=== PAYLOAD ===\n{payload}\n\nThe signature was not checked: anyone can write a token like this."
+    )
 }
 
 pub fn generate_uuid_v4() -> String {
@@ -101,6 +165,7 @@ pub fn generate_uuid_v4() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
 
     let mut bytes = [0u8; 16];
+    #[allow(unused_mut)] // only changed on Unix
     let mut filled = false;
     #[cfg(unix)]
     {
@@ -142,4 +207,174 @@ pub fn unix_now_summary() -> String {
         .unwrap_or(0);
     let iso = chrono::Local::now().to_rfc3339();
     format!("Unix: {secs}\nISO:  {iso}")
+}
+
+/// Calculates an expression such as `(2 + 3) * 4.5 - 2^3`. `None` when it is not a calculation.
+/// `%` is the remainder between two numbers and "percent" after one (`200 * 15%`).
+pub fn eval_math(expr: &str) -> Option<String> {
+    let chars: Vec<char> = expr
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect();
+    let mut p = MathParser { c: &chars, i: 0, depth: 0 };
+    let v = p.sum()?;
+    if p.i != chars.len() || !v.is_finite() {
+        return None;
+    }
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        return Some(format!("{}", v as i64));
+    }
+    // Rounded so that 0.1 + 0.2 reads 0.3
+    let digits = 12i32.saturating_sub(v.abs().log10().floor() as i32).clamp(0, 17) as usize;
+    let s = format!("{v:.digits$}");
+    Some(if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    })
+}
+
+struct MathParser<'a> {
+    c: &'a [char],
+    i: usize,
+    depth: usize,
+}
+
+impl MathParser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.i).copied()
+    }
+
+    fn sum(&mut self) -> Option<f64> {
+        let mut v = self.product()?;
+        while let Some(op @ ('+' | '-')) = self.peek() {
+            self.i += 1;
+            let r = self.product()?;
+            v = if op == '+' { v + r } else { v - r };
+        }
+        Some(v)
+    }
+
+    fn product(&mut self) -> Option<f64> {
+        let mut v = self.unary()?;
+        while let Some(op @ ('*' | 'x' | '×' | '/' | '÷' | '%')) = self.peek() {
+            self.i += 1;
+            let r = self.unary()?;
+            v = match op {
+                '*' | 'x' | '×' => v * r,
+                _ if r == 0.0 => return None,
+                '%' => v % r,
+                _ => v / r,
+            };
+        }
+        Some(v)
+    }
+
+    fn unary(&mut self) -> Option<f64> {
+        // A limit, because very deep nesting would overflow the stack and end the program
+        self.depth += 1;
+        if self.depth > 100 {
+            return None;
+        }
+        let v = match self.peek() {
+            Some('-') => {
+                self.i += 1;
+                -self.unary()?
+            }
+            Some('+') => {
+                self.i += 1;
+                self.unary()?
+            }
+            _ => {
+                let base = self.atom()?;
+                if self.peek() == Some('^') {
+                    self.i += 1;
+                    base.powf(self.unary()?)
+                } else {
+                    base
+                }
+            }
+        };
+        self.depth -= 1;
+        Some(v)
+    }
+
+    fn atom(&mut self) -> Option<f64> {
+        let mut v = if self.peek() == Some('(') {
+            self.i += 1;
+            let v = self.sum()?;
+            if self.peek() != Some(')') {
+                return None;
+            }
+            self.i += 1;
+            v
+        } else {
+            let start = self.i;
+            while matches!(self.peek(), Some('0'..='9' | '.')) {
+                self.i += 1;
+            }
+            self.c[start..self.i].iter().collect::<String>().parse().ok()?
+        };
+        let next = self.c.get(self.i + 1);
+        if self.peek() == Some('%') && !matches!(next, Some('0'..='9' | '.' | '(')) {
+            self.i += 1;
+            v /= 100.0;
+        }
+        Some(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calculator_follows_the_usual_rules() {
+        for (expr, want) in [
+            ("2+3*4", "14"),
+            ("(2 + 3) * 4", "20"),
+            ("10-2-3", "5"),
+            ("-3 + 5", "2"),
+            ("2*-3", "-6"),
+            ("2^3^2", "512"),
+            ("-2^2", "-4"),
+            ("0.1+0.2", "0.3"),
+            ("10/4", "2.5"),
+            ("1/3", "0.3333333333333"),
+            ("1,000 * 2", "2000"),
+            ("17 % 5", "2"),
+            ("200 * 15%", "30"),
+            ("42", "42"),
+        ] {
+            assert_eq!(eval_math(expr).as_deref(), Some(want), "{expr}");
+        }
+        for bad in ["", "1/0", "2+", "(1", "1)", "abc", "1..2", "2 3 +"] {
+            assert_eq!(eval_math(bad), None, "{bad}");
+        }
+        assert_eq!(eval_math(&"(".repeat(100_000)), None);
+        assert_eq!(eval_math(&"-".repeat(100_000)), None);
+    }
+
+    #[test]
+    fn json_tools_keep_key_order_and_long_numbers() {
+        let src = r#"{"z": 12345678901234567890123, "a": [1, {}, []], "s": "a: {b}, \"c\""}"#;
+        assert_eq!(
+            minify_json(src),
+            r#"{"z":12345678901234567890123,"a":[1,{},[]],"s":"a: {b}, \"c\""}"#
+        );
+        let pretty = format_json(src);
+        assert!(pretty.starts_with("{\n  \"z\": 12345678901234567890123,\n  \"a\": [\n    1,\n    {},\n    []\n  ],"));
+        assert_eq!(minify_json(&pretty), minify_json(src));
+        assert!(format_json("{oops").starts_with("Invalid JSON"));
+    }
+
+    #[test]
+    fn base64_round_trip_and_bad_input() {
+        for s in ["", "a", "ab", "abc", "مرحبا"] {
+            assert_eq!(base64_decode(&base64_encode(s)).unwrap(), s);
+        }
+        assert_eq!(base64_decode("YWI").unwrap(), "ab");
+        assert!(base64_decode("A").is_err());
+        assert!(base64_decode("YW=I").is_err());
+    }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VetraOS 2.6 Instant LAN File Drop (share a specific folder or single file to your phone cleanly)
+# VetraOS Instant LAN File Drop (share a specific folder or single file to your phone cleanly)
 set -euo pipefail
 
 TARGET="${1:-$HOME/Pictures/Screenshots}"
@@ -26,10 +26,23 @@ else
   exit 1
 fi
 
+FW_OPEN=0
 cleanup() {
   [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+  [ "$FW_OPEN" -eq 1 ] && sudo -n ufw delete allow "$PORT/tcp" >/dev/null 2>&1
+  return 0
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# The firewall blocks incoming connections; open this one port for as long as sharing lasts
+if grep -q '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null && ! sudo -n ufw status 2>/dev/null | grep -q "^$PORT/tcp "; then
+  if sudo -n ufw allow "$PORT/tcp" comment 'VetraOS LAN Drop' >/dev/null 2>&1; then
+    FW_OPEN=1
+  else
+    echo "NOTE: The firewall may block other devices from port $PORT."
+  fi
+fi
 
 IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)"
 [ -n "$IP" ] || IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
@@ -40,7 +53,7 @@ echo "  VetraOS LAN Drop — Instant File Share to Phone / PC"
 echo "════════════════════════════════════════════════════════"
 echo "  Serving : $TARGET"
 echo "  Open URL: $URL"
-echo "  Press Ctrl+C to stop sharing."
+echo "  Anyone on this network can open it. Press Ctrl+C to stop sharing."
 echo ""
 cd "$SERVE_DIR"
 python3 -m http.server "$PORT" --bind 0.0.0.0

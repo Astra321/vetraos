@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -24,15 +25,17 @@ import wave
 from datetime import datetime
 from pathlib import Path
 
-_RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+# Same rule as vibe_core::runtime: private to this session, never the shared /tmp
+_RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/nonexistent")
 if not _RT_DIR.is_dir():
-    _RT_DIR = Path("/tmp")
+    _RT_DIR = Path.home() / ".vibeos" / "run"
+    _RT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 VIBE_HOME = Path.home() / ".vibeos"
 HARNESS_PATH = VIBE_HOME / "ai-harness.json"
 JARVIS_CFG_PATH = VIBE_HOME / "jarvis.json"
 SESSIONS_DIR = VIBE_HOME / "ai-sessions"
-SERVERS_PATH = Path("/tmp/vetra-agent-servers.json")
+SERVERS_PATH = _RT_DIR / "vetra-agent-servers.json"
 SPEAK_PID_FILE = _RT_DIR / "vetra-jarvis-speak.pid"
 LIVE_STATE_FILE = _RT_DIR / "vetra-jarvis-state.json"
 MEMORY_VAULT = Path(os.environ.get("VETRA_MEMORY_VAULT") or (Path.home() / "VetraMemory"))
@@ -96,6 +99,20 @@ def _jarvis_excepthook(exc_type, exc_value, exc_tb) -> None:
 sys.excepthook = _jarvis_excepthook
 
 
+def write_atomic(path: Path, text: str, mode: int = 0o644) -> None:
+    """Writes the whole file or nothing, so a crash or a full disk never leaves half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def publish_live_state(mode: str, level: float = 0.0, **extra) -> None:
     """Publishes real-time mic amplitude & AI status atomically for the 60 FPS Rust Jarvis HUD."""
     try:
@@ -121,7 +138,7 @@ def ensure_memory_vault() -> Path:
     prof = MEMORY_VAULT / "00-Profile.md"
     if not prof.exists():
         prof.write_text(
-            f"---\ntitle: User Profile\ncategory: Profile\ntags: [profile, core]\nupdated: {today}\n---\n\n# User Profile\n\n- **OS:** [[VetraOS]] 2.2 (Obsidian)\n- **Assistant:** [[J.A.R.V.I.S.]]\n",
+            f"---\ntitle: User Profile\ncategory: Profile\ntags: [profile, core]\nupdated: {today}\n---\n\n# User Profile\n\n- **OS:** [[VetraOS]] (Obsidian)\n- **Assistant:** [[J.A.R.V.I.S.]]\n",
             encoding="utf-8",
         )
     prefs = MEMORY_VAULT / "01-Preferences.md"
@@ -152,7 +169,8 @@ def remember_fact(category: str, title: str, fact: str, tags: list[str] | None =
     full = vault / rel
     full.parent.mkdir(parents=True, exist_ok=True)
     if full.exists():
-        full.write_text(full.read_text(encoding="utf-8") + f"\n- **[{today} {now_t}]** {fact.strip()}\n", encoding="utf-8")
+        old = re.sub(r"(?m)^updated: .*$", f"updated: {today}", full.read_text(encoding="utf-8"), count=1)
+        write_atomic(full, old.rstrip("\n") + f"\n\n- **[{today} {now_t}]** {fact.strip()}\n")
     else:
         tlist = [dtag] + [t.strip().lstrip("#").lower() for t in (tags or []) if t.strip()]
         full.write_text(
@@ -160,6 +178,14 @@ def remember_fact(category: str, title: str, fact: str, tags: list[str] | None =
             encoding="utf-8",
         )
     return rel
+
+
+def note_excerpt(content: str, max_chars: int = 1200) -> str:
+    """The start and the end of a note: new facts are added at the end."""
+    if len(content) <= max_chars:
+        return content
+    tail = content[-(max_chars * 3 // 4):]
+    return f"{content[:max_chars // 4]}\n[...]\n{tail.split(chr(10), 1)[-1]}"
 
 
 def recall_memory_context(query: str, limit: int = 5) -> tuple[str, list[str]]:
@@ -182,7 +208,7 @@ def recall_memory_context(query: str, limit: int = 5) -> tuple[str, list[str]]:
             if tok in low_body:
                 score += 10
         if score > 0:
-            scored.append((score, p.stem.replace("-", " "), raw[:520]))
+            scored.append((score, p.stem.replace("-", " "), note_excerpt(raw)))
     scored.sort(key=lambda x: x[0], reverse=True)
     top = scored[:limit]
     if not top:
@@ -228,7 +254,6 @@ DEFAULT_JARVIS_CFG = {
     "wake_word": "jarvis",
     "silence_sec": 1.25,
     "max_listen_sec": 18,
-    "prefer_swarm_for_builds": True,
 }
 
 
@@ -247,20 +272,36 @@ def load_jarvis_cfg() -> dict:
 
 
 def save_jarvis_cfg(cfg: dict) -> None:
-    VIBE_HOME.mkdir(parents=True, exist_ok=True)
-    JARVIS_CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    write_atomic(JARVIS_CFG_PATH, json.dumps(cfg, indent=2))
+
+
+# Models that their makers have switched off; the same list as `replace_retired_model` in harness.rs
+RETIRED_MODELS = {
+    "claude-sonnet-4-5-20250929": "claude-sonnet-5-6",
+    "claude-sonnet-4-20250514": "claude-sonnet-5-6",
+    "claude-3-7-sonnet-20250219": "claude-sonnet-5-6",
+    "claude-3-5-sonnet-20241022": "claude-sonnet-5-6",
+    "claude-3-5-sonnet-20240620": "claude-sonnet-5-6",
+    "claude-3-sonnet-20240229": "claude-sonnet-5-6",
+    "claude-opus-4-1-20250805": "claude-opus-5-6",
+    "claude-opus-4-20250514": "claude-opus-5-6",
+    "claude-3-opus-20240229": "claude-opus-5-6",
+    "claude-3-5-haiku-20241022": "claude-haiku-5-5",
+    "claude-3-haiku-20240307": "claude-haiku-5-5",
+    "anthropic/claude-sonnet-4": "anthropic/claude-sonnet-5.6",
+}
 
 
 def load_harness() -> dict:
     cfg = {
         "anthropic_key": os.environ.get("ANTHROPIC_API_KEY", ""),
-        "anthropic_model": "claude-sonnet-4-20250514",
+        "anthropic_model": "claude-sonnet-5-6",
         "gemini_key": os.environ.get("GEMINI_API_KEY", ""),
         "gemini_model": "gemini-2.5-flash",
         "openai_key": os.environ.get("OPENAI_API_KEY", ""),
         "openai_model": "gpt-4.1-mini",
         "openrouter_key": os.environ.get("OPENROUTER_API_KEY", ""),
-        "openrouter_model": "anthropic/claude-sonnet-4",
+        "openrouter_model": "anthropic/claude-sonnet-5.6",
         "custom_base_url": "https://api.groq.com/openai/v1",
         "custom_key": "",
         "custom_model": "llama-3.3-70b-versatile",
@@ -282,6 +323,8 @@ def load_harness() -> dict:
     ]:
         if not cfg.get(cfg_k):
             cfg[cfg_k] = os.environ.get(env_k, "")
+    for k in ("anthropic_model", "openrouter_model", "advisor_model"):
+        cfg[k] = RETIRED_MODELS.get(cfg.get(k), cfg.get(k))
     return cfg
 
 
@@ -329,7 +372,7 @@ def play_chime(kind: str = "start") -> None:
             )
             samples.append(int(max(-1.0, min(1.0, val)) * 32767))
 
-    tmp = Path(tempfile.gettempdir()) / f"vetra-chime-{kind}.wav"
+    tmp = _RT_DIR / f"vetra-chime-{kind}.wav"
     try:
         with wave.open(str(tmp), "wb") as wf:
             wf.setnchannels(1)
@@ -401,28 +444,46 @@ def split_sentences(text: str) -> list[str]:
     return chunks or [text]
 
 
-def stop_speech() -> None:
-    my_pid = os.getpid()
+def _speech_owner(value: str) -> bool:
+    """True while the speech that wrote `value` into the PID file is still the current one."""
+    if not value:
+        return True
     try:
-        if SPEAK_PID_FILE.exists():
-            pid = int(SPEAK_PID_FILE.read_text().strip())
-            if pid > 1 and pid != my_pid:
-                cmdline = ""
-                try:
-                    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
-                except Exception:
-                    pass
-                if any(k in cmdline for k in ("jarvis_engine.py", "pw-play", "mpv", "ffplay", "mpg123", "gst-play", "espeak-ng")):
-                    os.kill(pid, signal.SIGTERM)
+        return SPEAK_PID_FILE.read_text().strip() == value
+    except Exception:
+        return False
+
+
+def _claim_speech(pid: int) -> str:
+    try:
+        SPEAK_PID_FILE.write_text(str(pid))
+        return str(pid)
+    except Exception:
+        return ""  # nobody can stop this speech, but it can still be heard
+
+
+def stop_speech() -> None:
+    """Stops everything that is being said. Without its PID file, a speaking engine says no more."""
+    pid = 0
+    try:
+        pid = int(SPEAK_PID_FILE.read_text().strip() or 0)
     except Exception:
         pass
     try:
         SPEAK_PID_FILE.unlink(missing_ok=True)
     except Exception:
         pass
+    try:
+        if pid > 1 and pid != os.getpid():
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+            # The engine itself is not killed: it may be an open Jarvis terminal
+            if any(k in cmdline for k in ("pw-play", "mpv", "ffplay", "mpg123", "gst-play", "espeak-ng", "spd-say")):
+                os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
     # Also stop any lingering jarvis mpv/ffplay audio clips owned by current user
     subprocess.run(
-        ["pkill", "-u", str(os.getuid()), "-f", "vetra-jarvis-tts-"],
+        ["pkill", "-u", str(os.getuid()), "-f", "vetra-jarvis-tts-.*mp3"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -466,27 +527,30 @@ async def _synth_edge_chunk(text: str, voice: str, rate: str, pitch: str, out_pa
     return False
 
 
-def _fallback_offline_tts(text: str) -> None:
+def _fallback_offline_tts(text: str) -> bool:
     """Offline fallback only if internet is disconnected."""
     if not text.strip():
-        return
+        return False
     is_ar = len(re.findall(r"[\u0600-\u06FF]", text)) >= 3
     if shutil.which("espeak-ng"):
-        subprocess.run(
-            ["espeak-ng", "-v", "ar" if is_ar else "en-gb", "-s", "165", "--", text],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        cmd = ["espeak-ng", "-v", "ar" if is_ar else "en-gb", "-s", "165", "--", text]
     elif shutil.which("spd-say"):
-        subprocess.run(
-            ["spd-say", "-w", "--", text],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        cmd = ["spd-say", "-w", "--", text]
+    else:
+        return False
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    mine = _claim_speech(proc.pid)
+    code = proc.wait()
+    if not _speech_owner(mine):
+        return True  # stopped on request
+    _claim_speech(os.getpid())
+    return code == 0
 
 
 async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -> bool:
-    """Streams EdgeTTS MP3 frames over IPv4 -> PyAV MP3 decode -> PipeWire pw-play for minimal time-to-first-audio."""
+    """Streams EdgeTTS MP3 frames over IPv4 -> PyAV MP3 decode -> PipeWire pw-play for minimal time-to-first-audio.
+
+    False means that it failed. A speech that was stopped on request is no failure: nothing else may be said then."""
     if not shutil.which("pw-play"):
         return False
     try:
@@ -494,9 +558,13 @@ async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -
         import av
         import edge_tts
         import socket
+
+        codec = av.CodecContext.create("mp3", "r")
+        resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=24000)
     except Exception:
         return False
 
+    owner = _claim_speech(os.getpid())
     proc = await asyncio.create_subprocess_exec(
         "pw-play",
         "--raw",
@@ -511,13 +579,12 @@ async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
-    try:
-        SPEAK_PID_FILE.write_text(str(proc.pid))
-    except Exception:
-        pass
+    if not _speech_owner(owner):  # the stop came while the player was starting
+        proc.terminate()
+        await proc.wait()
+        return True
+    owner = _claim_speech(proc.pid)
 
-    codec = av.CodecContext.create("mp3", "r")
-    resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=24000)
     conn = aiohttp.TCPConnector(family=socket.AF_INET)
     got_audio = False
     last_err = ""
@@ -581,11 +648,17 @@ async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -
             await asyncio.wait_for(proc.wait(), timeout=1.5)
         except Exception:
             proc.kill()
+        if not _speech_owner(owner):
+            return True
+        _claim_speech(os.getpid())
         if last_err:
             log_vetra_error("jarvis-tts", "EDGE_STREAM_FAIL", last_err, f"voice={voice}")
         return False
 
     rc = await proc.wait()
+    if not _speech_owner(owner):
+        return True
+    _claim_speech(os.getpid())
     if rc != 0:
         log_vetra_error("jarvis-tts", "PWPLAY_FAIL", f"pw-play exited {rc}", f"voice={voice}")
         return False
@@ -621,37 +694,36 @@ async def speak_streaming(
 
     # Fast path: true live IPv4 EdgeTTS stream -> PyAV -> PipeWire pw-play (starts playing on first frame!)
     fallback_voice = "ar-EG-SalmaNeural" if is_arabic else "en-GB-RyanNeural"
-    try:
-        publish_live_state("speaking", 0.55)
-        if await _stream_edge_to_pwplay(clean, voice, rate, pitch):
-            return True
-        if voice != fallback_voice and await _stream_edge_to_pwplay(clean, fallback_voice, rate, pitch):
-            return True
-    finally:
-        publish_live_state("idle", 0.0)
+    if shutil.which("pw-play"):
+        said = False
         try:
-            SPEAK_PID_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    # If live streaming failed on both voices, speak immediately via offline espeak-ng instead of hanging on EdgeTTS again
-    if shutil.which("espeak-ng") or shutil.which("spd-say"):
-        await asyncio.to_thread(_fallback_offline_tts, clean)
-        return True
+            publish_live_state("speaking", 0.55)
+            said = await _stream_edge_to_pwplay(clean, voice, rate, pitch)
+            if not said and voice != fallback_voice:
+                said = await _stream_edge_to_pwplay(clean, fallback_voice, rate, pitch)
+            # Both voices failed: speak at once without internet instead of waiting for EdgeTTS again
+            if not said:
+                said = await asyncio.to_thread(_fallback_offline_tts, clean)
+        finally:
+            # A newer speech may have taken over: then the state on screen belongs to that one
+            if not SPEAK_PID_FILE.exists() or _speech_owner(str(os.getpid())):
+                publish_live_state("idle", 0.0)
+                SPEAK_PID_FILE.unlink(missing_ok=True)
+        if said:
+            return True
 
     # Secondary fallback path if pw-play/av/espeak-ng are unavailable
     chunks = split_sentences(clean)
     tmp_dir = tempfile.mkdtemp(prefix="vetra-jarvis-tts-")
     queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue(maxsize=2)
     any_ok = False
+    owner = _claim_speech(os.getpid())  # what the PID file contains while nobody asked us to stop
 
     async def producer() -> None:
-        nonlocal any_ok
         for idx, sentence in enumerate(chunks):
             out = os.path.join(tmp_dir, f"vetra-jarvis-tts-{idx}.mp3")
             ok = await _synth_edge_chunk(sentence, voice, rate, pitch, out)
             if ok:
-                any_ok = True
                 await queue.put((idx, out))
             else:
                 await queue.put((idx, ""))
@@ -659,14 +731,19 @@ async def speak_streaming(
         await queue.put(None)
 
     async def consumer() -> None:
+        nonlocal any_ok, owner
         while True:
             item = await queue.get()
             if item is None:
                 break
+            if not _speech_owner(owner):
+                any_ok = True  # stopped on request, which is not a failure
+                break
             idx, mp3_file = item
             if mp3_file == "":
+                owner = _claim_speech(os.getpid())
                 rem_text = " ".join(chunks[idx:])
-                await asyncio.to_thread(_fallback_offline_tts, rem_text)
+                any_ok = await asyncio.to_thread(_fallback_offline_tts, rem_text) or any_ok
                 break
             cmd = _find_audio_player(mp3_file)
             if cmd:
@@ -675,19 +752,24 @@ async def speak_streaming(
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
-                try:
-                    SPEAK_PID_FILE.write_text(str(proc.pid))
-                except Exception:
-                    pass
+                if not _speech_owner(owner):  # the stop came while the player was starting
+                    proc.terminate()
+                    await proc.wait()
+                    any_ok = True
+                    break
+                owner = _claim_speech(proc.pid)
                 rc = await proc.wait()
-                if rc != 0:
+                if rc == 0:
+                    any_ok = True
+                elif _speech_owner(owner):  # otherwise it was stopped on request
                     log_vetra_error("jarvis-tts", "PLAYER_FAIL", f"Audio player exited {rc}", " ".join(cmd[:4]))
-                    rem_text = " ".join(chunks[idx:])
-                    await asyncio.to_thread(_fallback_offline_tts, rem_text)
+                    owner = _claim_speech(os.getpid())
+                    any_ok = await asyncio.to_thread(_fallback_offline_tts, " ".join(chunks[idx:])) or any_ok
                     break
             else:
+                owner = _claim_speech(os.getpid())
                 rem_text = " ".join(chunks[idx:])
-                await asyncio.to_thread(_fallback_offline_tts, rem_text)
+                any_ok = await asyncio.to_thread(_fallback_offline_tts, rem_text) or any_ok
                 break
             try:
                 os.unlink(mp3_file)
@@ -696,14 +778,17 @@ async def speak_streaming(
 
     try:
         publish_live_state("speaking", 0.55)
-        await asyncio.gather(producer(), consumer())
+        making = asyncio.create_task(producer())
+        await consumer()
+        # After a stop, the producer may still wait for a free place in the queue
+        making.cancel()
+        await asyncio.gather(making, return_exceptions=True)
     finally:
-        publish_live_state("idle", 0.0)
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        try:
+        # A newer speech may have taken over: then the state on screen belongs to that one
+        if _speech_owner(owner) or not SPEAK_PID_FILE.exists():
+            publish_live_state("idle", 0.0)
             SPEAK_PID_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
     return any_ok
 
 
@@ -1438,7 +1523,7 @@ def _load_pcm16_wav_f32(wav_path: str):
     return wav_path
 
 
-def transcribe_wav(wav_path: str, model_size: str = "base") -> tuple[bool, str]:
+def transcribe_wav(wav_path: str, model_size: str = "base", log_silence: bool = True) -> tuple[bool, str]:
     """Transcribes speech locally using faster-whisper int8 on CPU (leaves GPU VRAM free for Ollama)."""
     try:
         from faster_whisper import WhisperModel
@@ -1461,11 +1546,19 @@ def transcribe_wav(wav_path: str, model_size: str = "base") -> tuple[bool, str]:
         )
         text = " ".join(seg.text.strip() for seg in segments).strip()
         if not text:
-            # Retry once with vad_filter=False for soft laptop microphones!
-            segments2, _ = model.transcribe(audio_input, beam_size=1, vad_filter=False)
-            text = " ".join(seg.text.strip() for seg in segments2).strip()
+            # Once more with a more sensitive speech filter, for soft laptop microphones. Without any
+            # filter Whisper invents sentences ("Thank you.") out of plain noise.
+            segments2, _ = model.transcribe(
+                audio_input,
+                beam_size=1,
+                vad_filter=True,
+                vad_parameters={"threshold": 0.2},
+                condition_on_previous_text=False,
+            )
+            text = " ".join(seg.text.strip() for seg in segments2 if seg.no_speech_prob < 0.6).strip()
         if not text:
-            log_vetra_error("jarvis-stt", "STT_EMPTY", "Whisper returned empty transcript after fallback", wav_path)
+            if log_silence:
+                log_vetra_error("jarvis-stt", "STT_EMPTY", "Whisper returned empty transcript after fallback", wav_path)
             return False, "Could not catch any words — try speaking slightly closer to the mic or click Fix Mic."
         return True, text
     except ImportError:
@@ -1485,8 +1578,30 @@ def _http_post_json(url: str, payload: dict, headers: dict | None = None, timeou
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except urllib.error.HTTPError as e:
+        # The body says what is wrong (no credit, unknown model...); "HTTP Error 400" does not
+        body = e.read(2000).decode("utf-8", errors="ignore")
+        try:
+            err = json.loads(body)
+            err = err[0] if isinstance(err, list) else err
+            body = err["error"]["message"] if isinstance(err.get("error"), dict) else str(err.get("error") or body)
+        except Exception:
+            pass
+        raise RuntimeError(_scrub_secret_text(f"HTTP {e.code}: {body[:300]}")) from None
+
+
+def _checked_reply(text: str | None, stop: str) -> str:
+    text = (text or "").strip()
+    if stop in ("refusal", "SAFETY", "content_filter", "PROHIBITED_CONTENT"):
+        raise RuntimeError("the model declined to answer this request")
+    if not text:
+        raise RuntimeError(f"the model returned no text ({stop or 'no reason given'})")
+    if stop in ("max_tokens", "MAX_TOKENS", "length"):
+        text += "\n\n[The answer was cut off at the length limit.]"
+    return text
 
 
 def call_any_model(
@@ -1499,7 +1614,7 @@ def call_any_model(
             "https://api.anthropic.com/v1/messages",
             {
                 "model": model or harness["anthropic_model"],
-                "max_tokens": 2048,
+                "max_tokens": 16000,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
             },
@@ -1507,20 +1622,28 @@ def call_any_model(
                 "x-api-key": harness["anthropic_key"].strip(),
                 "anthropic-version": "2023-06-01",
             },
+            timeout=300,
         )
-        return resp["content"][0]["text"].strip()
+        # The reply can start with a thinking block, so the first block is not always the text
+        text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
+        return _checked_reply(text, resp.get("stop_reason") or "")
 
     if p == "gemini" and harness.get("gemini_key"):
         m = model or harness["gemini_model"]
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={harness['gemini_key'].strip()}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
         resp = _http_post_json(
             url,
             {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             },
+            headers={"x-goog-api-key": harness["gemini_key"].strip()},
+            timeout=300,
         )
-        return resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+        cand = (resp.get("candidates") or [{}])[0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        text = "".join(x.get("text", "") for x in parts if not x.get("thought"))
+        return _checked_reply(text, cand.get("finishReason") or "")
 
     if p in ("openai", "openrouter", "custom"):
         if p == "openai":
@@ -1547,8 +1670,10 @@ def call_any_model(
                 ],
             },
             headers={"Authorization": f"Bearer {key}"},
+            timeout=300,
         )
-        return resp["choices"][0]["message"]["content"].strip()
+        choice = (resp.get("choices") or [{}])[0]
+        return _checked_reply((choice.get("message") or {}).get("content"), choice.get("finish_reason") or "")
 
     if p in ("claude-cli", "gemini-cli", "codex-cli"):
         bin_map = {
@@ -1632,6 +1757,113 @@ def pick_strongest_provider(harness: dict, spoken_hint: str = "") -> tuple[str, 
     return ("ollama", pick_local_model())
 
 
+# The same rules as `is_dangerous_command` in crates/vibe-core/src/agent.rs: change both together.
+_BLOCKED_TEXT = (
+    ":(){", ":() {", "ai-harness.json", "ai-env.sh", ".ssh/id_", ".aws/credentials", ".gnupg/",
+    ".git-credentials", "of=/dev/", "/etc/sudoers", "/etc/shadow",
+)
+_BLOCKED_PROGRAMS = {
+    "wipefs", "fdisk", "sfdisk", "cfdisk", "gdisk", "sgdisk", "parted", "shred", "blkdiscard",
+    "ntfsresize", "resize2fs", "cryptsetup", "efibootmgr", "grub-install", "shutdown", "poweroff",
+    "reboot", "halt", "init", "telinit", "koda-installer", "vetra-prep-disk",
+}
+_COMMAND_WRAPPERS = {
+    "sudo", "doas", "env", "nohup", "timeout", "time", "command", "exec", "nice", "setsid", "xargs", "busybox",
+    "bash", "sh", "zsh", "dash", "eval", "then", "do", "else", "if", "while", "until", "!",
+}
+_SYSTEM_DIRS = {
+    "bin", "boot", "dev", "efi", "etc", "home", "lib", "lib64", "media", "mnt", "opt", "proc",
+    "root", "run", "sbin", "srv", "sys", "usr", "var",
+}
+
+
+def _is_critical_target(raw: str) -> bool:
+    """True for `/`, the home folder, the current folder as a whole, and system directories."""
+    t = raw.replace("${home}", "~").replace("$home", "~")
+    home = str(Path.home()).lower()
+    if len(home) > 1 and (t == home or t.startswith(home + "/")):
+        t = "~" + t[len(home):]
+    base = re.sub(r"/+", "/", t).rstrip("*").rstrip("/")
+    while base.endswith("/."):
+        base = base[:-2]
+    if base in ("", "~", ".", "..") or base.startswith("../"):
+        return True
+    if base.startswith("~/"):
+        return "/" not in base[2:]
+    if base.startswith("/"):
+        parts = base[1:].split("/")
+        return len(parts) <= 3 if parts[0] == "home" else parts[0] in _SYSTEM_DIRS
+    return False
+
+
+def is_dangerous_command(cmd: str) -> bool:
+    """A safety belt against a model's mistakes, not a sandbox."""
+    low = cmd.lower().replace("\\\n", " ")
+    if any(b in low for b in _BLOCKED_TEXT):
+        return True
+    flat = low.replace('"', " ").replace("'", " ")
+    if re.search(r">\s*/dev/(sd|nvme|mmcblk|vd)", flat):
+        return True
+    for segment in re.split(r"[;|&\n()`{]", flat):
+        words = segment.split()
+        while words:
+            w = words[0]
+            assignment = "=" in w and not w.startswith(("-", "/"))
+            if w.rsplit("/", 1)[-1] in _COMMAND_WRAPPERS or w.startswith("-") or assignment or w[0].isdigit():
+                words.pop(0)
+            else:
+                break
+        if not words:
+            continue
+        program, args = words[0].lstrip("\\").rsplit("/", 1)[-1], words[1:]
+        short = "".join(a for a in args if a.startswith("-") and not a.startswith("--"))
+        recursive = "r" in short or "--recursive" in args
+        critical = any(_is_critical_target(a) for a in args if not a.startswith("-"))
+        if program in _BLOCKED_PROGRAMS or program.startswith(("mkfs", "mkswap")):
+            return True
+        if program in ("rm", "chmod", "chown", "chgrp") and recursive and critical:
+            return True
+        if program == "find" and critical and ("-delete" in args or "-exec rm" in " ".join(args)):
+            return True
+        if program == "systemctl" and {"poweroff", "reboot", "halt", "kexec", "rescue", "emergency"} & set(args):
+            return True
+    return False
+
+
+def _port_answers(port: int) -> bool:
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(0.3)
+                if s.connect_ex((host, port)) == 0:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _load_servers() -> list[dict]:
+    try:
+        data = json.loads(SERVERS_PATH.read_text())
+        return [s for s in data if isinstance(s, dict)]
+    except Exception:
+        return []
+
+
+def _stop_own_server(port: int) -> None:
+    """Ends the server that an earlier turn started on this port (never another program)."""
+    for s in _load_servers():
+        pid = s.get("pid")
+        if s.get("port") == port and isinstance(pid, int) and pid > 1:
+            try:
+                # Servers lead their own process group; a reused PID normally does not
+                if os.getpgid(pid) == pid and Path(f"/proc/{pid}").stat().st_uid == os.getuid():
+                    os.killpg(pid, signal.SIGTERM)
+                    time.sleep(0.5)
+            except OSError:
+                pass
+
+
 def _safe_ws_path(workspace: Path, raw_rel: str) -> Path | None:
     rel = str(raw_rel or "").lstrip("/")
     if not rel or rel == ".":
@@ -1690,20 +1922,31 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
 
         if tool == "run_command":
             cmd = str(args.get("command") or args.get("cmd") or "").strip()
-            if any(bad in cmd for bad in ("rm -rf /", "mkfs", "dd if=", ":(){")):
-                return {"tool": tool, "target": cmd, "ok": False, "output": "Blocked destructive command."}
-            res = subprocess.run(
-                ["timeout", "-k", "5s", "60s", "bash", "-c", cmd],
-                cwd=str(workspace),
-                capture_output=True,
-                text=True,
-            )
-            out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()[:2000]
-            return {"tool": tool, "target": cmd, "ok": res.returncode == 0, "output": out or f"exit {res.returncode}"}
+            if not cmd or is_dangerous_command(cmd):
+                return {"tool": tool, "target": cmd, "ok": False, "output": "Empty or blocked destructive command."}
+            # Into a file, not a pipe: with a pipe, `some-server &` would block this turn forever
+            with tempfile.TemporaryFile() as cap:
+                res = subprocess.run(
+                    ["timeout", "-k", "5s", "120s", "bash", "-c", cmd],
+                    cwd=str(workspace),
+                    stdin=subprocess.DEVNULL,
+                    stdout=cap,
+                    stderr=subprocess.STDOUT,
+                )
+                size = cap.seek(0, os.SEEK_END)
+                cap.seek(0)
+                out = cap.read(1000) if size > 3000 else cap.read()
+                if size > 3000:
+                    cap.seek(size - 2000)
+                    out += b"\n[...]\n" + cap.read()
+            text = out.decode("utf-8", errors="replace").strip() or f"exit {res.returncode}"
+            if res.returncode in (124, 137):
+                text += "\n[Stopped after 120 seconds. Use start_server for long-running programs.]"
+            return {"tool": tool, "target": cmd, "ok": res.returncode == 0, "output": text}
 
         if tool == "start_server":
             cmd = str(args.get("command") or args.get("cmd") or "").strip()
-            if not cmd or any(bad in cmd for bad in ("rm -rf /", "mkfs", "dd if=", ":(){")):
+            if not cmd or is_dangerous_command(cmd):
                 return {"tool": tool, "target": cmd, "ok": False, "output": "Invalid or blocked server command."}
             port = int(args.get("port", 8080))
             if not (1024 <= port <= 65535):
@@ -1719,7 +1962,14 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                         break
             if not has_app:
                 return {"tool": tool, "target": f"http://localhost:{port}", "ok": False, "output": "BLOCKED: Workspace has no app files (no index.html / package.json). Call write_file first!"}
-            log_path = f"/tmp/vetra-agent-srv-{port}.log"
+            # Python's test server listens on the whole network unless told otherwise
+            if "http.server" in cmd and "--bind" not in cmd and " -b " not in cmd:
+                cmd = cmd.replace("http.server", "http.server --bind 127.0.0.1", 1)
+            # Whatever already answers on this port would pass the check below as if it were ours
+            _stop_own_server(port)
+            if _port_answers(port):
+                return {"tool": tool, "target": f":{port}", "ok": False, "output": f"Port {port} is already used by another program. Choose another port."}
+            log_path = str(_RT_DIR / f"vetra-agent-srv-{port}.log")
             with open(log_path, "wb") as lf:
                 proc = subprocess.Popen(
                     ["bash", "-c", cmd],
@@ -1732,13 +1982,17 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
             url = f"http://localhost:{port}"
             # Verify TCP bind + real HTTP 200 (not an empty directory listing!)
             verified_code, verified_body = 0, ""
-            for _ in range(25):
+            deadline = time.monotonic() + 20  # Vite and Next.js need more than a few seconds at first
+            while time.monotonic() < deadline:
                 time.sleep(0.2)
                 try:
-                    with urllib.request.urlopen(url, timeout=1.5) as r:
+                    with urllib.request.urlopen(url, timeout=10) as r:
                         verified_code = r.status
                         verified_body = r.read(2048).decode("utf-8", errors="ignore")
                         break
+                except urllib.error.HTTPError as e:
+                    verified_code = e.code  # it answers, with an error page
+                    break
                 except Exception:
                     if proc.poll() is not None:
                         break
@@ -1754,13 +2008,7 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                     pass
                 reason = "served an empty directory listing (missing index.html)" if "<title>Directory listing for" in verified_body else f"failed HTTP check (status={verified_code})"
                 return {"tool": tool, "target": url, "ok": False, "output": f"BLOCKED: Server on :{port} {reason}. {log_tail}"}
-            servers = []
-            if SERVERS_PATH.exists():
-                try:
-                    servers = json.loads(SERVERS_PATH.read_text())
-                except Exception:
-                    servers = []
-            servers = [s for s in servers if s.get("port") != port]
+            servers = [s for s in _load_servers() if s.get("port") != port]
             servers.append(
                 {
                     "port": port,
@@ -1771,18 +2019,18 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                     "log_path": log_path,
                 }
             )
-            tmp_srv = SERVERS_PATH.with_suffix(".json.tmp")
-            tmp_srv.write_text(json.dumps(servers, indent=2))
-            os.replace(tmp_srv, SERVERS_PATH)
+            write_atomic(SERVERS_PATH, json.dumps(servers, indent=2), 0o600)
             return {"tool": tool, "target": url, "ok": True, "output": f"Server VERIFIED LIVE (HTTP {verified_code}, {len(verified_body)}B) at {url} (PID {proc.pid})"}
 
         if tool == "open_url":
             url = str(args.get("url", "")).strip()
             if not url:
                 return {"tool": tool, "target": "", "ok": False, "output": "BLOCKED: open_url requires a real URL."}
+            if not url.startswith(("http://", "https://")):
+                return {"tool": tool, "target": url, "ok": False, "output": "Only http:// and https:// addresses can be opened."}
             if re.match(r"^https?://(?:localhost|127\.0\.0\.1)(?::(\d+))?", url):
                 try:
-                    with urllib.request.urlopen(url, timeout=2.0) as r:
+                    with urllib.request.urlopen(url, timeout=10) as r:
                         body = r.read(2048).decode("utf-8", errors="ignore")
                         if r.status >= 500 or "<title>Directory listing for" in body or len(body.strip()) < 20:
                             return {"tool": tool, "target": url, "ok": False, "output": f"BLOCKED: {url} is serving an empty/error page (HTTP {r.status}). Write real index.html first!"}
@@ -1797,7 +2045,7 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            return {"tool": tool, "target": url, "ok": True, "output": f"Verified live & opened {url} in Chromium"}
+            return {"tool": tool, "target": url, "ok": True, "output": f"Opened {url} in Chromium"}
 
         if tool == "open_app":
             app = str(args.get("app", "")).lower().strip()
@@ -1814,7 +2062,9 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                 "claude": ["claude-desktop"],
                 "zed": ["zed"],
             }
-            cmd = app_map.get(app, [app])
+            cmd = app_map.get(app)
+            if cmd is None:
+                return {"tool": tool, "target": app, "ok": False, "output": f"Unknown app. Known apps: {', '.join(app_map)}"}
             subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -1827,17 +2077,31 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
         if tool == "system_control":
             action = str(args.get("action", "")).lower()
             value = str(args.get("value", ""))
-            if action == "brightness":
-                subprocess.run(["/usr/local/bin/vetra-brightness", "set", value], check=False)
-                return {"tool": tool, "target": f"brightness {value}%", "ok": True, "output": f"Brightness set to {value}%"}
-            if action == "volume":
-                clean_v = value.rstrip("%").strip()
-                subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], check=False)
-                subprocess.run(["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", f"{clean_v}%"], check=False)
-                return {"tool": tool, "target": f"volume {clean_v}%", "ok": True, "output": f"Volume set to {clean_v}%"}
-            if action == "focus":
-                subprocess.run(["/usr/local/bin/koda-focus", "start", value or "25"], check=False)
-                return {"tool": tool, "target": f"focus {value or '25'}m", "ok": True, "output": "Focus mode started"}
+            if action in ("brightness", "volume"):
+                m = re.fullmatch(r"\s*(\d{1,3})\s*%?\s*", value)
+                if not m:
+                    return {"tool": tool, "target": action, "ok": False, "output": f"{action} needs a number from 0 to 100, not '{value}'"}
+                level = min(int(m[1]), 100)
+                if action == "brightness":
+                    cmds = [["/usr/local/bin/vetra-brightness", "set", str(max(level, 1))]]
+                else:
+                    cmds = [
+                        ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                        ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{level}%"],
+                    ]
+                what, done = f"{action} {level}%", f"{action.capitalize()} set to {level}%"
+            elif action == "focus":
+                minutes = value.strip() if value.strip().isdigit() else "25"
+                cmds = [["/usr/local/bin/koda-focus", "start", minutes]]
+                what, done = f"focus {minutes}m", "Focus mode started"
+            else:
+                cmds = []
+            for c in cmds:
+                res = subprocess.run(c, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=15)
+                if res.returncode != 0:
+                    return {"tool": tool, "target": what, "ok": False, "output": f"Did not work: {(res.stderr or '').strip()[:200] or c[0]}"}
+            if cmds:
+                return {"tool": tool, "target": what, "ok": True, "output": done}
             return {"tool": tool, "target": action, "ok": False, "output": f"Unknown system_control: {action}"}
 
         if tool == "delegate_model":
@@ -1874,15 +2138,29 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
         return {"tool": tool, "target": str(args), "ok": False, "output": str(e)}
 
 
+TOOL_NAMES = {
+    "write_file", "read_file", "list_files", "run_command", "start_server", "open_url", "open_app",
+    "system_control", "delegate_model", "remember", "recall_memory",
+}
+_FENCE = re.compile(r"```(\w*)[^\S\n]*\n?([\s\S]*?)```")
+
+
+def strip_tool_calls(text: str) -> str:
+    """Removes the tool calls from a reply, and keeps code that is part of the answer."""
+    text = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", text)
+    return _FENCE.sub(lambda m: "" if m[1] == "tool" or extract_tool_calls(m[0]) else m[0], text).strip()
+
+
 def extract_tool_calls(text: str) -> list[dict]:
     """Extracts JSON tool calls from ```tool``` blocks, <tool_call> tags, or inline JSON objects."""
     calls: list[dict] = []
 
     def _collect(obj: object) -> None:
         if isinstance(obj, dict):
-            if "tool" in obj:
+            # Only real tools: an answer may well contain JSON such as {"name": "my-package"}
+            if obj.get("tool") in TOOL_NAMES:
                 calls.append(obj)
-            elif "name" in obj:
+            elif obj.get("name") in TOOL_NAMES:
                 calls.append({"tool": obj["name"], "args": obj.get("arguments") or obj.get("args") or {}})
         elif isinstance(obj, list):
             for item in obj:
@@ -1990,6 +2268,7 @@ def run_jarvis_turn(
     recent_ctx = "\n".join(
         f"{m['role'].upper()}: {m['content'][:400]}" for m in history[-6:]
     )
+    note = ""
     prompt = user_text
     if swarm_plan:
         prompt = f"Architect Plan:\n{swarm_plan}\n\nNow execute and build:\n{user_text}"
@@ -2005,6 +2284,10 @@ def run_jarvis_turn(
         except Exception as e:
             # Graceful fallback to local Ollama if a cloud key failed
             if prov != "ollama":
+                if not local_models:
+                    return f"{prov} did not answer: {e}", tools_ran, f"{prov}:{model}"
+                note = f"{prov} did not answer ({str(e)[:160]}), so the local model replied instead. "
+                log_vetra_error("jarvis-harness", "CLOUD_FAILED", f"{prov}: {e}")
                 prov, model = "ollama", pick_local_model()
                 try:
                     reply = call_any_model(harness, prov, model, sys_prompt, prompt)
@@ -2034,11 +2317,12 @@ def run_jarvis_turn(
         final_reply = reply
 
     # Strip any leftover raw tool blocks from final spoken text
-    final_reply = re.sub(r"```(?:tool|json)?[\s\S]*?```", "", final_reply).strip()
+    final_reply = strip_tool_calls(final_reply)
     if not final_reply and tools_ran:
         ok_n = sum(1 for t in tools_ran if t["ok"])
         final_reply = f"Done. Executed {ok_n} of {len(tools_ran)} actions in your workspace."
 
+    final_reply = note + final_reply
     log_daily_memory(user_text, final_reply, f"{prov}:{model}")
     return final_reply, tools_ran, f"{prov}:{model}"
 
@@ -2089,7 +2373,7 @@ def save_to_studio_session(
             "tools_used": tools_ran,
         }
     )
-    path.write_text(json.dumps(sess, indent=2), encoding="utf-8")
+    write_atomic(path, json.dumps(sess, indent=2), 0o600)
 
 
 # ─── Interactive & Hands-Free Terminal Experience (Win + J) ──────────────────
@@ -2106,7 +2390,8 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
     print("\033[38;5;111m═══════════════════════════════════════════════════════════════\033[0m")
     print(f"  Voice     : {cfg['voice']} (EdgeTTS Streaming · rate {cfg['rate']})")
     print(f"  Workspace : {workspace}")
-    print(f"  Mode      : {'HANDS-FREE (say \"Jarvis ...\")' if hands_free else 'PUSH-TO-TALK (press Enter to speak, or type)'}")
+    mode = 'HANDS-FREE (say "Jarvis ...")' if hands_free else "PUSH-TO-TALK (press Enter to speak, or type)"
+    print(f"  Mode      : {mode}")
 
     mic = check_microphone()
     if not mic["ready"]:
@@ -2125,17 +2410,17 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
             user_text = ""
             if hands_free:
                 print("\033[90m[Listening for 'Jarvis'... Ctrl+C to pause]\033[0m", flush=True)
-                tmp_wav = str(Path(tempfile.gettempdir()) / f"vetra-wake-{os.getpid()}.wav")
+                tmp_wav = str(_RT_DIR / f"vetra-wake-{os.getpid()}.wav")
                 ok, _msg, _dur = record_voice_vad(tmp_wav, max_sec=8.0, silence_sec=1.0, start_timeout=10.0, log_silence=False)
                 if not ok:
                     Path(tmp_wav).unlink(missing_ok=True)
-                    if "No audio recorder" in _msg:
+                    if "recorder found" in _msg:
                         print(f"\033[31m{_msg}\033[0m")
                         hands_free = False
                     else:
                         time.sleep(0.4)
                     continue
-                ok_t, heard = transcribe_wav(tmp_wav, cfg.get("whisper_model", "base"))
+                ok_t, heard = transcribe_wav(tmp_wav, cfg.get("whisper_model", "base"), log_silence=False)
                 Path(tmp_wav).unlink(missing_ok=True)
                 if not ok_t:
                     continue
@@ -2154,7 +2439,7 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                     if cfg.get("chimes", True):
                         play_chime("wake")
                     asyncio.run(speak_streaming("Yes?"))
-                    cmd_wav = str(Path(tempfile.gettempdir()) / f"vetra-cmd-{os.getpid()}.wav")
+                    cmd_wav = str(_RT_DIR / f"vetra-cmd-{os.getpid()}.wav")
                     ok2, msg2, _ = record_voice_vad(cmd_wav, max_sec=cfg["max_listen_sec"], silence_sec=cfg["silence_sec"])
                     if ok2:
                         ok_t2, user_text = transcribe_wav(cmd_wav, cfg.get("whisper_model", "base"))
@@ -2173,7 +2458,7 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                     if cfg.get("chimes", True):
                         play_chime("start")
                     print("\033[32m● Listening... speak now (auto-stops on pause)\033[0m", flush=True)
-                    wav_path = str(Path(tempfile.gettempdir()) / f"vetra-ptt-{os.getpid()}.wav")
+                    wav_path = str(_RT_DIR / f"vetra-ptt-{os.getpid()}.wav")
                     ok, msg, dur = record_voice_vad(
                         wav_path, max_sec=cfg["max_listen_sec"], silence_sec=cfg["silence_sec"]
                     )
@@ -2265,6 +2550,7 @@ def main() -> None:
     parser.add_argument("--ask", type=str, help="Run one agentic Jarvis turn and speak the answer")
     parser.add_argument("--workspace", type=str, default=None)
     parser.add_argument("--interactive", action="store_true", help="Launch Push-to-Talk Jarvis terminal")
+    parser.add_argument("--no-chime", action="store_true", help="With --listen: no sound at the start")
     parser.add_argument("--hands-free", action="store_true", help="Launch Hands-Free wake-word Jarvis")
     args = parser.parse_args()
 
@@ -2290,9 +2576,9 @@ def main() -> None:
 
     if args.listen:
         cfg = load_jarvis_cfg()
-        if cfg.get("chimes", True):
+        if cfg.get("chimes", True) and not args.no_chime:
             play_chime("start")
-        wav_path = str(Path(tempfile.gettempdir()) / f"vetra-listen-{os.getpid()}.wav")
+        wav_path = str(_RT_DIR / f"vetra-listen-{os.getpid()}.wav")
         ok, msg, dur_ms = record_voice_vad(
             wav_path, max_sec=args.max_sec, silence_sec=args.silence_sec
         )

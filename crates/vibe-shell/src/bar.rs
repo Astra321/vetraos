@@ -4,7 +4,7 @@ mod toplevels;
 
 use chrono::Local;
 use iced::widget::{
-    button, column, container, horizontal_space, image, mouse_area, row, text, tooltip, Space,
+    button, column, container, image, mouse_area, row, text, tooltip, Space,
 };
 use iced::{event, mouse, Alignment, Color, Element, Event, Length, Subscription, Task, Theme};
 use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
@@ -24,17 +24,15 @@ use theme::{
 use toplevels::{window_matches_pinned, ToplevelTracker, WindowInfo};
 use vibe_core::ai_monitor::{sample_ai_radar, AiRadarSnapshot};
 use vibe_core::apps::{default_apps, AppEntry};
-use vibe_core::clipboard::{load_clipboard_history, poll_and_record_clipboard};
+use vibe_core::clipboard::ClipRecorder;
+use vibe_core::notices::unread_count;
+use vibe_core::runtime::runtime_path;
 use vibe_core::ports::{scan_dev_ports, ActivePort};
 use vibe_core::system_controls::{read_battery_status, read_focus_remaining, BatteryInfo};
 use vibe_core::telemetry::{SystemSnapshot, TelemetryMonitor};
 
-const PANEL_PID_FILE: &str = "/tmp/koda-panel.pid";
-const PANEL_MODE_FILE: &str = "/tmp/koda-panel.mode";
-const WIN_CMD_FILE: &str = "/tmp/koda-win.cmd";
-const WIN_LIST_FILE: &str = "/tmp/koda-windows.json";
 
-/// KodaOS 2.0 Obsidian — Slim native Wayland wlr-layer-shell Smooth taskbar.
+/// VetraOS — Slim native Wayland wlr-layer-shell Smooth taskbar.
 /// - Pure transparent vector Koda prism emblem + real full-color app icons
 /// - Left-Click app icon: Focus / Unminimize / Minimize (or Launch if closed)
 /// - Right-Click app icon: Cursor-anchored context menu (New Window / Focus / Minimize / Close)
@@ -78,6 +76,7 @@ struct BgTelemetry {
     ai_radar: AiRadarSnapshot,
     battery: Option<BatteryInfo>,
     focus_remaining: Option<String>,
+    unread: usize,
 }
 
 struct KodaBar {
@@ -91,25 +90,37 @@ struct KodaBar {
     ai_radar: AiRadarSnapshot,
     battery: Option<BatteryInfo>,
     focus_remaining: Option<String>,
+    unread: usize,
     active_panel: Option<String>,
     cursor_x: f32,
     clock_str: String,
     date_str: String,
-    last_win_count: usize,
+    last_published: String,
 }
 
 fn start_background_sampler(bg: Arc<Mutex<BgTelemetry>>) {
     thread::spawn(move || {
         let mut telemetry = TelemetryMonitor::new();
-        let mut clipboard_history = load_clipboard_history();
+        let mut clipboard = ClipRecorder::default();
         let mut tick: u32 = 0;
+        let mut warned: u8 = 100;
 
         loop {
             let snapshot = telemetry.sample();
             let active_ports = scan_dev_ports();
             let battery = read_battery_status();
+            if let Some(b) = &battery {
+                if let Some(level) = battery_warning(b.percent, b.charging, &mut warned) {
+                    notify(
+                        if level == 5 { "critical" } else { "normal" },
+                        "Battery is low",
+                        &format!("{}% left. Connect the charger.", b.percent),
+                    );
+                }
+            }
             let focus_remaining = read_focus_remaining();
-            poll_and_record_clipboard(&mut clipboard_history);
+            clipboard.poll();
+            let unread = (tick % 3 == 0).then(unread_count);
             let ai_radar = if tick % 3 == 0 {
                 Some(sample_ai_radar())
             } else {
@@ -121,6 +132,9 @@ fn start_background_sampler(bg: Arc<Mutex<BgTelemetry>>) {
                 guard.active_ports = active_ports;
                 guard.battery = battery;
                 guard.focus_remaining = focus_remaining;
+                if let Some(n) = unread {
+                    guard.unread = n;
+                }
                 if let Some(ai) = ai_radar {
                     guard.ai_radar = ai;
                 }
@@ -133,25 +147,25 @@ fn start_background_sampler(bg: Arc<Mutex<BgTelemetry>>) {
 }
 
 fn read_running_panel_mode() -> Option<String> {
-    let pid_str = fs::read_to_string(PANEL_PID_FILE).ok()?;
+    let pid_str = fs::read_to_string(runtime_path("koda-panel.pid")).ok()?;
     let pid = pid_str.trim();
     if pid.is_empty() {
         return None;
     }
     if PathBuf::from(format!("/proc/{pid}")).exists() {
-        fs::read_to_string(PANEL_MODE_FILE)
+        fs::read_to_string(runtime_path("koda-panel.mode"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     } else {
-        let _ = fs::remove_file(PANEL_PID_FILE);
-        let _ = fs::remove_file(PANEL_MODE_FILE);
+        let _ = fs::remove_file(runtime_path("koda-panel.pid"));
+        let _ = fs::remove_file(runtime_path("koda-panel.mode"));
         None
     }
 }
 
 fn kill_existing_panel() {
-    if let Ok(pid_str) = fs::read_to_string(PANEL_PID_FILE) {
+    if let Ok(pid_str) = fs::read_to_string(runtime_path("koda-panel.pid")) {
         let pid = pid_str.trim();
         if let Ok(pid_num) = pid.parse::<u32>() {
             let comm = fs::read_to_string(format!("/proc/{pid_num}/comm")).unwrap_or_default();
@@ -167,8 +181,8 @@ fn kill_existing_panel() {
             }
         }
     }
-    let _ = fs::remove_file(PANEL_PID_FILE);
-    let _ = fs::remove_file(PANEL_MODE_FILE);
+    let _ = fs::remove_file(runtime_path("koda-panel.pid"));
+    let _ = fs::remove_file(runtime_path("koda-panel.mode"));
 }
 
 fn spawn_panel(mode: &str, anchor_x: Option<i32>) {
@@ -176,7 +190,7 @@ fn spawn_panel(mode: &str, anchor_x: Option<i32>) {
         .create(true)
         .write(true)
         .truncate(true)
-        .open("/tmp/koda-panel.log")
+        .open(runtime_path("koda-panel.log"))
         .ok();
     let log_err = log_out.as_ref().and_then(|f| f.try_clone().ok());
 
@@ -197,20 +211,78 @@ fn spawn_panel(mode: &str, anchor_x: Option<i32>) {
     }
 
     if let Ok(mut child) = cmd.spawn() {
-        let _ = fs::write(PANEL_PID_FILE, child.id().to_string());
-        let _ = fs::write(PANEL_MODE_FILE, mode);
+        let _ = fs::write(runtime_path("koda-panel.pid"), child.id().to_string());
+        let _ = fs::write(runtime_path("koda-panel.mode"), mode);
         thread::spawn(move || { let _ = child.wait(); });
     }
 }
 
-fn publish_windows_for_spotlight(windows: &[WindowInfo]) {
+/// Writes the window list only when it changed (also when just a title changed).
+fn publish_windows_for_spotlight(windows: &[WindowInfo], last: &mut String) {
     let mut lines = Vec::with_capacity(windows.len());
     for w in windows {
         let clean_title = w.title.replace('\t', " ").replace('\n', " ");
         let clean_app = w.app_id.replace('\t', " ").replace('\n', " ");
         lines.push(format!("{}\t{}\t{}", w.id, clean_app, clean_title));
     }
-    let _ = fs::write(WIN_LIST_FILE, lines.join("\n"));
+    let now = lines.join("\n");
+    if now != *last && fs::write(runtime_path("koda-windows.json"), &now).is_ok() {
+        *last = now;
+    }
+}
+
+/// Starts a program and waits for it in the background, so it never stays behind as a zombie.
+fn launch(cmd: &str, args: &[String]) -> bool {
+    match Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(e) => {
+            // The dock has no place for text, so the person learns it from a notification
+            notify("critical", "Could not open the app", &format!("{cmd}: {e}"));
+            false
+        }
+    }
+}
+
+fn notify(urgency: &str, title: &str, body: &str) {
+    if let Ok(mut child) = Command::new("notify-send")
+        .args(["-a", "VetraOS", "-u", urgency, title, body])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+/// The level to warn about now (15, then 5), or `None`. `warned` is the last level warned about.
+fn battery_warning(percent: u8, charging: bool, warned: &mut u8) -> Option<u8> {
+    if charging || percent > 20 {
+        *warned = 100;
+        return None;
+    }
+    let level = match percent {
+        0..=5 => 5,
+        6..=15 => 15,
+        _ => return None,
+    };
+    if level < *warned {
+        *warned = level;
+        return Some(level);
+    }
+    None
 }
 
 impl Application for KodaBar {
@@ -239,11 +311,12 @@ impl Application for KodaBar {
                 ai_radar: AiRadarSnapshot::default(),
                 battery: read_battery_status(),
                 focus_remaining: read_focus_remaining(),
+                unread: 0,
                 active_panel: None,
                 cursor_x: 0.0,
                 clock_str: now.format("%H:%M").to_string(),
                 date_str: now.format("%b %d").to_string(),
-                last_win_count: 999,
+                last_published: String::from("\0"),
             },
             Task::none(),
         )
@@ -275,8 +348,8 @@ impl Application for KodaBar {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
-                if let Ok(cmd) = fs::read_to_string(WIN_CMD_FILE) {
-                    let _ = fs::remove_file(WIN_CMD_FILE);
+                if let Ok(cmd) = fs::read_to_string(runtime_path("koda-win.cmd")) {
+                    let _ = fs::remove_file(runtime_path("koda-win.cmd"));
                     let trimmed = cmd.trim();
                     if let Some(id_s) = trimmed.strip_prefix("focus:") {
                         if let Ok(id) = id_s.parse::<u64>() {
@@ -294,10 +367,7 @@ impl Application for KodaBar {
                 }
 
                 self.windows = self.tracker.snapshot();
-                if self.windows.len() != self.last_win_count {
-                    self.last_win_count = self.windows.len();
-                    publish_windows_for_spotlight(&self.windows);
-                }
+                publish_windows_for_spotlight(&self.windows, &mut self.last_published);
                 self.active_panel = read_running_panel_mode();
                 if let Ok(guard) = self.bg.lock() {
                     self.snapshot = guard.snapshot.clone();
@@ -305,6 +375,7 @@ impl Application for KodaBar {
                     self.ai_radar = guard.ai_radar.clone();
                     self.battery = guard.battery.clone();
                     self.focus_remaining = guard.focus_remaining.clone();
+                    self.unread = guard.unread;
                 }
                 let now = Local::now();
                 self.clock_str = now.format("%H:%M").to_string();
@@ -314,7 +385,7 @@ impl Application for KodaBar {
                 self.cursor_x = x;
             }
             Message::TogglePanel(mode) => {
-                publish_windows_for_spotlight(&self.windows);
+                publish_windows_for_spotlight(&self.windows, &mut self.last_published);
                 let current = read_running_panel_mode();
                 kill_existing_panel();
                 if current.as_deref() == Some(mode.as_str()) {
@@ -333,33 +404,21 @@ impl Application for KodaBar {
             Message::TriggerSnip => {
                 kill_existing_panel();
                 self.active_panel = None;
-                let _ = Command::new("/usr/local/bin/koda-snip")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                launch("/usr/local/bin/koda-snip", &[]);
             }
             Message::LaunchJarvis => {
                 kill_existing_panel();
                 self.active_panel = None;
-                let launched_hud = Command::new("/usr/local/bin/vetra-jarvis-hud")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .is_ok();
-                if !launched_hud {
-                    let _ = Command::new("alacritty")
-                        .args([
-                            "--title",
-                            "Vetra J.A.R.V.I.S. · Voice Assistant",
-                            "-e",
-                            "/usr/local/bin/vetra-jarvis",
-                        ])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                if !launch("/usr/local/bin/vetra-jarvis-hud", &[]) {
+                    launch(
+                        "alacritty",
+                        &[
+                            "--title".into(),
+                            "Vetra J.A.R.V.I.S. · Voice Assistant".into(),
+                            "-e".into(),
+                            "/usr/local/bin/vetra-jarvis".into(),
+                        ],
+                    );
                 }
             }
             Message::ClickPinnedApp(app_id) => {
@@ -386,12 +445,7 @@ impl Application for KodaBar {
                 } else if let Some(app) = self.pinned_apps.iter().find(|a| a.id == app_id) {
                     kill_existing_panel();
                     self.active_panel = None;
-                    let _ = Command::new(&app.command)
-                        .args(&app.args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                    launch(&app.command, &app.args);
                 }
             }
             Message::RightClickPinnedApp(app_id) => {
@@ -443,7 +497,7 @@ impl Application for KodaBar {
                 .height(Length::Fixed(25.0))
                 .into()
         } else {
-            text("❖").size(17).color(Color::WHITE).into()
+            text("V").size(17).color(Color::WHITE).into()
         };
 
         let left_btn = mouse_area(
@@ -698,7 +752,7 @@ impl Application for KodaBar {
             .style(glass_island_style);
 
         // 4. Right Control Island — Focus Timer + Battery % + RAM/GPU + Clock
-        //    Left-click = Control Center 2.0 | Right-click = KodaOS Settings GUI
+        //    Left-click = Control Center | Right-click = Settings
         let qs_active = matches!(self.active_panel.as_deref(), Some("qs" | "settings"));
         let ntsync_dot = if self.snapshot.ntsync_ready {
             ACCENT_EMERALD
@@ -754,10 +808,21 @@ impl Application for KodaBar {
                     .color(bat_col),
             );
         }
-        right_items = right_items
-            .push(Space::with_width(4))
-            .push(text(&self.clock_str).size(12))
-            .push(text(&self.date_str).size(10).color(TEXT_MUTED));
+        // The clock opens notifications and the calendar
+        let notices_active = self.active_panel.as_deref() == Some("notices");
+        let mut clock = row![
+            text(&self.clock_str).size(12),
+            text(&self.date_str).size(10).color(TEXT_MUTED),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if self.unread > 0 {
+            clock = clock.push(text(format!("{} new", self.unread.min(99))).size(10).color(ACCENT_SKY));
+        }
+        let clock_btn = button(clock)
+            .padding([7, 11])
+            .style(move |t, s| ghost_pill_style(t, s, notices_active))
+            .on_press(Message::TogglePanel("notices".into()));
 
         let right_btn = mouse_area(
             button(right_items)
@@ -767,7 +832,7 @@ impl Application for KodaBar {
         )
         .on_right_press(Message::TogglePanel("settings".into()));
 
-        let right_island = container(right_btn).padding([3, 4]).style(glass_island_style);
+        let right_island = container(row![right_btn, clock_btn].spacing(2)).padding([3, 4]).style(glass_island_style);
 
         container(
             row![
@@ -808,5 +873,24 @@ fn shorten(s: &str, max: usize) -> String {
     } else {
         let cut: String = s.chars().take(max.saturating_sub(1)).collect();
         format!("{cut}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::battery_warning;
+
+    #[test]
+    fn battery_warns_once_per_level_and_again_after_charging() {
+        let mut w = 100;
+        let mut run = |p, c| battery_warning(p, c, &mut w);
+        assert_eq!(run(30, false), None);
+        assert_eq!(run(16, false), None);
+        assert_eq!(run(15, false), Some(15));
+        assert_eq!(run(14, false), None);
+        assert_eq!(run(5, false), Some(5));
+        assert_eq!(run(4, false), None);
+        assert_eq!(run(4, true), None);
+        assert_eq!(run(4, false), Some(5));
     }
 }

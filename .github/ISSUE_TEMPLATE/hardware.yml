@@ -1,0 +1,57 @@
+name: Hardware report
+description: Tell us how VetraOS runs on your computer
+title: "[Hardware] "
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: This issue is public. The live USB stick is enough, nothing has to be installed.
+  - type: input
+    id: model
+    attributes:
+      label: Computer
+      placeholder: Lenovo ThinkPad T14 Gen 3 (AMD)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VetraOS version
+      description: Settings, System, or the command `cat /etc/vetraos-version`
+    validations:
+      required: true
+  - type: dropdown
+    id: how
+    attributes:
+      label: How did you run it?
+      options: [Live USB stick, Installed, Virtual machine]
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works?
+      description: Leave open what does not work or what you did not try, and say which below.
+      options:
+        - label: Starts to the desktop
+        - label: Graphics in full resolution
+        - label: Wi-Fi
+        - label: Bluetooth
+        - label: Sound
+        - label: Microphone
+        - label: Brightness keys
+        - label: Sleep and wake up
+        - label: Second screen
+        - label: Local AI uses the graphics card
+  - type: textarea
+    id: problems
+    attributes:
+      label: What does not work, or what did you not try?
+  - type: textarea
+    id: log
+    attributes:
+      label: Hardware log
+      description: The content of `/var/log/vetra-hw-detect.log`. Read it first and remove what you do not want to publish.
+      render: text
+    validations:
+      required: true

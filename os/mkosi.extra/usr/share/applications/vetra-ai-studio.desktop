@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Vetra AI Studio
-Comment=Two-Sided Local Agentic AI Chat & Coding Workspace (Ollama + GTX 1650)
+Comment=Two-Sided Local Agentic AI Chat & Coding Workspace (Ollama and cloud models)
 Exec=/usr/local/bin/vetra-ai-studio
 Icon=/usr/share/kodaos/icons/koda.png
 Terminal=false

@@ -8,20 +8,21 @@ use iced::{window, Alignment, Background, Border, Color, Element, Length, Subscr
 use jarvis_orb::{JarvisOrb, OrbMode};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use theme::{
     badge_chip_style, bento_card_style, danger_close_style, glass_input_style, pill_button_style,
-    slim_scroll_style, ACCENT_AMBER, ACCENT_EMERALD, ACCENT_SKY, ACCENT_VIOLET, BG_CANVAS,
+    slim_scroll_style, ACCENT_AMBER, ACCENT_SKY, ACCENT_VIOLET, BG_CANVAS,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use vibe_core::agent::{
     default_workspace, load_all_sessions, new_session, run_chat_turn, AgentMode, ChatSession,
 };
 use vibe_core::jarvis::{
-    check_microphone, fix_microphone, listen_once, load_jarvis_config, read_jarvis_live_state,
-    speak_async, stop_speaking, write_jarvis_live_state, JarvisConfig, JarvisLiveState,
+    check_microphone, fix_microphone, listen_once, listen_quietly, load_jarvis_config, read_jarvis_live_state,
+    spoken_to_jarvis, stop_speaking, write_jarvis_live_state, JarvisConfig, JarvisLiveState,
     ListenResult, MicStatus,
 };
+use vibe_core::turn::{run_in_turn, TurnHandle};
 use vibe_core::memory::{
     build_memory_context, ensure_vault, open_vault_in_obsidian, remember, vault_stats, VaultStats,
 };
@@ -72,11 +73,28 @@ where
     })
 }
 
+/// After an answer, a follow-up question needs no "Jarvis" for this long.
+const FOLLOW_UP: Duration = Duration::from_secs(12);
+
+/// Starts the next round of hands-free mode after a short pause.
+fn listen_again(after_ms: u64) -> Task<Message> {
+    spawn_bg(
+        move || {
+            thread::sleep(Duration::from_millis(after_ms));
+            Message::AutoListen
+        },
+        Message::StopSpeech,
+    )
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
+    StopTurn,
     LoadedInit(MicStatus, VaultStats),
     StartListen,
+    /// The next round of hands-free mode; does nothing when it was turned off in the meantime
+    AutoListen,
     ListenDone(ListenResult),
     SpeechDone(Result<(), String>),
     ToggleHandsFree,
@@ -112,6 +130,15 @@ struct JarvisHud {
     quick_mem: String,
     busy: bool,
     mic_fixing: bool,
+    /// Set by Mute: what the running recording hears must not be acted on
+    discard_recording: bool,
+    turn: TurnHandle,
+    /// An AI answer is being worked on, as opposed to listening
+    answering: bool,
+    /// Until then hands-free mode takes everything as meant for Jarvis
+    follow_up_until: Option<Instant>,
+    /// The running recording may be taken without the name: it was started by hand or follows an answer
+    addressed: bool,
     consecutive_listen_errors: u8,
 }
 
@@ -151,6 +178,11 @@ impl JarvisHud {
             quick_mem: String::new(),
             busy: false,
             mic_fixing: false,
+            discard_recording: false,
+            turn: TurnHandle::new(""),
+            answering: false,
+            follow_up_until: None,
+            addressed: false,
             consecutive_listen_errors: 0,
         };
 
@@ -165,12 +197,44 @@ impl JarvisHud {
         iced::time::every(Duration::from_millis(30)).map(|_| Message::Tick)
     }
 
+    /// `addressed`: what is heard is meant for Jarvis even without its name.
+    fn start_listening(&mut self, addressed: bool) -> Task<Message> {
+        self.busy = true;
+        self.addressed = addressed;
+        self.discard_recording = false;
+        self.orb_mode = OrbMode::Listening;
+        self.status_line = if addressed {
+            "Listening on PipeWire Mic... speak naturally (auto-stops on pause)".into()
+        } else {
+            format!("Hands-free: waiting for \"{}\"", self.jarvis_cfg.wake_word)
+        };
+        write_jarvis_live_state(&JarvisLiveState {
+            mode: "listening".into(),
+            level: 0.25,
+            ..Default::default()
+        });
+        spawn_bg(
+            move || {
+                vibe_core::jarvis::stop_speaking_sync();
+                Message::ListenDone(if addressed { listen_once() } else { listen_quietly() })
+            },
+            Message::ListenDone(ListenResult {
+                ok: false,
+                text: String::new(),
+                error: "Voice capture worker crashed.".into(),
+                duration_ms: 0,
+            }),
+        )
+    }
+
     fn dispatch_prompt(&mut self, prompt: String) -> Task<Message> {
         let clean = prompt.trim().to_string();
         if clean.is_empty() || self.busy {
             return Task::none();
         }
         self.busy = true;
+        self.answering = true;
+        self.turn = TurnHandle::new(&self.session.id);
         self.last_heard = clean.clone();
         self.orb_mode = if self.swarm_mode {
             OrbMode::Building
@@ -205,9 +269,10 @@ impl JarvisHud {
             memories: recalled.clone(),
         });
 
+        let turn = self.turn.clone();
         spawn_bg(
             move || {
-                let updated = run_chat_turn(sess, clean);
+                let updated = run_in_turn(&turn, || run_chat_turn(sess, clean));
                 Message::TurnDone(updated, recalled, vault_stats())
             },
             Message::TurnError("AI turn crashed unexpectedly (error logged to telemetry).".into()),
@@ -218,6 +283,17 @@ impl JarvisHud {
         match msg {
             Message::Tick => {
                 self.phase = (self.phase + 0.045) % 628.0;
+                if self.answering {
+                    let (written, step) = self.turn.progress();
+                    if !step.is_empty() && !self.turn.is_stopped() {
+                        self.status_line = step;
+                    }
+                    let skip = written.chars().count().saturating_sub(700);
+                    let tail: String = written.chars().skip(skip).collect();
+                    if !tail.trim().is_empty() {
+                        self.last_reply = tail;
+                    }
+                }
                 if self.orb_mode == OrbMode::Listening || self.orb_mode == OrbMode::Speaking {
                     let live = read_jarvis_live_state();
                     let safe_lvl = if live.level.is_finite() {
@@ -244,36 +320,37 @@ impl JarvisHud {
                     self.vault.total_notes
                 );
                 if self.hands_free {
-                    return self.update(Message::StartListen);
+                    return self.update(Message::AutoListen);
+                }
+            }
+            Message::AutoListen => {
+                if self.hands_free && !self.busy {
+                    return self.start_listening(self.follow_up_until.is_some_and(|t| Instant::now() < t));
+                }
+            }
+            Message::StopTurn => {
+                if self.answering {
+                    self.turn.stop();
+                    self.status_line = "Stopping...".into();
                 }
             }
             Message::StartListen => {
-                if self.busy {
-                    return Task::none();
+                if !self.busy {
+                    return self.start_listening(true);
                 }
-                self.busy = true;
-                self.orb_mode = OrbMode::Listening;
-                self.status_line = "Listening on PipeWire Mic... speak naturally (auto-stops on pause)".into();
-                write_jarvis_live_state(&JarvisLiveState {
-                    mode: "listening".into(),
-                    level: 0.25,
-                    ..Default::default()
-                });
-                return spawn_bg(
-                    || {
-                        vibe_core::jarvis::stop_speaking_sync();
-                        Message::ListenDone(listen_once())
-                    },
-                    Message::ListenDone(ListenResult {
-                        ok: false,
-                        text: String::new(),
-                        error: "Voice capture worker crashed.".into(),
-                        duration_ms: 0,
-                    }),
-                );
             }
             Message::ListenDone(res) => {
                 self.busy = false;
+                if std::mem::take(&mut self.discard_recording) {
+                    self.orb_mode = OrbMode::Idle;
+                    self.status_line = "Muted · what was recorded was thrown away".into();
+                    write_jarvis_live_state(&JarvisLiveState {
+                        mode: "idle".into(),
+                        level: 0.0,
+                        ..Default::default()
+                    });
+                    return Task::none();
+                }
                 if res.ok && !res.text.trim().is_empty() {
                     self.consecutive_listen_errors = 0;
                     let heard = res.text.trim().to_string();
@@ -287,7 +364,23 @@ impl JarvisHud {
                         self.status_line = "Hands-free paused.".into();
                         return Task::none();
                     }
-                    return self.dispatch_prompt(heard);
+                    let request = match spoken_to_jarvis(&heard, &self.jarvis_cfg.wake_word) {
+                        Some(rest) => rest,
+                        None if self.addressed || !self.hands_free => heard,
+                        None => {
+                            // Other people talking: neither kept nor sent anywhere
+                            self.orb_mode = OrbMode::Idle;
+                            return listen_again(300);
+                        }
+                    };
+                    self.follow_up_until = None;
+                    if request.trim().is_empty() {
+                        self.follow_up_until = Some(Instant::now() + FOLLOW_UP);
+                        self.orb_mode = OrbMode::Idle;
+                        self.status_line = "Yes? I am listening.".into();
+                        return if self.hands_free { listen_again(50) } else { Task::none() };
+                    }
+                    return self.dispatch_prompt(request);
                 } else {
                     self.orb_mode = OrbMode::Idle;
                     write_jarvis_live_state(&JarvisLiveState {
@@ -301,27 +394,28 @@ impl JarvisHud {
                         res.error
                     };
                     self.status_line = err_txt.clone();
+                    // Silence is normal while waiting for the name
+                    let silence = ["No voice", "No speech", "Could not catch"].iter().any(|s| err_txt.contains(s));
+                    if self.hands_free && silence {
+                        self.consecutive_listen_errors = 0;
+                        return listen_again(300);
+                    }
                     if self.hands_free {
                         self.consecutive_listen_errors = self.consecutive_listen_errors.saturating_add(1);
                         let fatal = err_txt.contains("unavailable")
                             || err_txt.contains("not installed")
-                            || err_txt.contains("No audio recorder");
+                            || err_txt.contains("recorder found");
                         if fatal || self.consecutive_listen_errors >= 3 {
                             self.hands_free = false;
                             self.status_line = format!("Hands-Free paused: {err_txt}");
                         } else {
                             // Cool down briefly instead of spinning in a tight fork-loop
-                            return spawn_bg(
-                                || {
-                                    thread::sleep(Duration::from_millis(900));
-                                    Message::StartListen
-                                },
-                                Message::StopSpeech,
-                            );
+                            return listen_again(900);
                         }
                     }
                 }
             }
+            Message::SpeechDone(_) if self.busy => {} // a new turn already started
             Message::SpeechDone(res) => {
                 self.orb_mode = OrbMode::Idle;
                 write_jarvis_live_state(&JarvisLiveState {
@@ -332,22 +426,18 @@ impl JarvisHud {
                 if let Err(e) = res {
                     self.status_line = format!("TTS note: {e}");
                 }
+                self.follow_up_until = Some(Instant::now() + FOLLOW_UP);
                 if self.hands_free && !self.busy {
-                    return spawn_bg(
-                        || {
-                            thread::sleep(Duration::from_millis(450));
-                            Message::StartListen
-                        },
-                        Message::StopSpeech,
-                    );
+                    return listen_again(450);
                 }
             }
             Message::ToggleHandsFree => {
                 self.hands_free = !self.hands_free;
                 self.consecutive_listen_errors = 0;
                 if self.hands_free && !self.busy {
-                    return self.update(Message::StartListen);
+                    return self.update(Message::AutoListen);
                 } else if !self.hands_free {
+                    self.discard_recording = self.orb_mode == OrbMode::Listening;
                     self.status_line = "Hands-Free OFF · Push-to-Talk ready".into();
                 }
             }
@@ -369,6 +459,7 @@ impl JarvisHud {
             }
             Message::TurnError(e) => {
                 self.busy = false;
+                self.answering = false;
                 self.orb_mode = OrbMode::Idle;
                 self.status_line = e;
                 write_jarvis_live_state(&JarvisLiveState {
@@ -379,6 +470,7 @@ impl JarvisHud {
             }
             Message::TurnDone(updated, recalled, vault) => {
                 self.busy = false;
+                self.answering = false;
                 self.vault = vault;
                 self.recalled_memories = recalled;
                 let reply = updated
@@ -395,6 +487,10 @@ impl JarvisHud {
                     .unwrap_or(0);
                 self.session = updated;
                 self.last_reply = reply.clone();
+                if self.turn.is_stopped() {
+                    // Whoever presses Stop does not want to hear it either
+                    return self.update(Message::SpeechDone(Ok(())));
+                }
                 self.orb_mode = OrbMode::Speaking;
                 self.status_line = format!(
                     "Speaking via {} · {} tool(s) · {} memories",
@@ -410,10 +506,15 @@ impl JarvisHud {
             Message::StopSpeech => {
                 stop_speaking();
                 self.hands_free = false;
+                self.discard_recording = self.orb_mode == OrbMode::Listening;
                 if self.orb_mode == OrbMode::Speaking {
                     self.orb_mode = OrbMode::Idle;
                 }
-                self.status_line = "Speech muted · Standing by".into();
+                self.status_line = if self.discard_recording {
+                    "Muted · this recording will be thrown away".into()
+                } else {
+                    "Speech muted · Standing by".into()
+                };
             }
             Message::FixMic => {
                 if self.mic_fixing || self.orb_mode == OrbMode::Listening {
@@ -508,7 +609,9 @@ impl JarvisHud {
         let controls = row![
             button(
                 container(
-                    text(if self.orb_mode == OrbMode::Listening {
+                    text(if self.answering {
+                        "Stop"
+                    } else if self.orb_mode == OrbMode::Listening {
                         "Listening..."
                     } else {
                         "Speak"
@@ -520,7 +623,7 @@ impl JarvisHud {
             .width(Length::FillPortion(2))
             .padding([9, 10])
             .style(|t, s| pill_button_style(t, s, true))
-            .on_press(Message::StartListen),
+            .on_press(if self.answering { Message::StopTurn } else { Message::StartListen }),
             button(
                 container(
                     text(if self.hands_free {
@@ -611,13 +714,7 @@ impl JarvisHud {
                 .padding([7, 10])
                 .style(|t, s| pill_button_style(t, s, false))
                 .on_press(Message::SaveQuickMemory),
-            button(text(if self.mic.ready { "Mic OK" } else { "Fix Mic" }).size(10).color(
-                if self.mic.ready {
-                    ACCENT_EMERALD
-                } else {
-                    ACCENT_AMBER
-                }
-            ))
+            button(text(if self.mic.ready { "Mic OK" } else { "Fix Mic" }).size(10))
             .padding([7, 9])
             .style(|t, s| pill_button_style(t, s, !self.mic.ready))
             .on_press(Message::FixMic),

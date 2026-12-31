@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Saved states of the whole system (Btrfs), so that a bad package update can be undone.
+#   vetra-snapshot supported                Exit code 0 when this installation can do it
+#   vetra-snapshot create "before an update"
+#   vetra-snapshot list                     JSON for the panel
+#   vetra-snapshot restore <name>           The next start uses that state
+#   vetra-snapshot delete <name>            Frees the space it takes
+#
+# The folder /home is not part of it: personal files stay as they are now. Everything else goes
+# back, also databases, Docker data and local AI models that were added since.
+set -euo pipefail
+
+DIR=/.snapshots
+KEEP=3
+NEED_KB=3145728
+MENU="$(dirname "$(readlink -f "$0")")/vetra-boot-setup"
+
+die() { echo "ERROR: $1"; exit 1; }
+subvolume() { findmnt -no OPTIONS / | tr ',' '\n' | sed -n 's/^subvol=//p'; }
+supported() {
+  [ "$(findmnt -no FSTYPE /)" = btrfs ] && [ "$(findmnt -no FSTYPE "$DIR" 2>/dev/null)" = btrfs ] && [ -f /etc/vetra-boot.conf ] \
+    && case "$(subvolume)" in /@|/@snapshots/vetra-*) true ;; *) false ;; esac
+}
+valid() { [[ "$1" =~ ^vetra-[0-9]{8}-[0-9]{6}$ ]] && [ -d "$DIR/$1/etc" ]; }
+
+free_kb() { df -Pk / | awk 'NR==2 {print $4}'; }
+states() { ls -1d "$DIR"/vetra-* 2>/dev/null | sort || true; } # the oldest first
+
+drop() {
+  { btrfs subvolume delete -R "$DIR/$1" || btrfs subvolume delete "$DIR/$1"; } >/dev/null 2>&1 || return 1
+}
+
+delete() {
+  valid "$1" || die "There is no saved state '$1'."
+  [ "$(subvolume)" != "/@snapshots/$1" ] || die "This state is running now."
+  drop "$1" || die "The saved state could not be deleted."
+  "$MENU" menu
+  echo "Deleted. The space becomes free within a few minutes."
+}
+
+create() {
+  local name reason s
+  [ "$(subvolume)" = /@ ] || die "An old state is running. Go back to it for good, or restart first."
+  # A full disk would stop the update half-way, and saved states would be the reason: the oldest
+  # ones make room. The newest stays, it may be the only good one.
+  for s in $(states | head -n -1); do
+    [ "$(free_kb)" -lt "$NEED_KB" ] || break
+    valid "$(basename "$s")" && drop "$(basename "$s")" || continue
+    # The space comes back a little later
+    timeout 60 btrfs subvolume sync "$DIR" >/dev/null 2>&1 || true
+  done
+  [ "$(free_kb)" -ge "$NEED_KB" ] || { "$MENU" menu; die "Less than 3 GB are free. No state was saved."; }
+  reason="$(tr -cd 'A-Za-z0-9 .:,()-' <<<"${1:-saved by hand}" | cut -c1-40)"
+  # Two in the same second would have the same name
+  while name="vetra-$(date +%Y%m%d-%H%M%S)"; [ -e "$DIR/$name" ]; do sleep 1; done
+  btrfs subvolume snapshot / "$DIR/$name" >/dev/null
+  echo "$(date '+%Y-%m-%d %H:%M') $reason" > "$DIR/$name/etc/vetra-snapshot"
+  for s in $(states | head -n -"$KEEP"); do
+    valid "$(basename "$s")" && drop "$(basename "$s")" || true
+  done
+  "$MENU" menu
+  echo "$name"
+}
+
+list() {
+  python3 - "$DIR" "$(subvolume)" <<'PY'
+import json, os, re, sys
+folder, running = sys.argv[1:3]
+out = []
+for name in sorted(os.listdir(folder) if os.path.isdir(folder) else [], reverse=True):
+    if not re.fullmatch(r"vetra-\d{8}-\d{6}", name):
+        continue
+    def first(path):
+        try:
+            with open(os.path.join(folder, name, path), encoding="utf-8", errors="replace") as f:
+                return f.readline().strip()
+        except OSError:
+            return ""
+    out.append({"name": name, "title": first("etc/vetra-snapshot") or name, "version": first("etc/vetraos-version"),
+                "running": running == f"/@snapshots/{name}"})
+print(json.dumps(out))
+PY
+}
+
+restore() {
+  local name="$1" top old
+  valid "$name" || die "There is no saved state '$name'."
+  top="$(mktemp -d)"
+  # The path goes in now: at the end of the program the local variable no longer exists
+  trap "umount '$top' 2>/dev/null; rmdir '$top' 2>/dev/null || true" EXIT
+  mount -o subvolid=5 "$(findmnt -no SOURCE / | sed 's/\[.*//')" "$top"
+  [ -d "$top/@" ] && [ -d "$top/@snapshots/$name" ] || die "The folders of this system are not where they should be."
+  [ ! -e "$top/@new" ] || btrfs subvolume delete "$top/@new" >/dev/null
+  btrfs subvolume snapshot "$top/@snapshots/$name" "$top/@new" >/dev/null
+  rm -f "$top/@new/etc/vetra-snapshot"
+  # The state being left is kept too, once, in case going back was the mistake
+  old="vetra-$(date +%Y%m%d-%H%M%S)"
+  echo "$(date '+%Y-%m-%d %H:%M') before going back" > "$top/@/etc/vetra-snapshot"
+  mv "$top/@" "$top/@snapshots/$old"
+  mv "$top/@new" "$top/@" || { mv "$top/@snapshots/$old" "$top/@"; die "Going back failed. Nothing was changed."; }
+  "$MENU" menu --mnt "$top/@" --snapshots "$top/@snapshots"
+  sync -f "$top"
+  echo "Done. Restart the computer to use the state of $(head -n1 "$top/@snapshots/$name/etc/vetra-snapshot" 2>/dev/null || echo "$name")."
+}
+
+case "${1:-}" in
+  supported) supported ;;
+  list) list ;;
+  create|restore|delete)
+    [ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+    supported || die "This installation cannot save states. It needs Btrfs and the boot menu of VetraOS 2.7.2 or newer."
+    exec 9>/run/vetra-snapshot.lock; flock -n 9 || die "Another snapshot action is running."
+    "$1" "${2:-}" ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

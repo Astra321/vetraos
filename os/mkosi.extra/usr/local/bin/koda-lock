@@ -3,7 +3,9 @@
 set -u
 
 LOCK_MODE="${1:-interactive}"
-RT_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+# Private to this session; the shared /tmp is not
+RT_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -d "$RT_DIR" ] || { RT_DIR="$HOME/.vibeos/run"; mkdir -p "$RT_DIR" && chmod 700 "$RT_DIR"; }
 LOCK_FILE="${RT_DIR}/vetra-lock.lock"
 
 exec 7>"$LOCK_FILE"

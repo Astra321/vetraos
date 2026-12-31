@@ -2,6 +2,9 @@
 # VetraOS 2.0 — Reliable Local Ollama Chat & Pull Wrapper (GTX 1650 CUDA-tuned)
 set -u
 
+# Private to this session; the shared /tmp is not
+RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -d "$RT" ] || { RT="$HOME/.vibeos/run"; mkdir -p "$RT" && chmod 700 "$RT"; }
 ACTION="${1:-chat}"
 MODEL="${2:-}"
 
@@ -24,7 +27,7 @@ if ! curl -sf --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1; t
   sudo -n systemctl start ollama 2>/dev/null || systemctl start ollama 2>/dev/null || true
   sleep 1
   if ! curl -sf --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
-    nohup env OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_CONTEXT_LENGTH=4096 ollama serve >/tmp/vetra-ollama.log 2>&1 &
+    nohup env OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_CONTEXT_LENGTH=4096 ollama serve >"$RT/vetra-ollama.log" 2>&1 &
     for _ in 1 2 3 4 5 6; do
       sleep 0.5
       curl -sf --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1 && break
@@ -34,7 +37,7 @@ fi
 
 if ! curl -sf --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
   echo "✗ Could not start Ollama service. Log:"
-  tail -n 15 /tmp/vetra-ollama.log 2>/dev/null || journalctl -u ollama -n 15 --no-pager 2>/dev/null || true
+  tail -n 15 "$RT/vetra-ollama.log" 2>/dev/null || journalctl -u ollama -n 15 --no-pager 2>/dev/null || true
   read -r -p "Press Enter to close..."
   exit 1
 fi
@@ -55,7 +58,7 @@ if [ "$ACTION" = "pull" ]; then
     ollama run "$TARGET" || {
       echo ""
       echo "✗ Model runner exited with an error. Recent Ollama logs:"
-      journalctl -u ollama -n 15 --no-pager 2>/dev/null || tail -n 15 /tmp/vetra-ollama.log 2>/dev/null || true
+      journalctl -u ollama -n 15 --no-pager 2>/dev/null || tail -n 15 "$RT/vetra-ollama.log" 2>/dev/null || true
     }
   else
     echo ""
@@ -87,7 +90,7 @@ echo ""
 if ! ollama run "$MODEL"; then
   echo ""
   echo "✗ Ollama exited with an error. Recent daemon logs:"
-  journalctl -u ollama -n 15 --no-pager 2>/dev/null || tail -n 15 /tmp/vetra-ollama.log 2>/dev/null || true
+  journalctl -u ollama -n 15 --no-pager 2>/dev/null || tail -n 15 "$RT/vetra-ollama.log" 2>/dev/null || true
   echo ""
   read -r -p "Press Enter to close..."
 fi

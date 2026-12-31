@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VetraOS 2.6 (Obsidian) Complete Wayland Desktop Autostart
+# VetraOS (Obsidian) Complete Wayland Desktop Autostart
 # Launched directly by `labwc -s` WITH WAYLAND_DISPLAY and XWayland DISPLAY already exported!
 set -u
 
@@ -52,7 +52,7 @@ fi
 
 # Auto-unmute speakers + microphone & select real analog/active audio devices
 if [ -x /usr/local/bin/vetra-audio-init ]; then
-  /usr/local/bin/vetra-audio-init </dev/null >/tmp/vetra-audio.log 2>&1 &
+  /usr/local/bin/vetra-audio-init </dev/null >"$XDG_RUNTIME_DIR/vetra-audio.log" 2>&1 &
 fi
 # Grant instant write permission to internal display backlight sysfs node
 if [ -x /usr/local/bin/vetra-brightness ]; then
@@ -67,15 +67,22 @@ if command -v wl-clip-persist >/dev/null 2>&1 && ! pgrep -u "$USER" -x wl-clip-p
   wl-clip-persist --clipboard regular </dev/null >/dev/null 2>&1 &
 fi
 
-# 5. Idle & Power Management (safe dim at 15m, Obsidian lock screen at 20m, lock on lid sleep)
+if [ -x /usr/local/bin/vetra-clip-watch ] && command -v wl-paste >/dev/null 2>&1; then
+  /usr/local/bin/vetra-clip-watch </dev/null >/dev/null 2>&1 &
+fi
+
+# 5. Idle & Power Management (dim at 15m, lock at 20m, screen off half a minute later, lock on lid sleep)
 if command -v swayidle >/dev/null 2>&1 && ! pgrep -u "$USER" -x swayidle >/dev/null 2>&1; then
   swayidle -w \
     timeout 900 '/usr/local/bin/vetra-brightness save; /usr/local/bin/vetra-brightness set 8' \
     resume '/usr/local/bin/vetra-brightness restore' \
     timeout 1200 '/usr/local/bin/koda-lock --idle' \
     resume '/usr/local/bin/vetra-brightness restore' \
+    timeout 1230 "wlopm --off '*'" \
+    resume "wlopm --on '*'" \
+    lock '/usr/local/bin/koda-lock --idle' \
     before-sleep '/usr/local/bin/koda-lock --sleep' \
-    after-resume '/usr/local/bin/vetra-brightness restore' </dev/null >/dev/null 2>&1 &
+    after-resume "wlopm --on '*'; /usr/local/bin/vetra-brightness restore" </dev/null >/dev/null 2>&1 &
 fi
 
 # 6. Multi-monitor auto-profiles (kanshi)
@@ -85,7 +92,7 @@ fi
 
 # 7. Render 4K VetraOS Obsidian Flow wallpaper edge-to-edge
 if [ -x /usr/local/bin/koda-wallpaper ]; then
-  /usr/local/bin/koda-wallpaper obsidian </dev/null >/dev/null 2>&1 &
+  /usr/local/bin/koda-wallpaper --restore </dev/null >/dev/null 2>&1 &
 fi
 
 # 8. Launch supervised native Wayland bottom dock (koda-bar) with automatic crash logging & respawn
@@ -93,10 +100,15 @@ if ! pgrep -u "$USER" -x koda-bar >/dev/null 2>&1; then
   (
     restarts=0
     while [ "$restarts" -lt 6 ]; do
-      /usr/local/bin/koda-bar >>/tmp/koda-bar.log 2>&1
+      started="$(date +%s)"
+      /usr/local/bin/koda-bar >>"$XDG_RUNTIME_DIR/koda-bar.log" 2>&1
       ec=$?
       [ "$ec" -eq 0 ] && break
-      command -v vetra-log >/dev/null 2>&1 && vetra-log koda-bar BAR_CRASH "koda-bar exited with code $ec (restart #$restarts)" "/tmp/koda-bar.log"
+      # 143: stopped on purpose, by a software update for example
+      [ "$ec" -eq 143 ] && { sleep 0.3; continue; }
+      # Only crashes shortly after each other count towards the limit
+      [ $(( $(date +%s) - started )) -gt 120 ] && restarts=0
+      command -v vetra-log >/dev/null 2>&1 && vetra-log koda-bar BAR_CRASH "koda-bar exited with code $ec (restart #$restarts)" "$XDG_RUNTIME_DIR/koda-bar.log"
       restarts=$((restarts + 1))
       sleep 1
     done

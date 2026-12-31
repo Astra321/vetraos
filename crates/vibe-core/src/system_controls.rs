@@ -27,14 +27,6 @@ pub struct NowPlaying {
 }
 
 #[derive(Debug, Clone)]
-pub struct DisplayOutput {
-    pub name: String,
-    pub current_mode: String,
-    pub scale: String,
-    pub modes: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
 pub struct SystemControlsState {
     pub volume_percent: u8,
     pub muted: bool,
@@ -100,7 +92,7 @@ pub fn read_battery_status() -> Option<BatteryInfo> {
 
 /// Reads active Koda Focus Mode countdown (`MM:SS`) without spawning a subprocess.
 pub fn read_focus_remaining() -> Option<String> {
-    let raw = fs::read_to_string("/tmp/koda-focus.end").ok()?;
+    let raw = fs::read_to_string(crate::runtime::runtime_path("koda-focus.end")).ok()?;
     let end_ts: u64 = raw.trim().parse().ok()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -595,7 +587,7 @@ pub fn connect_wifi_with_password(ssid: &str, password: Option<&str>) -> Result<
             }
             if let Ok(st) = Command::new("nmcli").args(&mod_args).status() {
                 if !st.success() {
-                    crate::diagnostics::log_error("wifi", "NMCLI_PERSIST_FAIL", "Failed persisting Wi-Fi autoconnect", ssid);
+                    crate::diagnostics::log_error("wifi", "NMCLI_PERSIST_FAIL", "Failed persisting Wi-Fi autoconnect", "");
                 }
             }
         }
@@ -607,69 +599,13 @@ pub fn connect_wifi_with_password(ssid: &str, password: Option<&str>) -> Result<
         } else {
             err
         };
-        crate::diagnostics::log_error("wifi", "WIFI_CONNECT_FAIL", &msg, ssid);
+        crate::diagnostics::log_error("wifi", "WIFI_CONNECT_FAIL", &msg.replace(ssid, "[network]"), "");
         Err(msg)
     }
 }
 
 /// Lists connected Wayland displays via `wlr-randr` (e.g. eDP-1 144Hz + HDMI-A-1).
-pub fn list_displays() -> Vec<DisplayOutput> {
-    let Ok(out) = Command::new("wlr-randr").output() else {
-        return Vec::new();
-    };
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let mut displays: Vec<DisplayOutput> = Vec::new();
-    let mut current: Option<DisplayOutput> = None;
-
-    for line in txt.lines() {
-        if !line.starts_with(' ') && !line.trim().is_empty() {
-            if let Some(d) = current.take() {
-                displays.push(d);
-            }
-            let name = line.split_whitespace().next().unwrap_or("").to_string();
-            current = Some(DisplayOutput {
-                name,
-                current_mode: "Auto".into(),
-                scale: "1.0".into(),
-                modes: Vec::new(),
-            });
-        } else if let Some(d) = current.as_mut() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("Scale:") {
-                d.scale = trimmed.trim_start_matches("Scale:").trim().to_string();
-            } else if trimmed.contains("px,") && trimmed.contains("Hz") {
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    let mode_str = format!("{}@{}", parts[0], parts[2].trim_end_matches(','));
-                    if trimmed.contains("(current)") {
-                        d.current_mode = mode_str.clone();
-                    }
-                    if !d.modes.contains(&mode_str) && d.modes.len() < 8 {
-                        d.modes.push(mode_str);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(d) = current {
-        displays.push(d);
-    }
-    displays
-}
-
-pub fn set_display_mode(output: &str, mode: &str) {
-    let _ = Command::new("wlr-randr")
-        .args(["--output", output, "--mode", mode])
-        .status();
-}
-
-pub fn set_display_scale(output: &str, scale: &str) {
-    let _ = Command::new("wlr-randr")
-        .args(["--output", output, "--scale", scale])
-        .status();
-}
-
-/// Instant project/file search via `fd` (or `fdfind`) for Spotlight 2.0 (`/ <query>`).
+/// Instant project/file search via `fd` (or `fdfind`) for Spotlight (`/ <query>`).
 pub fn search_user_files(query: &str) -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/vibe"));
     let bin = if Path::new("/usr/bin/fdfind").exists() {
@@ -774,7 +710,7 @@ fn pick_best_ollama_model() -> Option<String> {
         .cloned()
 }
 
-/// Inline Spotlight 2.0 `? <question>` query against local Ollama (fast, offline, zero-dependency).
+/// Inline Spotlight `? <question>` query against local Ollama (fast, offline, zero-dependency).
 pub fn quick_ai_ask(question: &str) -> String {
     quick_ai_ask_with_model(None, question)
 }

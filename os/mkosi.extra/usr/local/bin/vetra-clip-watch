@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Hands copied pictures to the dock, which adds them to the clipboard history (Win+V).
+set -u
+umask 077
+DIR="${XDG_RUNTIME_DIR:?}/vetra-clip"
+MAX_BYTES=20000000
+
+if [ "${1:-}" = "--store" ]; then
+  # Password managers mark their content; older versions of wl-paste do not set this
+  [ "${CLIPBOARD_STATE:-data}" = data ] || exit 0
+  # Table cells and formatted text also come as a picture of themselves: the text is enough
+  if wl-paste --list-types 2>/dev/null | grep -q '^text/plain'; then
+    exit 0
+  fi
+  mkdir -p "$DIR" || exit 0
+  # The dock fetches them every two seconds. If it is not running, they must not pile up in memory.
+  [ "$(find "$DIR" -type f | wc -l)" -lt 5 ] || exit 0
+  tmp="$(mktemp "$DIR/new.XXXXXX")" || exit 0
+  head -c $((MAX_BYTES + 1)) >"$tmp"
+  size="$(stat -c %s "$tmp")"
+  if [ "$size" -gt 0 ] && [ "$size" -le "$MAX_BYTES" ]; then
+    mv "$tmp" "$tmp.png"
+  else
+    rm -f "$tmp"
+  fi
+  exit 0
+fi
+
+exec 9>"$XDG_RUNTIME_DIR/vetra-clip-watch.lock"
+flock -n 9 || exit 0
+exec wl-paste --type image/png --watch "$0" --store

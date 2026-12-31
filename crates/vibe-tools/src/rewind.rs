@@ -19,7 +19,7 @@ pub struct RewindEntry {
 #[derive(Parser)]
 #[command(
     name = "koda-rewind",
-    about = "KodaOS Time-Machine — instant workspace checkpoints & 1-click undo before AI agent sessions"
+    about = "VetraOS Time-Machine — instant workspace checkpoints & 1-click undo before AI agent sessions"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -37,7 +37,7 @@ enum Commands {
         #[arg(long, default_value = "manual checkpoint")]
         note: String,
     },
-    /// List saved KodaOS Time-Machine checkpoints
+    /// List saved VetraOS Time-Machine checkpoints
     List,
     /// Restore a workspace back to a saved checkpoint by id
     Restore { id: String },
@@ -59,8 +59,19 @@ fn load_index() -> Vec<RewindEntry> {
 }
 
 fn save_index(entries: &[RewindEntry]) -> Result<()> {
+    make_private_rewind_dir()?;
+    vibe_core::harness::write_secret_file(&index_path(), &serde_json::to_string_pretty(entries)?)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Checkpoints contain whole projects, `.env` files included.
+fn make_private_rewind_dir() -> Result<()> {
     fs::create_dir_all(rewind_dir())?;
-    fs::write(index_path(), serde_json::to_string_pretty(entries)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(rewind_dir(), fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
 }
 
@@ -68,7 +79,7 @@ fn main() -> Result<()> {
     vibe_core::diagnostics::install_panic_hook("koda-rewind");
     let cli = Cli::parse();
     let res = match cli.command {
-        Commands::Snap { dir, note } => cmd_snap(dir, &note),
+        Commands::Snap { dir, note } => cmd_snap(dir, &note, None),
         Commands::List => cmd_list(),
         Commands::Restore { id } => cmd_restore(&id),
     };
@@ -78,7 +89,8 @@ fn main() -> Result<()> {
     res
 }
 
-fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
+/// `keep` names a checkpoint that must survive the clean-up of old ones.
+fn cmd_snap(dir: Option<PathBuf>, note: &str, keep: Option<&str>) -> Result<()> {
     let target = dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let abs_dir = fs::canonicalize(&target).unwrap_or(target);
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/vibe"));
@@ -103,7 +115,7 @@ fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
 
     let now = Local::now();
     let id = format!("{}-{}", now.format("%Y%m%d-%H%M%S-%3f"), folder_name);
-    fs::create_dir_all(&dir_root)?;
+    make_private_rewind_dir()?;
     let archive = dir_root.join(format!("{id}.tar.gz"));
 
     let status = Command::new("tar")
@@ -126,7 +138,8 @@ fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
         .status()
         .context("Failed to create rewind archive via tar")?;
 
-    if !status.success() {
+    // Exit code 1 only means that a file changed while it was read; the archive is usable
+    if !matches!(status.code(), Some(0) | Some(1)) {
         let _ = fs::remove_file(&archive);
         bail!("tar exited with status {status}");
     }
@@ -144,9 +157,9 @@ fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
     );
     // Keep latest 30 checkpoints automatically to stay ultra-light on disk
     while entries.len() > 30 {
-        if let Some(old) = entries.pop() {
-            let _ = fs::remove_file(&old.archive_path);
-        }
+        let Some(oldest) = entries.iter().rposition(|e| Some(e.id.as_str()) != keep) else { break };
+        let old = entries.remove(oldest);
+        let _ = fs::remove_file(&old.archive_path);
     }
     save_index(&entries)?;
 
@@ -157,7 +170,7 @@ fn cmd_snap(dir: Option<PathBuf>, note: &str) -> Result<()> {
 fn cmd_list() -> Result<()> {
     let entries = load_index();
     if entries.is_empty() {
-        println!("No KodaOS Rewind checkpoints yet. Run `koda-rewind snap` or launch an agent via `koda-box`.");
+        println!("No checkpoints yet. Run `koda-rewind snap` or launch an agent via `vibe-box`.");
         return Ok(());
     }
     for e in entries {
@@ -178,6 +191,12 @@ fn cmd_restore(id: &str) -> Result<()> {
     }
     let dest = PathBuf::from(&entry.project_dir);
     fs::create_dir_all(&dest)?;
+    // Restoring overwrites files, so save the present state first: the undo can be undone
+    let has_content = fs::read_dir(&dest)?.next().is_some();
+    if has_content {
+        cmd_snap(Some(dest.clone()), &format!("before restoring {}", entry.timestamp), Some(id))
+            .context("Could not save the current state first, so nothing was restored")?;
+    }
     println!(
         "[koda-rewind] Restoring '{}' ({}) into {}...",
         entry.id,
@@ -200,6 +219,6 @@ fn cmd_restore(id: &str) -> Result<()> {
     if !status.success() {
         bail!("tar restore exited with status {status}");
     }
-    println!("[koda-rewind] ✓ Workspace restored to '{}'!", entry.id);
+    println!("[koda-rewind] ✓ Workspace restored to '{}'. Files created since then were left in place.", entry.id);
     Ok(())
 }

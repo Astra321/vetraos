@@ -1,5 +1,5 @@
 [Unit]
-Description=VetraOS Automatic Error Telemetry & System Log Harvester
+Description=VetraOS error report, prepared for the person to read (nothing is sent)
 
 [Service]
 Type=oneshot

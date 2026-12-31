@@ -1,4 +1,4 @@
-# VetraOS 2.6 user profile — loads .bashrc and starts Wayland session safely on tty1
+# VetraOS user profile — loads .bashrc and starts Wayland session safely on tty1
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
 [ -e /dev/ntsync ] && export WINE_NTSYNC=1 PROTON_USE_NTSYNC=1
 
@@ -15,5 +15,9 @@ if [ -z "${WAYLAND_DISPLAY:-}" ] && [ "$(tty 2>/dev/null)" = "/dev/tty1" ] && [ 
         echo "  Log saved at ~/koda-session.log"
         echo "  Try: vibe-doctor  OR  WLR_RENDERER=pixman vibe-session"
         echo "═════════════════════════════════════════════════════════════"
+    elif [ -e "${XDG_RUNTIME_DIR:-/nonexistent}/vetra-logout" ]; then
+        # "Log out" was pressed: end this login too, so that the sign-in starts again
+        rm -f "$XDG_RUNTIME_DIR/vetra-logout"
+        exit 0
     fi
 fi

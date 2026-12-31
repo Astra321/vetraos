@@ -10,7 +10,9 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[2/3] Compiling VibeOS Rust workspace (release mode)..." -ForegroundColor Cyan
 $BinOut = "/workspace/os/mkosi.extra/usr/local/bin"
-$BuildCmd = "set -e; cargo build --release --workspace && mkdir -p $BinOut && cp target/release/vibe-shell target/release/koda-bar target/release/koda-panel target/release/vibe-exe target/release/vibe-skills target/release/vibe-session target/release/vibe-wizard target/release/vibe-box target/release/vibe-stack target/release/koda-rewind $BinOut/ && ls -lh $BinOut/vibe-* $BinOut/koda-*"
+# The same 14 programs as OS_BINS in os/mkosi.extra/usr/local/bin/vetra-update
+$Bins = "koda-bar koda-panel vetra-ai-studio vetra-jarvis-hud vetra-files vetra-install-gui vibe-shell vibe-session vibe-skills vibe-exe koda-rewind vibe-stack vibe-box vibe-wizard"
+$BuildCmd = "set -e; cargo build --release --locked --workspace; mkdir -p $BinOut; for b in $Bins; do install -m 0755 target/release/`$b $BinOut/`$b; done; ls -lh $BinOut/vibe-* $BinOut/koda-* $BinOut/vetra-*"
 
 docker run --rm `
     -v "${RepoRoot}:/workspace" `

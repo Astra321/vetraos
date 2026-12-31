@@ -39,7 +39,7 @@ Developers ignore hype, buzzwords, and "revolutionary AI OS" sales copy. They st
 - **First comment (plain, honest, technical — NO marketing fluff):**
   > Hi HN — I built VetraOS because I wanted a fast Debian/Wayland developer OS (~800 MB idle RAM) that boots on both Legacy BIOS and UEFI hardware, runs Windows .exe apps via Wine 12 + ntsync, and treats local+cloud AI agents as a native OS layer instead of a browser tab.
   >
-  > The shell (`koda-bar`, `koda-panel`, `vetra-ai-studio`, `vetra-install-gui`) is written in Rust using Iced 0.13 + `wlr-layer-shell` + `zwlr_foreign_toplevel_manager_v1`. The built-in AI Studio connects local Ollama (auto-configured for Vulkan/CUDA per GPU via `vetra-hw-detect`) alongside Claude/Gemini/OpenAI/OpenRouter and CLI subscriptions, with a `.vetra-staging/` diff approval mode and a 3-agent Architect/Builder/Reviewer swarm.
+  > The shell (`koda-bar`, `koda-panel`, `vetra-ai-studio`, `vetra-install-gui`) is written in Rust using Iced 0.13 + `wlr-layer-shell` + `zwlr_foreign_toplevel_manager_v1`. The built-in AI Studio connects local Ollama (auto-configured for Vulkan/CUDA per GPU via `vetra-hw-detect`) alongside Claude/Gemini/OpenAI/OpenRouter and CLI subscriptions, with a diff approval mode and a 3-agent Architect/Builder/Reviewer swarm.
   >
   > Everything is MIT licensed. Would love feedback on the hardware auto-detection script (`vetra-hw-detect`) and Legacy BIOS installer edge cases!
 

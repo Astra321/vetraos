@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# VetraOS 2.6 Deep Vibe Focus Mode (DND + Night Light + Flow Timer)
+# VetraOS Deep Vibe Focus Mode (DND + Night Light + Flow Timer)
 set -u
-STATE_FILE="/tmp/koda-focus.end"
+# Private to this session; the shared /tmp is not
+RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -d "$RT" ] || { RT="$HOME/.vibeos/run"; mkdir -p "$RT" && chmod 700 "$RT"; }
+STATE_FILE="$RT/koda-focus.end"
 
 stop_focus() {
   rm -f "$STATE_FILE"
@@ -10,9 +13,18 @@ stop_focus() {
   notify-send -a "Vetra Focus" "Focus Mode Ended" "Notifications & normal display restored" 2>/dev/null || true
 }
 
+# Ends the session on time, unless it was stopped or started again in the meantime
+end_later() {
+  local end_ts="$1"
+  sleep "$(( end_ts - $(date +%s) ))"
+  if [ "$(cat "$STATE_FILE" 2>/dev/null)" = "$end_ts" ]; then
+    stop_focus
+  fi
+}
+
 start_focus() {
   local mins="${1:-25}"
-  [[ "$mins" =~ ^[0-9]+$ ]] || mins=25
+  [[ "$mins" =~ ^[1-9][0-9]{0,3}$ ]] || mins=25
   local end_ts="$(( $(date +%s) + mins * 60 ))"
   echo "$end_ts" > "$STATE_FILE"
   notify-send -a "Vetra Focus" "Deep Vibe Focus (${mins}:00)" "Do Not Disturb & Night Light active" 2>/dev/null || true
@@ -21,9 +33,13 @@ start_focus() {
   if command -v wlsunset >/dev/null 2>&1 && ! pgrep -u "$USER" -x wlsunset >/dev/null 2>&1; then
     nohup wlsunset -T 4200 -t 4000 </dev/null >/dev/null 2>&1 &
   fi
+  nohup "$0" _end "$end_ts" </dev/null >/dev/null 2>&1 &
 }
 
 case "${1:-toggle}" in
+  _end)
+    end_later "$2"
+    ;;
   on|start)
     start_focus "${2:-25}"
     ;;

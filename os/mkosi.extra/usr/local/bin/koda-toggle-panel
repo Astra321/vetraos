@@ -3,9 +3,12 @@
 set -u
 
 MODE="${1:-start}"
-PID_FILE="/tmp/koda-panel.pid"
-MODE_FILE="/tmp/koda-panel.mode"
-LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/vetra-toggle-panel.lock"
+# Private to this session; the shared /tmp is not
+RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -d "$RT" ] || { RT="$HOME/.vibeos/run"; mkdir -p "$RT" && chmod 700 "$RT"; }
+PID_FILE="$RT/koda-panel.pid"
+MODE_FILE="$RT/koda-panel.mode"
+LOCK_FILE="$RT/vetra-toggle-panel.lock"
 
 exec 6>"$LOCK_FILE"
 flock -w 2 6 || true
@@ -40,6 +43,6 @@ if [ ! -x /usr/local/bin/koda-panel ]; then
   exit 1
 fi
 
-nohup /usr/local/bin/koda-panel "$MODE" </dev/null >/tmp/koda-panel.log 2>&1 6>&- &
+nohup /usr/local/bin/koda-panel "$MODE" </dev/null >"$RT/koda-panel.log" 2>&1 6>&- &
 echo "$!" > "$PID_FILE"
 echo "$MODE" > "$MODE_FILE"

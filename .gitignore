@@ -5,6 +5,8 @@
 
 # Heavy OS image & EFI build outputs
 /build/
+/vm-work/
+/gui-pictures/
 *.iso
 *.squashfs
 *.img

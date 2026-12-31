@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::fs;
 use std::process::Command;
@@ -24,21 +24,66 @@ const WATCHED_DEV_PORTS: &[(u16, &str)] = &[
     (11434, "Ollama Local LLM"),
 ];
 
-/// Fast, zero-dependency scanner for active localhost dev server ports.
-/// Reads `/proc/net/tcp` and `/proc/net/tcp6` on Linux with a `netstat` fallback on Windows.
+/// Every port on which a program of this person listens, plus the well-known development ports.
+/// `ss` names a program only when it belongs to the person who asks, so system services drop out.
 pub fn scan_dev_ports() -> Vec<ActivePort> {
-    let listening = listening_tcp_ports();
-    let mut active = Vec::new();
-    for (port, label) in WATCHED_DEV_PORTS {
-        if listening.contains(port) {
-            active.push(ActivePort {
-                port: *port,
-                label: (*label).to_string(),
-                url: format!("http://localhost:{port}"),
-            });
+    let mut found = programs_on_ports();
+    for port in listening_tcp_ports() {
+        if WATCHED_DEV_PORTS.iter().any(|(p, _)| *p == port) {
+            found.entry(port).or_default();
         }
     }
+    let mut active: Vec<ActivePort> = found
+        .into_iter()
+        .map(|(port, program)| ActivePort {
+            port,
+            label: port_label(port, &program),
+            url: format!("http://localhost:{port}"),
+        })
+        .collect();
+    // Well-known ones first: editors and browsers open many ports of their own
+    active.sort_by_key(|a| (!WATCHED_DEV_PORTS.iter().any(|(p, _)| *p == a.port), a.port));
     active
+}
+
+fn port_label(port: u16, program: &str) -> String {
+    let known = WATCHED_DEV_PORTS.iter().find(|(p, _)| *p == port).map(|(_, l)| *l);
+    match (known, program) {
+        (Some(label), "") => label.to_string(),
+        (Some(label), program) => format!("{label} · {program}"),
+        (None, program) => program.to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn programs_on_ports() -> BTreeMap<u16, String> {
+    match Command::new("ss").arg("-ltnpH").output() {
+        Ok(o) => parse_ss(&String::from_utf8_lossy(&o.stdout)),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+#[cfg(not(unix))]
+fn programs_on_ports() -> BTreeMap<u16, String> {
+    BTreeMap::new()
+}
+
+/// Lines like `LISTEN 0 511 [::1]:5173 [::]:* users:(("node",pid=42,fd=20))`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_ss(text: &str) -> BTreeMap<u16, String> {
+    let mut found = BTreeMap::new();
+    for line in text.lines() {
+        let port = line
+            .split_whitespace()
+            .nth(3)
+            .and_then(|local| local.rsplit_once(':'))
+            .and_then(|(_, port)| port.parse::<u16>().ok());
+        let program = line.split_once("users:((\"").and_then(|(_, rest)| rest.split('"').next());
+        if let (Some(port), Some(program)) = (port, program) {
+            found.entry(port).or_insert_with(|| program.to_string());
+        }
+    }
+    found
 }
 
 /// Kill any process bound to a given localhost port (Linux `fuser`/`lsof` fallback).
@@ -46,24 +91,22 @@ pub fn kill_port(port: u16) -> Result<(), String> {
     #[cfg(unix)]
     {
         let target = format!("{port}/tcp");
-        if Command::new("fuser")
-            .args(["-k", &target])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return Ok(());
+        // Ask politely first so databases and dev servers can save their state
+        for signal in ["-TERM", "-KILL"] {
+            let _ = Command::new("fuser").args(["-k", signal, &target]).status();
+            // LISTEN only: without it `lsof` also returns browsers connected to the port
+            let script = format!(
+                "pids=$(lsof -t -iTCP:{port} -sTCP:LISTEN 2>/dev/null); [ -z \"$pids\" ] || kill {signal} $pids"
+            );
+            let _ = Command::new("sh").args(["-c", &script]).status();
+            for _ in 0..10 {
+                if !listening_tcp_ports().contains(&port) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
-        let script = format!("pids=$(lsof -ti :{port} 2>/dev/null); [ -n \"$pids\" ] && kill -9 $pids");
-        let st = Command::new("sh")
-            .args(["-c", &script])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if st.success() {
-            Ok(())
-        } else {
-            Err(format!("Could not stop process on port :{port} (may require sudo/service stop)"))
-        }
+        Err(format!("Could not stop process on port :{port} (may require sudo/service stop)"))
     }
     #[cfg(windows)]
     {
@@ -166,4 +209,22 @@ fn listening_tcp_ports() -> BTreeSet<u16> {
     }
 
     ports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_programs_of_this_person_are_listed() {
+        let text = "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n\
+                    LISTEN 0 5 127.0.0.1:9123 0.0.0.0:* users:((\"python3\",pid=812,fd=3))\n\
+                    LISTEN 0 511 [::1]:5173 [::]:* users:((\"node\",pid=42,fd=20),(\"node\",pid=43,fd=20))\n\
+                    LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*\n";
+        let found = parse_ss(text);
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), vec![5173, 9123]);
+        assert_eq!(port_label(9123, &found[&9123]), "python3");
+        assert_eq!(port_label(5173, &found[&5173]), "Vite / React · node");
+        assert_eq!(port_label(11434, ""), "Ollama Local LLM");
+    }
 }

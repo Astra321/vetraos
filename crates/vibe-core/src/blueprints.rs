@@ -16,38 +16,40 @@ pub fn builtin_blueprints() -> Vec<ProjectBlueprint> {
         ProjectBlueprint {
             id: "react-tailwind",
             name: "React 19 + Tailwind + Vite",
-            stack: "TypeScript · React · Tailwind · Framer Motion",
-            description: "Instant frontend app pre-wired with React 19, Vite, Tailwind v4, Lucide & Zustand.",
+            stack: "TypeScript · React · Tailwind · Zustand",
+            description: "Frontend app with Vite, Tailwind 4, Lucide icons and a Zustand store.",
         },
         ProjectBlueprint {
             id: "nextjs-fullstack",
             name: "Next.js Fullstack App",
             stack: "TypeScript · Next.js · Tailwind · App Router",
-            description: "Fullstack web app scaffold with API routes and TypeScript strict mode.",
+            description: "Web app with an API route, Tailwind and strict TypeScript.",
         },
         ProjectBlueprint {
             id: "fastapi-python",
             name: "Python FastAPI Service",
-            stack: "Python 3 · uv · FastAPI · Uvicorn",
-            description: "Ultra-fast async Python API ready for AI backends, MCP servers, and React frontends.",
+            stack: "Python 3 · FastAPI · Uvicorn",
+            description: "Web API in Python, with its own documentation page.",
         },
         ProjectBlueprint {
             id: "java-spring",
             name: "Java 21 + Maven API",
-            stack: "OpenJDK 21 · Maven · REST Starter",
-            description: "Clean Java 21 project with Maven build config ready for VS Code Java Pack.",
+            stack: "OpenJDK 21 · Maven · JDK web server",
+            description: "Small web API that needs nothing but the JDK.",
         },
         ProjectBlueprint {
             id: "rust-cli",
             name: "Rust CLI / Tool",
             stack: "Rust · Cargo · Clap · Anyhow",
-            description: "Zero-overhead native Rust binary starter.",
+            description: "Command-line program with arguments and error handling.",
         },
     ]
 }
 
 /// Scaffolds a starter project inside `~/Projects/<project_name>`, initializes Git, and returns its path.
 pub fn scaffold_blueprint(blueprint_id: &str, project_name: &str) -> Result<PathBuf> {
+    let files = starter_files(blueprint_id)
+        .with_context(|| format!("There is no blueprint called {blueprint_id}"))?;
     let clean_name: String = project_name
         .trim()
         .chars()
@@ -66,18 +68,13 @@ pub fn scaffold_blueprint(blueprint_id: &str, project_name: &str) -> Result<Path
     };
 
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root"));
-    let project_dir = home.join("Projects").join(&final_name);
+    // An existing project is never written into: the starter files would replace its own
+    let projects = home.join("Projects");
+    let (final_name, project_dir) = free_project_dir(&projects, &final_name);
     fs::create_dir_all(&project_dir)
         .with_context(|| format!("Failed to create {}", project_dir.display()))?;
 
-    match blueprint_id {
-        "react-tailwind" => write_react_starter(&project_dir, &final_name)?,
-        "nextjs-fullstack" => write_nextjs_starter(&project_dir, &final_name)?,
-        "fastapi-python" => write_fastapi_starter(&project_dir, &final_name)?,
-        "java-spring" => write_java_starter(&project_dir, &final_name)?,
-        "rust-cli" => write_rust_starter(&project_dir, &final_name)?,
-        _ => write_react_starter(&project_dir, &final_name)?,
-    }
+    write_starter(&project_dir, &final_name, files)?;
 
     // Initialize a clean Git repo so VibeOS rewind/undo works from commit 1
     let _ = Command::new("git").args(["init"]).current_dir(&project_dir).status();
@@ -85,82 +82,161 @@ pub fn scaffold_blueprint(blueprint_id: &str, project_name: &str) -> Result<Path
     Ok(project_dir)
 }
 
-fn write_react_starter(dir: &Path, name: &str) -> Result<()> {
-    fs::create_dir_all(dir.join("src"))?;
-    fs::write(
-        dir.join("package.json"),
-        format!(
-            "{{\n  \"name\": \"{name}\",\n  \"private\": true,\n  \"version\": \"0.1.0\",\n  \"type\": \"module\",\n  \"scripts\": {{\n    \"dev\": \"vite\",\n    \"build\": \"tsc -b && vite build\"\n  }},\n  \"dependencies\": {{\n    \"react\": \"^19.0.0\",\n    \"react-dom\": \"^19.0.0\",\n    \"lucide-react\": \"^0.475.0\",\n    \"zustand\": \"^5.0.0\"\n  }},\n  \"devDependencies\": {{\n    \"@tailwindcss/vite\": \"^4.0.0\",\n    \"tailwindcss\": \"^4.0.0\",\n    \"typescript\": \"^5.7.3\",\n    \"vite\": \"^6.1.0\"\n  }}\n}}\n"
+fn free_project_dir(projects: &Path, name: &str) -> (String, PathBuf) {
+    let is_free = |p: &Path| match fs::read_dir(p) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => !p.exists(),
+    };
+    let mut candidate = name.to_string();
+    let mut n = 2;
+    while !is_free(&projects.join(&candidate)) {
+        candidate = format!("{name}-{n}");
+        n += 1;
+    }
+    let dir = projects.join(&candidate);
+    (candidate, dir)
+}
+
+/// A starter file: its path in the project, and its text. `__NAME__` is the project's name,
+/// `__PACKAGE__` the same in the form that npm, Maven and Cargo accept.
+type StarterFile = (&'static str, &'static str);
+
+macro_rules! starter {
+    ($id:literal: $($target:literal <- $source:literal),+ $(,)?) => {
+        &[$(($target, include_str!(concat!("../blueprints/", $id, "/", $source)))),+]
+    };
+}
+
+fn starter_files(blueprint_id: &str) -> Option<&'static [StarterFile]> {
+    Some(match blueprint_id {
+        "react-tailwind" => starter!("react-tailwind":
+            "README.md" <- "README.md",
+            ".gitignore" <- "gitignore",
+            "index.html" <- "index.html",
+            "package.json" <- "package.json",
+            "src/App.tsx" <- "src/App.tsx",
+            "src/index.css" <- "src/index.css",
+            "src/main.tsx" <- "src/main.tsx",
+            "tsconfig.json" <- "tsconfig.json",
+            "vite.config.ts" <- "vite.config.ts",
         ),
-    )?;
-    fs::write(
-        dir.join("index.html"),
-        format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"UTF-8\" /><title>{name}</title></head>\n<body class=\"bg-slate-950 text-white\"><div id=\"root\"></div><script type=\"module\" src=\"/src/main.tsx\"></script></body>\n</html>\n"
+        "nextjs-fullstack" => starter!("nextjs-fullstack":
+            "README.md" <- "README.md",
+            "app/api/hello/route.ts" <- "app/api/hello/route.ts",
+            "app/globals.css" <- "app/globals.css",
+            "app/layout.tsx" <- "app/layout.tsx",
+            "app/page.tsx" <- "app/page.tsx",
+            ".gitignore" <- "gitignore",
+            "next.config.ts" <- "next.config.ts",
+            "package.json" <- "package.json",
+            "postcss.config.mjs" <- "postcss.config.mjs",
+            "tsconfig.json" <- "tsconfig.json",
         ),
-    )?;
-    fs::write(
-        dir.join("src/main.tsx"),
-        "import React from 'react';\nimport ReactDOM from 'react-dom/client';\n\nfunction App() {\n  return (\n    <main className=\"min-h-screen flex items-center justify-center\">\n      <h1 className=\"text-4xl font-bold\">Built on VibeOS</h1>\n    </main>\n  );\n}\n\nReactDOM.createRoot(document.getElementById('root')!).render(<App />);\n",
-    )?;
+        "fastapi-python" => starter!("fastapi-python":
+            "README.md" <- "README.md",
+            ".gitignore" <- "gitignore",
+            "main.py" <- "main.py",
+            "requirements.txt" <- "requirements.txt",
+        ),
+        "java-spring" => starter!("java-spring":
+            "README.md" <- "README.md",
+            ".gitignore" <- "gitignore",
+            "pom.xml" <- "pom.xml",
+            "src/main/java/dev/vetra/App.java" <- "src/main/java/dev/vetra/App.java",
+        ),
+        "rust-cli" => starter!("rust-cli":
+            "Cargo.toml" <- "Cargo.toml.in",
+            "README.md" <- "README.md",
+            ".gitignore" <- "gitignore",
+            "rust-toolchain.toml" <- "rust-toolchain.toml.in",
+            "src/main.rs" <- "src/main.rs",
+        ),
+        _ => return None,
+    })
+}
+
+/// npm wants lowercase, Cargo no digit in front.
+fn package_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let trimmed = lower.trim_matches(['-', '_']);
+    if trimmed.starts_with(|c: char| c.is_ascii_lowercase()) {
+        trimmed.to_string()
+    } else {
+        format!("app-{trimmed}").trim_end_matches('-').to_string()
+    }
+}
+
+fn write_starter(dir: &Path, name: &str, files: &[StarterFile]) -> Result<()> {
+    let package = package_name(name);
+    for (path, text) in files {
+        let target = dir.join(path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target, text.replace("__NAME__", name).replace("__PACKAGE__", &package))
+            .with_context(|| format!("Failed to write {}", target.display()))?;
+    }
     Ok(())
 }
 
-fn write_nextjs_starter(dir: &Path, name: &str) -> Result<()> {
-    fs::create_dir_all(dir.join("app"))?;
-    fs::write(
-        dir.join("package.json"),
-        format!(
-            "{{\n  \"name\": \"{name}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"scripts\": {{\n    \"dev\": \"next dev --turbopack\",\n    \"build\": \"next build\",\n    \"start\": \"next start\"\n  }},\n  \"dependencies\": {{\n    \"next\": \"^15.2.0\",\n    \"react\": \"^19.0.0\",\n    \"react-dom\": \"^19.0.0\"\n  }},\n  \"devDependencies\": {{\n    \"typescript\": \"^5.7.3\",\n    \"tailwindcss\": \"^4.0.0\"\n  }}\n}}\n"
-        ),
-    )?;
-    fs::write(
-        dir.join("app/page.tsx"),
-        "export default function Home() {\n  return <main style={{ padding: 48 }}><h1>Next.js on VibeOS</h1></main>;\n}\n",
-    )?;
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn write_fastapi_starter(dir: &Path, name: &str) -> Result<()> {
-    fs::write(
-        dir.join("pyproject.toml"),
-        format!(
-            "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = [\"fastapi>=0.115\", \"uvicorn[standard]>=0.34\"]\n"
-        ),
-    )?;
-    fs::write(
-        dir.join("main.py"),
-        "from fastapi import FastAPI\n\napp = FastAPI(title=\"VibeOS API\")\n\n@app.get(\"/\")\ndef root():\n    return {\"status\": \"vibing\", \"os\": \"VibeOS\"}\n",
-    )?;
-    Ok(())
-}
+    #[test]
+    fn existing_projects_are_never_overwritten() {
+        let root = std::env::temp_dir().join(format!("vetra-bp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("app")).unwrap();
+        assert_eq!(free_project_dir(&root, "app").0, "app"); // empty folder: fine
+        fs::write(root.join("app/main.py"), "mine").unwrap();
+        assert_eq!(free_project_dir(&root, "app").0, "app-2");
+        fs::write(root.join("app-2"), "a file").unwrap();
+        assert_eq!(free_project_dir(&root, "app").0, "app-3");
+        let _ = fs::remove_dir_all(&root);
+    }
 
-fn write_java_starter(dir: &Path, name: &str) -> Result<()> {
-    fs::create_dir_all(dir.join("src/main/java/dev/vibeos"))?;
-    fs::write(
-        dir.join("pom.xml"),
-        format!(
-            "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>dev.vibeos</groupId>\n  <artifactId>{name}</artifactId>\n  <version>0.1.0</version>\n  <properties>\n    <maven.compiler.release>21</maven.compiler.release>\n  </properties>\n</project>\n"
-        ),
-    )?;
-    fs::write(
-        dir.join("src/main/java/dev/vibeos/App.java"),
-        "package dev.vibeos;\n\npublic class App {\n    public static void main(String[] args) {\n        System.out.println(\"Hello from Java 21 on VibeOS!\");\n    }\n}\n",
-    )?;
-    Ok(())
-}
+    #[test]
+    fn package_names_suit_every_tool() {
+        assert_eq!(package_name("My-App"), "my-app");
+        assert_eq!(package_name("3d-viewer"), "app-3d-viewer");
+        assert_eq!(package_name("--"), "app");
+    }
 
-fn write_rust_starter(dir: &Path, name: &str) -> Result<()> {
-    fs::create_dir_all(dir.join("src"))?;
-    fs::write(
-        dir.join("Cargo.toml"),
-        format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nanyhow = \"1.0\"\nclap = {{ version = \"4.5\", features = [\"derive\"] }}\n"
-        ),
-    )?;
-    fs::write(
-        dir.join("src/main.rs"),
-        "fn main() {\n    println!(\"Built with Rust on VibeOS!\");\n}\n",
-    )?;
-    Ok(())
+    /// Also checks that no file in the folder was forgotten in `starter_files`.
+    #[test]
+    fn every_blueprint_is_complete() {
+        fn count(dir: &Path) -> usize {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { count(&p) } else { 1 })
+                .sum()
+        }
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("blueprints");
+        let out = std::env::temp_dir().join(format!("vetra-bp-all-{}", std::process::id()));
+        for bp in builtin_blueprints() {
+            let files = starter_files(bp.id).unwrap();
+            assert_eq!(files.len(), count(&source.join(bp.id)), "{}", bp.id);
+            let dir = out.join(bp.id);
+            write_starter(&dir, "My-App", files).unwrap();
+            for (path, _) in files {
+                let text = fs::read_to_string(dir.join(path)).unwrap();
+                assert!(!text.contains("__NAME__") && !text.contains("__PACKAGE__"), "{path}");
+            }
+            assert!(dir.join("README.md").is_file() && dir.join(".gitignore").is_file());
+        }
+        let _ = fs::remove_dir_all(&out);
+        assert!(starter_files("unknown").is_none());
+    }
+
+    /// For `tests/blueprints.sh`: writes all starters into the folder in VETRA_BLUEPRINT_OUT.
+    #[test]
+    #[ignore]
+    fn write_all_for_build_test() {
+        let out = PathBuf::from(std::env::var_os("VETRA_BLUEPRINT_OUT").unwrap());
+        for bp in builtin_blueprints() {
+            write_starter(&out.join(bp.id), "My-App", starter_files(bp.id).unwrap()).unwrap();
+        }
+    }
 }

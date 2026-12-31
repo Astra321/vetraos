@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Changes a display setting for 15 seconds and takes it back unless Settings answers "keep".
+# Usage: vetra-display-try OUTPUT mode|scale NEW OLD
+#
+# This is a program of its own because a wrong mode can leave the screen black: the way back must not
+# depend on a window that nobody can see, or that was closed.
+set -u
+
+[ $# -eq 4 ] || { echo "Usage: vetra-display-try OUTPUT mode|scale NEW OLD" >&2; exit 64; }
+OUTPUT="$1" WHAT="$2" NEW="$3" OLD="$4"
+case "$WHAT" in mode | scale) ;; *) echo "Unknown display setting: $WHAT" >&2; exit 64 ;; esac
+
+RT="${XDG_RUNTIME_DIR:-$HOME/.vibeos/run}"
+mkdir -p "$RT"
+ANSWER="$RT/vetra-display.answer"
+PENDING="$RT/vetra-display.pending"
+WAIT="${VETRA_DISPLAY_WAIT:-15}"
+
+exec 8>"$RT/vetra-display.lock"
+if ! flock -n 8; then
+  echo "Answer the last display change first." >&2
+  exit 2
+fi
+rm -f "$ANSWER"
+
+apply() {
+  if [ "$WHAT" = mode ] && [ "$1" = Auto ]; then
+    wlr-randr --output "$OUTPUT" --preferred
+  elif [ "$WHAT" = mode ]; then
+    wlr-randr --output "$OUTPUT" --mode "$1Hz"
+  else
+    wlr-randr --output "$OUTPUT" --scale "$1"
+  fi
+}
+
+go_back() {
+  local try
+  for try in 1 2 3; do
+    apply "$OLD" && return 0
+    sleep 1
+  done
+  command -v vetra-log >/dev/null 2>&1 \
+    && vetra-log vetra-display-try DISPLAY_REVERT "The old display setting could not be restored" "$OUTPUT $WHAT $OLD"
+  return 1
+}
+
+if ! apply "$NEW"; then
+  go_back >/dev/null 2>&1
+  echo "The display did not accept this setting." >&2
+  exit 3
+fi
+
+DEADLINE=$(($(date +%s) + WAIT))
+printf '%s\t%s\t%s\n' "$DEADLINE" "$OUTPUT" "$NEW" >"$PENDING"
+
+# Waits in its own session, so that closing the panel or the terminal does not end it
+export OUTPUT WHAT OLD ANSWER PENDING DEADLINE
+export -f apply go_back
+setsid bash -c '
+  while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    [ -e "$ANSWER" ] && break
+    sleep 0.2
+  done
+  answer="$(cat "$ANSWER" 2>/dev/null)"
+  [ "$answer" = keep ] || go_back
+  rm -f "$ANSWER" "$PENDING"
+' </dev/null >/dev/null 2>&1 &
+exit 0

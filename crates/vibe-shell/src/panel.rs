@@ -1,3 +1,5 @@
+#[path = "panel_desktop.rs"]
+mod desktop;
 mod icons;
 mod theme;
 
@@ -25,26 +27,32 @@ use theme::{
     ACCENT_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use vibe_core::ai_monitor::{sample_ai_radar, AiRadarSnapshot};
-use vibe_core::apps::{default_apps, discover_windows_exes, AppEntry, AppKind};
+use vibe_core::apps::{default_apps, discover_desktop_apps, discover_windows_exes, AppEntry, AppKind};
 use vibe_core::blueprints::{builtin_blueprints, scaffold_blueprint, ProjectBlueprint};
-use vibe_core::clipboard::{copy_to_clipboard, load_clipboard_history, ClipEntry};
+use vibe_core::clipboard::{
+    clear_clipboard_history, copy_clip, copy_to_clipboard, delete_clip, load_clipboard_history,
+    pin_clip, ClipEntry,
+};
 use vibe_core::devtools::{
-    base64_decode, base64_encode, decode_jwt, format_json, generate_uuid_v4, minify_json,
+    base64_decode, base64_encode, decode_jwt, eval_math, format_json, generate_uuid_v4, minify_json,
     unix_now_summary,
 };
+use desktop::{Desk, DeskMsg};
+use vibe_core::displays::{list_displays, DisplayOutput};
 use vibe_core::diagnostics::{
     clear_error_log, load_telemetry_config, read_recent_errors, save_telemetry_config,
-    send_diagnostics_report, ErrorEvent, TelemetryConfig,
+    preview_diagnostics_report, send_diagnostics_report, ErrorEvent, TelemetryConfig,
 };
+use vibe_core::runtime::runtime_path;
 use vibe_core::ports::{kill_port, open_url, scan_dev_ports, share_port_tunnel, ActivePort};
 use vibe_core::skills::{
     discover_skills, load_curated_manifest, load_state, save_state, SkillInfo, SkillRepoEntry,
 };
 use vibe_core::system_controls::{
-    connect_wifi_with_password, has_saved_wifi_profile, list_displays, media_action, quick_ai_ask,
+    connect_wifi_with_password, has_saved_wifi_profile, media_action, quick_ai_ask,
     quick_ai_ask_with_model, read_system_controls, rescan_wifi, search_user_files,
-    set_brightness, set_display_mode, set_display_scale, set_power_profile, set_volume,
-    toggle_dnd, toggle_focus_mode, toggle_mute, toggle_night_light, DisplayOutput,
+    set_brightness, set_power_profile, set_volume,
+    toggle_dnd, toggle_focus_mode, toggle_mute, toggle_night_light,
     SystemControlsState,
 };
 use vibe_core::telemetry::{SystemSnapshot, TelemetryMonitor};
@@ -55,12 +63,64 @@ use vibe_core::updater::{
 };
 use vibe_core::vibe_home;
 
-const PANEL_PID_FILE: &str = "/tmp/koda-panel.pid";
-const PANEL_MODE_FILE: &str = "/tmp/koda-panel.mode";
-const WIN_CMD_FILE: &str = "/tmp/koda-win.cmd";
-const WIN_LIST_FILE: &str = "/tmp/koda-windows.json";
+const SEARCH_ID: &str = "spotlight-search";
 
-/// KodaOS 2.0 Obsidian — Native Wayland wlr-layer-shell floating popovers, Unified Settings GUI,
+/// Everything the launcher can start: the VetraOS set, installed programs, Windows programs.
+fn load_all_apps() -> Vec<AppEntry> {
+    let mut apps = default_apps();
+    apps.extend(discover_desktop_apps());
+    apps.extend(discover_windows_exes());
+    apps
+}
+
+/// Starts a program and waits for it in the background, so it never stays behind as a zombie.
+fn launch<S: AsRef<std::ffi::OsStr>>(cmd: &str, args: &[S]) -> Result<(), String> {
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("{cmd} is not installed")
+            } else {
+                format!("{cmd} could not start: {e}")
+            }
+        })?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn run_ok(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Size of the compressed swap in memory, from `/proc/swaps`.
+fn zram_label() -> String {
+    let kb: u64 = fs::read_to_string("/proc/swaps")
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("/dev/zram"))
+        .filter_map(|l| l.split_whitespace().nth(2)?.parse::<u64>().ok())
+        .sum();
+    if kb == 0 {
+        "zRAM off".into()
+    } else {
+        format!("{:.1} GB zRAM", kb as f64 / 1_048_576.0)
+    }
+}
+
+/// VetraOS — Native Wayland wlr-layer-shell floating popovers, Unified Settings GUI,
 /// Snip+OCR overlay, cursor-anchored right-click menus, and Hardware OSD HUD.
 fn main() -> Result<(), iced_layershell::Error> {
     vibe_core::diagnostics::install_panic_hook("koda-panel");
@@ -70,8 +130,8 @@ fn main() -> Result<(), iced_layershell::Error> {
 
     let is_osd = mode_arg.starts_with("osd:");
     if !is_osd {
-        let _ = fs::write(PANEL_PID_FILE, std::process::id().to_string());
-        let _ = fs::write(PANEL_MODE_FILE, &mode_arg);
+        let _ = fs::write(runtime_path("koda-panel.pid"), std::process::id().to_string());
+        let _ = fs::write(runtime_path("koda-panel.mode"), &mode_arg);
     }
 
     let anchor_x: Option<i32> = std::env::var("KODA_ANCHOR_X")
@@ -117,26 +177,27 @@ fn main() -> Result<(), iced_layershell::Error> {
                 Anchor::Bottom | Anchor::Left,
                 (520, 505),
                 (0, 0, 8, 14),
-                KeyboardInteractivity::OnDemand,
+                // Typing must work at once, without a click into the search field first
+                KeyboardInteractivity::Exclusive,
             ),
             "winx" => {
                 if anchor_x.map(|cx| cx > 600).unwrap_or(false) {
                     (
                         Anchor::Bottom | Anchor::Right,
-                        (250, 320),
+                        (250, 352),
                         (0, 14, 8, 0),
                         KeyboardInteractivity::OnDemand,
                     )
                 } else {
                     (
                         Anchor::Bottom | Anchor::Left,
-                        (250, 320),
+                        (250, 352),
                         (0, 0, 8, 14),
                         KeyboardInteractivity::OnDemand,
                     )
                 }
             }
-            "settings" | "update" => (
+            m if m == "update" || m.starts_with("settings") => (
                 Anchor::Bottom,
                 (860, 520),
                 (0, 0, 24, 0),
@@ -205,6 +266,12 @@ fn main() -> Result<(), iced_layershell::Error> {
                     )
                 }
             }
+            "notices" => (
+                Anchor::Bottom | Anchor::Right,
+                (372, 600),
+                (0, 14, 8, 0),
+                KeyboardInteractivity::OnDemand,
+            ),
             "qs" => (
                 Anchor::Bottom | Anchor::Right,
                 (372, 495),
@@ -238,12 +305,12 @@ fn main() -> Result<(), iced_layershell::Error> {
 
 fn remove_own_pid_files() {
     let my_pid = std::process::id().to_string();
-    let owned = fs::read_to_string(PANEL_PID_FILE)
+    let owned = fs::read_to_string(runtime_path("koda-panel.pid"))
         .map(|s| s.trim() == my_pid)
         .unwrap_or(true);
     if owned {
-        let _ = fs::remove_file(PANEL_PID_FILE);
-        let _ = fs::remove_file(PANEL_MODE_FILE);
+        let _ = fs::remove_file(runtime_path("koda-panel.pid"));
+        let _ = fs::remove_file(runtime_path("koda-panel.mode"));
     }
 }
 
@@ -298,7 +365,7 @@ struct OpenWinEntry {
 }
 
 fn load_open_windows() -> Vec<OpenWinEntry> {
-    let Ok(raw) = fs::read_to_string(WIN_LIST_FILE) else {
+    let Ok(raw) = fs::read_to_string(runtime_path("koda-windows.json")) else {
         return Vec::new();
     };
     raw.lines()
@@ -350,6 +417,7 @@ enum PanelMode {
     Ai,
     Clip,
     QuickSettings,
+    Notices,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +434,9 @@ enum HubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Display,
+    Sound,
+    Input,
+    Region,
     Network,
     Power,
     Shortcuts,
@@ -391,10 +462,19 @@ enum Message {
     LoadedClip(Vec<ClipEntry>),
     LoadedQs(SystemControlsState, SystemSnapshot),
     LoadedSettings(SystemControlsState, SystemSnapshot, Vec<DisplayOutput>),
-    LoadedFiles(Vec<PathBuf>),
-    LoadedQuickAi(String),
+    LoadedFiles(String, Vec<PathBuf>),
+    LoadedQuickAi(String, String),
+    Toast(String),
+    /// First press of a button that cannot be undone: (what it is, what to tell the person)
+    Arm(String, String),
+    PortKilled(u16, Result<(), String>, Vec<ActivePort>),
+    ClearClipboard,
     SwitchHubTab(HubTab),
     SwitchSettingsTab(SettingsTab),
+    LoadedSavedStates(Vec<vibe_core::updater::SavedState>),
+    RestoreState(String),
+    DeleteState(String),
+    StateRestored(Result<String, String>),
     SwitchPanelMode(String),
     SearchChanged(String),
     RunSpotlightSubmit,
@@ -424,6 +504,12 @@ enum Message {
     AiModelSelect(String),
     LoadedAiChat(String),
     CopyClip(String),
+    CopyEntry(ClipEntry),
+    PinClip(ClipEntry, bool),
+    DeleteClip(ClipEntry),
+    ClipChanged(Result<(), String>, Vec<ClipEntry>),
+    Desk(DeskMsg),
+    ScreenOff,
     ExplainClip(String),
     RewindSnapNow,
     RewindRestore(String),
@@ -444,8 +530,6 @@ enum Message {
     WifiConnectFinished(String, Result<(), String>, SystemControlsState, SystemSnapshot),
     CancelWifiPass,
     SwitchWallpaper(String),
-    SetDisplayMode(String, String),
-    SetDisplayScale(String, String),
     SystemPower(String),
     WindowCommand(String),
     SnipAnnotate(String),
@@ -466,8 +550,12 @@ enum Message {
     ToggleUpdaterSnapshot,
     ToggleUpdaterApt,
     ToggleUpdaterFlatpak,
-    // Error Diagnostics & Opt-In Telemetry
+    ToggleUpdaterChannel,
+    // Error reports: kept on this computer unless the person sends them
     ToggleTelemetryAutoSend,
+    PreviewReport,
+    ReportReady(Result<String, String>),
+    CloseReport,
     SendDiagnosticsNow,
     DiagnosticsSent(Result<String, String>),
     ClearDiagnosticsLog,
@@ -480,6 +568,12 @@ struct KodaPanel {
     icons: IconBank,
     loading: bool,
     active_wallpaper: String,
+    zram: String,
+    armed: Option<String>,
+    saved_states: Vec<vibe_core::updater::SavedState>,
+    restoring: bool,
+    report: Option<String>,
+    desk: Desk,
     apps: Vec<AppEntry>,
     open_windows: Vec<OpenWinEntry>,
     file_results: Vec<PathBuf>,
@@ -552,19 +646,27 @@ impl Application for KodaPanel {
         } else {
             match mode_str.to_lowercase().as_str() {
                 "winx" => PanelMode::WinX,
-                "settings" | "update" => PanelMode::Settings,
+                m if m == "update" || m.starts_with("settings") => PanelMode::Settings,
                 "hub" => PanelMode::Hub,
                 "ports" => PanelMode::Ports,
                 "ai" => PanelMode::Ai,
                 "clip" => PanelMode::Clip,
                 "qs" => PanelMode::QuickSettings,
+                "notices" => PanelMode::Notices,
                 _ => PanelMode::Start,
             }
         };
-        let initial_settings_tab = if mode_str.eq_ignore_ascii_case("update") {
-            SettingsTab::Update
-        } else {
-            SettingsTab::Display
+        // "settings:sound" opens that page
+        let initial_settings_tab = match mode_str.to_lowercase().trim_start_matches("settings:") {
+            "update" => SettingsTab::Update,
+            "sound" => SettingsTab::Sound,
+            "input" => SettingsTab::Input,
+            "region" => SettingsTab::Region,
+            "network" => SettingsTab::Network,
+            "power" => SettingsTab::Power,
+            "shortcuts" => SettingsTab::Shortcuts,
+            "system" => SettingsTab::System,
+            _ => SettingsTab::Display,
         };
 
         let open_windows = if matches!(mode, PanelMode::Start) {
@@ -573,7 +675,7 @@ impl Application for KodaPanel {
             Vec::new()
         };
         let snip_ocr_text = if matches!(mode, PanelMode::Snip { .. }) {
-            fs::read_to_string("/tmp/koda-snip-ocr.txt")
+            fs::read_to_string(runtime_path("koda-snip-ocr.txt"))
                 .unwrap_or_default()
                 .trim()
                 .to_string()
@@ -590,7 +692,10 @@ impl Application for KodaPanel {
                 thread::sleep(Duration::from_millis(1250));
                 Message::Dismiss
             }),
-            PanelMode::Start => spawn_bg(|| Message::LoadedExes(discover_windows_exes())),
+            PanelMode::Start => Task::batch([
+                iced::widget::text_input::focus(iced::widget::text_input::Id::new(SEARCH_ID)),
+                spawn_bg(|| Message::LoadedExes(load_all_apps())),
+            ]),
             PanelMode::WinX | PanelMode::AppContext { .. } | PanelMode::Snip { .. } => Task::none(),
             PanelMode::Settings => {
                 let t1 = spawn_bg(|| {
@@ -601,21 +706,33 @@ impl Application for KodaPanel {
                     Message::LoadedSettings(controls, snap, displays)
                 });
                 if auto_check_on_open {
-                    Task::batch([t1, spawn_bg(|| Message::UpdateStatusLoaded(check_for_updates()))])
+                    Task::batch([
+                        t1,
+                        spawn_bg(|| Message::UpdateStatusLoaded(check_for_updates())),
+                        spawn_bg(|| Message::LoadedSavedStates(vibe_core::updater::saved_states())),
+                    ])
                 } else {
-                    t1
+                    Task::batch([t1, desktop::load_tab(initial_settings_tab)])
                 }
             }
             PanelMode::Hub => spawn_bg(|| Message::LoadedHubData {
                 skills: discover_skills(),
                 curated: load_curated_manifest().repos,
-                exes: discover_windows_exes(),
+                exes: load_all_apps(),
                 rewinds: load_rewind_items(),
                 ui_components: load_ui_vault(),
             }),
             PanelMode::Ports => spawn_bg(|| Message::LoadedPorts(scan_dev_ports())),
             PanelMode::Ai => spawn_bg(|| Message::LoadedAi(sample_ai_radar())),
             PanelMode::Clip => spawn_bg(|| Message::LoadedClip(load_clipboard_history())),
+            PanelMode::Notices => Task::batch([
+                desktop::load_notices(),
+                // For the "Do not disturb" button
+                spawn_bg(|| {
+                    let mut tel = TelemetryMonitor::new();
+                    Message::LoadedQs(read_system_controls(), tel.sample())
+                }),
+            ]),
             PanelMode::QuickSettings => spawn_bg(|| {
                 let controls = read_system_controls();
                 let mut tel = TelemetryMonitor::new();
@@ -640,7 +757,15 @@ impl Application for KodaPanel {
                 settings_tab: initial_settings_tab,
                 icons: IconBank::load(),
                 loading: !starts_ready,
-                active_wallpaper: "obsidian".into(),
+                active_wallpaper: fs::read_to_string(vibe_home().join("wallpaper"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "obsidian".into()),
+                zram: zram_label(),
+                armed: None,
+                saved_states: Vec::new(),
+                restoring: false,
+                report: None,
+                desk: Desk::new(),
                 apps: default_apps(),
                 open_windows,
                 file_results: Vec::new(),
@@ -700,22 +825,35 @@ impl Application for KodaPanel {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let esc = keyboard::on_key_press(|key, _modifiers| match key {
-            Key::Named(Named::Escape) => Some(Message::Dismiss),
+        // Not `on_key_press`: that one misses Escape while a text field has the focus
+        let esc = iced::event::listen_with(|event, _status, _window| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Escape),
+                ..
+            }) => Some(Message::Dismiss),
             _ => None,
         });
+        let desk = self.desk_ticks();
         if self.update_progress.running {
             let poll = iced::time::every(Duration::from_millis(650)).map(|_| Message::UpdatePollTick);
-            Subscription::batch([esc, poll])
+            Subscription::batch([esc, desk, poll])
         } else {
-            esc
+            Subscription::batch([esc, desk])
         }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let is_osd = matches!(self.mode, PanelMode::Osd { .. });
+        if !matches!(message, Message::UpdatePollTick | Message::Desk(DeskMsg::DisplayTick)) {
+            self.armed = None;
+        }
         match message {
             Message::Dismiss => exit_panel(is_osd),
+            Message::Arm(what, note) => {
+                self.armed = Some(what);
+                self.toast = note;
+            }
+            Message::Toast(t) => self.toast = t,
             Message::SwitchPanelMode(next_mode) => {
                 // Remove our own PID file BEFORE spawning the replacement panel so we never delete the new PID!
                 if !is_osd {
@@ -729,9 +867,7 @@ impl Application for KodaPanel {
                     .spawn();
                 std::process::exit(0);
             }
-            Message::LoadedExes(exes) => {
-                let mut apps = default_apps();
-                apps.extend(exes);
+            Message::LoadedExes(apps) => {
                 self.apps = apps;
                 self.loading = false;
             }
@@ -745,9 +881,7 @@ impl Application for KodaPanel {
                 self.skills = skills;
                 self.curated = curated;
                 self.ui_components = ui_components;
-                let mut apps = default_apps();
-                apps.extend(exes);
-                self.apps = apps;
+                self.apps = exes;
                 self.rewind_items = rewinds;
                 self.loading = false;
             }
@@ -789,11 +923,18 @@ impl Application for KodaPanel {
                 self.displays = displays;
                 self.loading = false;
             }
-            Message::LoadedFiles(files) => {
-                self.file_results = files;
+            Message::LoadedFiles(needle, files) => {
+                // An answer to what was typed earlier must not replace a newer one
+                let now = self.search_query.trim().strip_prefix('/').unwrap_or("").trim();
+                if now == needle {
+                    self.file_results = files;
+                }
             }
-            Message::LoadedQuickAi(ans) => {
-                self.quick_ai_answer = ans;
+            Message::LoadedQuickAi(question, ans) => {
+                let now = self.search_query.trim().strip_prefix('?').unwrap_or("").trim();
+                if now == question {
+                    self.quick_ai_answer = ans;
+                }
             }
             Message::SwitchHubTab(tab) => {
                 if tab == HubTab::Rewind {
@@ -803,14 +944,47 @@ impl Application for KodaPanel {
             }
             Message::SwitchSettingsTab(tab) => {
                 self.settings_tab = tab;
+                if tab == SettingsTab::Update {
+                    return spawn_bg(|| Message::LoadedSavedStates(vibe_core::updater::saved_states()));
+                }
+                return desktop::load_tab(tab);
             }
+            Message::LoadedSavedStates(states) => self.saved_states = states,
+            Message::RestoreState(name) => {
+                if !self.restoring && !self.update_progress.running {
+                    self.restoring = true;
+                    self.toast = "Going back...".into();
+                    return spawn_bg(move || Message::StateRestored(vibe_core::updater::restore_saved_state(&name)));
+                }
+            }
+            Message::DeleteState(name) => {
+                if !self.restoring && !self.update_progress.running {
+                    self.restoring = true;
+                    self.toast = "Deleting the saved state...".into();
+                    return spawn_bg(move || Message::StateRestored(vibe_core::updater::delete_saved_state(&name)));
+                }
+            }
+            Message::StateRestored(res) => {
+                self.restoring = false;
+                self.toast = match res {
+                    Ok(said) => said,
+                    Err(e) => format!("Nothing was changed: {e}"),
+                };
+                return spawn_bg(|| Message::LoadedSavedStates(vibe_core::updater::saved_states()));
+            }
+            Message::Desk(m) => return self.update_desk(m),
             Message::SearchChanged(q) => {
                 self.search_query = q.clone();
+                self.quick_ai_answer.clear();
                 if let Some(fq) = q.trim().strip_prefix('/') {
                     let needle = fq.trim().to_string();
                     if needle.len() >= 2 {
-                        return spawn_bg(move || Message::LoadedFiles(search_user_files(&needle)));
+                        return spawn_bg(move || {
+                            let files = search_user_files(&needle);
+                            Message::LoadedFiles(needle, files)
+                        });
                     }
+                    self.file_results.clear();
                 } else {
                     self.file_results.clear();
                 }
@@ -818,15 +992,21 @@ impl Application for KodaPanel {
             Message::RunSpotlightSubmit => {
                 let raw = self.search_query.trim().to_string();
                 if let Some(expr) = raw.strip_prefix('=') {
-                    if let Some(val) = eval_simple_math(expr) {
-                        let _ = copy_to_clipboard(&val);
-                        self.toast = format!("Copied result: {val}");
-                    }
+                    self.toast = match eval_math(expr) {
+                        Some(val) => match copy_to_clipboard(&val) {
+                            Ok(_) => format!("Copied result: {val}"),
+                            Err(e) => format!("{val} (not copied: {e})"),
+                        },
+                        None => "That is not a calculation.".into(),
+                    };
                 } else if let Some(question) = raw.strip_prefix('?') {
                     let q = question.trim().to_string();
                     if !q.is_empty() {
                         self.quick_ai_answer = "Asking local Ollama...".into();
-                        return spawn_bg(move || Message::LoadedQuickAi(quick_ai_ask(&q)));
+                        return spawn_bg(move || {
+                            let ans = quick_ai_ask(&q);
+                            Message::LoadedQuickAi(q, ans)
+                        });
                     }
                 } else if let Some(cmd) = raw.strip_prefix('>') {
                     let lower = cmd.trim().to_lowercase();
@@ -855,18 +1035,29 @@ impl Application for KodaPanel {
                             .spawn();
                     }
                     exit_panel(is_osd);
+                } else if raw.starts_with('/') {
+                    if let Some(first) = self.file_results.first() {
+                        return self.update(open_file_message(first));
+                    }
+                } else if !raw.is_empty() {
+                    // Enter opens the first line of the list
+                    let q = raw.to_lowercase();
+                    let window = self.matching_windows(&q).first().map(|w| w.id);
+                    if let Some(id) = window {
+                        return self.update(Message::WindowCommand(format!("focus:{id}")));
+                    }
+                    let first = self.matching_apps(&q).first().map(|a| (a.command.clone(), a.args.clone()));
+                    match first {
+                        Some((cmd, args)) => return self.update(Message::LaunchApp(cmd, args)),
+                        None => self.toast = format!("Nothing found for \"{raw}\"."),
+                    }
                 }
             }
             Message::ExePathChanged(p) => self.exe_path_input = p,
-            Message::LaunchApp(cmd, args) => {
-                let _ = Command::new(&cmd)
-                    .args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                exit_panel(is_osd);
-            }
+            Message::LaunchApp(cmd, args) => match launch(&cmd, &args) {
+                Ok(()) => exit_panel(is_osd),
+                Err(e) => self.toast = e,
+            },
             Message::LaunchCustomExe => {
                 let path = self.exe_path_input.trim().to_string();
                 if !path.is_empty() {
@@ -882,8 +1073,10 @@ impl Application for KodaPanel {
                         args.push("--isolated".into());
                     }
                     args.push(path);
-                    let _ = Command::new(bin).args(&args).spawn();
-                    exit_panel(is_osd);
+                    match launch(bin, &args) {
+                        Ok(()) => exit_panel(is_osd),
+                        Err(e) => self.toast = e,
+                    }
                 }
             }
             Message::ToggleExeGpuTurbo => self.exe_gpu_turbo = !self.exe_gpu_turbo,
@@ -903,12 +1096,19 @@ impl Application for KodaPanel {
                 } else {
                     vibe_home().join("wine/default/drive_c")
                 };
-                let _ = Command::new("cosmic-files").arg(&target).spawn();
-                exit_panel(is_osd);
+                match launch("/usr/local/bin/vetra-files-launch", &[&target]) {
+                    Ok(()) => exit_panel(is_osd),
+                    Err(e) => self.toast = e,
+                }
             }
             Message::PinExe(path) => {
-                let _ = Command::new("vibe-exe").args(["pin", &path]).spawn();
-                self.toast = "Pinned Windows app to Start".into();
+                return spawn_bg(move || {
+                    Message::Toast(if run_ok("vibe-exe", &["pin", &path]) {
+                        "Pinned Windows app to Start".into()
+                    } else {
+                        "The app could not be pinned.".into()
+                    })
+                });
             }
             Message::SkillSearchChanged(q) => self.skill_search = q,
             Message::SkillCategorySelected(cat) => self.skill_category = cat,
@@ -919,17 +1119,20 @@ impl Application for KodaPanel {
                 } else {
                     state.disabled.push(id.clone());
                 }
-                let _ = save_state(&state);
+                if let Err(e) = save_state(&state) {
+                    self.toast = format!("The change could not be saved: {e}");
+                    return Task::none();
+                }
                 for s in &mut self.skills {
                     if s.id == id {
                         s.enabled = !state.disabled.contains(&s.id);
                     }
                 }
-                let _ = Command::new("vibe-skills").arg("sync").spawn();
+                return sync_skills();
             }
             Message::SyncSkillsNow => {
-                let _ = Command::new("vibe-skills").arg("sync").spawn();
-                self.toast = "Synced skills across all agents".into();
+                self.toast = "Syncing skills...".into();
+                return sync_skills();
             }
             Message::PullCuratedSkills => {
                 let _ = Command::new("alacritty")
@@ -942,31 +1145,58 @@ impl Application for KodaPanel {
                 return spawn_bg(|| Message::LoadedHubData {
                     skills: discover_skills(),
                     curated: load_curated_manifest().repos,
-                    exes: discover_windows_exes(),
+                    exes: load_all_apps(),
                     rewinds: load_rewind_items(),
                     ui_components: load_ui_vault(),
                 });
             }
             Message::ProjectNameChanged(name) => self.new_project_name = name,
             Message::CreateBlueprint(bp_id, ide_cmd) => {
-                if let Ok(dir) = scaffold_blueprint(&bp_id, &self.new_project_name) {
-                    let _ = Command::new(&ide_cmd).arg(dir).spawn();
-                    exit_panel(is_osd);
+                match scaffold_blueprint(&bp_id, &self.new_project_name) {
+                    Ok(dir) => match launch(&ide_cmd, &[&dir]) {
+                        Ok(()) => exit_panel(is_osd),
+                        Err(e) => self.toast = format!("Created {}, but {e}", dir.display()),
+                    },
+                    Err(e) => self.toast = format!("The project could not be created: {e}"),
                 }
             }
             Message::OpenPort(url) => {
-                let _ = open_url(&url);
-                exit_panel(is_osd);
+                match open_url(&url) {
+                    Ok(()) => exit_panel(is_osd),
+                    Err(e) => self.toast = e,
+                }
             }
             Message::SharePort(port) => {
-                let _ = share_port_tunnel(port);
-                exit_panel(is_osd);
+                match share_port_tunnel(port) {
+                    Ok(()) => exit_panel(is_osd),
+                    Err(e) => self.toast = e,
+                }
             }
             Message::KillPort(port) => {
-                let _ = kill_port(port);
-                self.active_ports = scan_dev_ports();
-                self.toast = format!("Killed port :{port}");
+                self.toast = format!("Stopping the server on :{port}...");
+                return spawn_bg(move || {
+                    let res = kill_port(port);
+                    Message::PortKilled(port, res, scan_dev_ports())
+                });
             }
+            Message::PortKilled(port, res, ports) => {
+                self.toast = match res {
+                    Ok(()) => format!("Stopped the server on :{port}"),
+                    Err(e) => e,
+                };
+                self.active_ports = ports;
+            }
+            Message::ClearClipboard => match clear_clipboard_history() {
+                Ok(()) => {
+                    self.clipboard_history = load_clipboard_history();
+                    self.toast = if self.clipboard_history.is_empty() {
+                        "Clipboard history cleared.".into()
+                    } else {
+                        "Cleared. Pinned entries were kept.".into()
+                    };
+                }
+                Err(e) => self.toast = format!("The history could not be cleared: {e}"),
+            },
             Message::PullOllamaModel(model) => {
                 let _ = Command::new("alacritty")
                     .args(["-e", "/usr/local/bin/vetra-ollama-chat", "pull", &model])
@@ -1006,19 +1236,36 @@ impl Application for KodaPanel {
                 self.ai_chat_busy = false;
                 self.ai_chat_answer = ans;
             }
+            Message::CopyEntry(entry) => match copy_clip(&entry) {
+                Ok(()) => exit_panel(is_osd),
+                Err(e) => self.toast = format!("Clipboard error: {e}"),
+            },
+            Message::PinClip(entry, pinned) => {
+                return spawn_bg(move || {
+                    let res = pin_clip(&entry, pinned);
+                    Message::ClipChanged(res, load_clipboard_history())
+                });
+            }
+            Message::DeleteClip(entry) => {
+                return spawn_bg(move || {
+                    let res = delete_clip(&entry);
+                    Message::ClipChanged(res, load_clipboard_history())
+                });
+            }
+            Message::ClipChanged(res, now) => {
+                self.clipboard_history = now;
+                self.toast = res.err().unwrap_or_default();
+            }
             Message::CopyClip(txt) => {
                 if txt.trim().is_empty() {
                     self.toast = "Nothing to copy yet.".into();
                 } else {
                     let keep_open = !matches!(self.mode, PanelMode::Clip);
                     let res = copy_to_clipboard(&txt);
-                    if keep_open {
-                        self.toast = match res {
-                            Ok(_) => "Copied to clipboard!".into(),
-                            Err(e) => format!("Clipboard error: {e}"),
-                        };
-                    } else {
-                        exit_panel(is_osd);
+                    match res {
+                        Ok(_) if keep_open => self.toast = "Copied to clipboard!".into(),
+                        Ok(_) => exit_panel(is_osd),
+                        Err(e) => self.toast = format!("Clipboard error: {e}"),
                     }
                 }
             }
@@ -1202,38 +1449,40 @@ impl Application for KodaPanel {
                 }
             }
             Message::SwitchWallpaper(name) => {
-                self.active_wallpaper = name.clone();
-                let _ = Command::new("koda-wallpaper").arg(&name).spawn();
+                match launch("/usr/local/bin/koda-wallpaper", &[&name]) {
+                    Ok(()) => self.active_wallpaper = name,
+                    Err(e) => self.toast = e,
+                }
             }
-            Message::SetDisplayMode(out, mode) => {
-                self.toast = format!("{out} -> {mode}");
-                let o = out.clone();
-                let m = mode.clone();
-                return spawn_bg(move || {
-                    set_display_mode(&o, &m);
-                    let controls = read_system_controls();
-                    let mut tel = TelemetryMonitor::new();
-                    Message::LoadedSettings(controls, tel.sample(), list_displays())
-                });
-            }
-            Message::SetDisplayScale(out, scale) => {
-                self.toast = format!("{out} scale {scale}x");
-                let o = out.clone();
-                let sc = scale.clone();
-                return spawn_bg(move || {
-                    set_display_scale(&o, &sc);
-                    let controls = read_system_controls();
-                    let mut tel = TelemetryMonitor::new();
-                    Message::LoadedSettings(controls, tel.sample(), list_displays())
+            Message::ScreenOff => {
+                return spawn_bg(|| match Command::new("/usr/local/bin/vetra-power").arg("screen-off").output() {
+                    Ok(o) if o.status.success() => Message::Dismiss,
+                    Ok(o) => Message::Toast(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                    Err(e) => Message::Toast(e.to_string()),
                 });
             }
             Message::SystemPower(action) => {
-                let _ = Command::new("systemctl").arg(&action).spawn();
-                exit_panel(is_osd);
+                self.toast = "Please wait...".into();
+                return spawn_bg(move || {
+                    // On success the computer goes down; an answer means that it did not
+                    let program = match action.as_str() {
+                        // Locks first; `logout` leaves a note for the login shell
+                        "suspend" | "logout" => "/usr/local/bin/vetra-power",
+                        _ => "systemctl",
+                    };
+                    let out = Command::new(program).arg(&action).output();
+                    match out {
+                        Ok(o) if o.status.success() => Message::Dismiss,
+                        Ok(o) => Message::Toast(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                        Err(e) => Message::Toast(e.to_string()),
+                    }
+                });
             }
             Message::WindowCommand(cmd) => {
-                let _ = fs::write(WIN_CMD_FILE, cmd);
-                exit_panel(is_osd);
+                match fs::write(runtime_path("koda-win.cmd"), cmd) {
+                    Ok(()) => exit_panel(is_osd),
+                    Err(e) => self.toast = format!("The dock could not be reached: {e}"),
+                }
             }
             Message::SnipAnnotate(img) => {
                 let _ = Command::new("swappy").args(["-f", &img]).spawn();
@@ -1263,8 +1512,10 @@ impl Application for KodaPanel {
             Message::UiSearchChanged(q) => self.ui_search = q,
             Message::UiCategorySelected(c) => self.ui_category = c,
             Message::UiCopyCode(name, code) => {
-                let _ = copy_to_clipboard(&code);
-                self.toast = format!("Copied {name} TSX to clipboard!");
+                self.toast = match copy_to_clipboard(&code) {
+                    Ok(_) => format!("Copied {name} TSX to clipboard!"),
+                    Err(e) => format!("Clipboard error: {e}"),
+                };
             }
             Message::UiDropComponent(id) => {
                 if let Some(comp) = self.ui_components.iter().find(|c| c.id == id) {
@@ -1309,7 +1560,7 @@ impl Application for KodaPanel {
                         st.commits_behind, st.apt_updates, st.flatpak_updates
                     )
                 } else {
-                    format!("VetraOS {} is completely up to date!", st.current_version)
+                    format!("VetraOS {} is up to date.", st.current_version)
                 };
                 self.update_status = st;
             }
@@ -1318,7 +1569,7 @@ impl Application for KodaPanel {
                     match start_system_update(&self.updater_cfg) {
                         Ok(_) => {
                             self.update_progress = read_update_progress();
-                            self.toast = "Installing VetraOS updates in background — safe Btrfs snapshot first...".into();
+                            self.toast = "Installing VetraOS updates in the background...".into();
                         }
                         Err(e) => self.toast = e,
                     }
@@ -1348,6 +1599,14 @@ impl Application for KodaPanel {
                 self.updater_cfg.include_apt = !self.updater_cfg.include_apt;
                 let _ = save_updater_config(&self.updater_cfg);
             }
+            Message::ToggleUpdaterChannel => {
+                let edge = self.updater_cfg.channel == "edge";
+                self.updater_cfg.channel = if edge { "stable" } else { "edge" }.into();
+                self.toast = match save_updater_config(&self.updater_cfg) {
+                    Ok(()) => "Saved. Press Check Now to look for updates there.".into(),
+                    Err(e) => e,
+                };
+            }
             Message::ToggleUpdaterFlatpak => {
                 self.updater_cfg.include_flatpak = !self.updater_cfg.include_flatpak;
                 let _ = save_updater_config(&self.updater_cfg);
@@ -1356,24 +1615,41 @@ impl Application for KodaPanel {
                 self.telemetry_cfg.auto_send = !self.telemetry_cfg.auto_send;
                 let _ = save_telemetry_config(&self.telemetry_cfg);
                 self.toast = if self.telemetry_cfg.auto_send {
-                    "Auto Error Telemetry ON (scrubbed reports -> Astra321/vetraos)".into()
+                    "VetraOS prepares reports and tells you. You read each one before it is sent.".into()
                 } else {
-                    "Auto Error Telemetry OFF (local logs only)".into()
+                    "No reports are prepared.".into()
                 };
             }
+            Message::PreviewReport => {
+                if !self.telemetry_sending {
+                    self.telemetry_sending = true;
+                    return spawn_bg(|| Message::ReportReady(preview_diagnostics_report()));
+                }
+            }
+            Message::ReportReady(res) => {
+                self.telemetry_sending = false;
+                match res {
+                    // Without errors there is no report, only a sentence
+                    Ok(t) if !t.starts_with("Goes to:") => self.toast = t,
+                    Ok(t) => self.report = Some(t),
+                    Err(e) => self.toast = format!("No report: {e}"),
+                }
+            }
+            Message::CloseReport => self.report = None,
             Message::SendDiagnosticsNow => {
                 if !self.telemetry_sending {
                     self.telemetry_sending = true;
-                    self.toast = "Scrubbing secrets & sending diagnostics to Astra321/vetraos...".into();
+                    self.toast = "Sending the report...".into();
                     return spawn_bg(|| Message::DiagnosticsSent(send_diagnostics_report()));
                 }
             }
             Message::DiagnosticsSent(res) => {
                 self.telemetry_sending = false;
+                self.report = None;
                 self.recent_errors = read_recent_errors(8);
                 self.toast = match res {
                     Ok(msg) => msg,
-                    Err(e) => format!("Telemetry note: {e}"),
+                    Err(e) => format!("Not sent: {e}"),
                 };
             }
             Message::ClearDiagnosticsLog => {
@@ -1406,6 +1682,7 @@ impl Application for KodaPanel {
             PanelMode::Ai => self.view_ai(),
             PanelMode::Clip => self.view_clip(),
             PanelMode::QuickSettings => self.view_quick_settings(),
+            PanelMode::Notices => self.view_notices(),
             PanelMode::Osd { .. } => unreachable!(),
         };
 
@@ -1424,7 +1701,58 @@ impl Application for KodaPanel {
     }
 }
 
+fn sync_skills() -> Task<Message> {
+    spawn_bg(|| {
+        Message::Toast(if run_ok("vibe-skills", &["sync"]) {
+            "Skills are synced for all agents".into()
+        } else {
+            "The skills could not be synced. Run `vibe-skills sync` to see why.".into()
+        })
+    })
+}
+
+fn open_file_message(p: &std::path::Path) -> Message {
+    let cmd = if p.is_dir() { "/usr/local/bin/vetra-files-launch" } else { "xdg-open" };
+    Message::LaunchApp(cmd.into(), vec![p.to_string_lossy().to_string()])
+}
+
 impl KodaPanel {
+    fn matching_windows(&self, q: &str) -> Vec<&OpenWinEntry> {
+        self.open_windows
+            .iter()
+            .filter(|w| w.title.to_lowercase().contains(q) || w.app_id.to_lowercase().contains(q))
+            .collect()
+    }
+
+    /// Names that start with the text come first, then names that contain it, then descriptions.
+    fn matching_apps(&self, q: &str) -> Vec<&AppEntry> {
+        let rank = |a: &AppEntry| {
+            let name = a.name.to_lowercase();
+            if name.starts_with(q) {
+                Some(0)
+            } else if name.contains(q) {
+                Some(1)
+            } else if a.subtitle.to_lowercase().contains(q) {
+                Some(2)
+            } else {
+                None
+            }
+        };
+        let mut found: Vec<(u8, &AppEntry)> =
+            self.apps.iter().filter_map(|a| rank(a).map(|r| (r, a))).collect();
+        found.sort_by_key(|(r, _)| *r);
+        found.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// For buttons that cannot be undone: the first press asks, the second one acts.
+    fn guarded(&self, what: &str, label: &'static str, note: &str, act: Message) -> (&'static str, Message) {
+        if self.armed.as_deref() == Some(what) {
+            ("Sure?", act)
+        } else {
+            (label, Message::Arm(what.into(), note.into()))
+        }
+    }
+
     fn app_icon<'a>(&self, app: &'a AppEntry, px: f32) -> Element<'a, Message> {
         if let Some(handle) = self.icons.for_app(app) {
             image(handle)
@@ -1561,6 +1889,7 @@ impl KodaPanel {
             "Apps, windows, /files, =math, ?ai, >cmd...",
             &self.search_query,
         )
+        .id(iced::widget::text_input::Id::new(SEARCH_ID))
         .on_input(Message::SearchChanged)
         .on_submit(Message::RunSpotlightSubmit)
         .style(glass_input_style)
@@ -1637,7 +1966,7 @@ impl KodaPanel {
 
             // 1. Inline Math
             if let Some(expr) = q.strip_prefix('=') {
-                if let Some(ans) = eval_simple_math(expr) {
+                if let Some(ans) = eval_math(expr) {
                     list = list.push(
                         button(text(format!("= {ans}   (Enter to Copy)")).size(13))
                             .width(Length::Fill)
@@ -1690,7 +2019,6 @@ impl KodaPanel {
                             .unwrap_or("file")
                             .to_string();
                         let full = p.to_string_lossy().to_string();
-                        let open_cmd = if p.is_dir() { "cosmic-files" } else { "xdg-open" };
                         list = list.push(
                             button(
                                 row![
@@ -1708,7 +2036,7 @@ impl KodaPanel {
                             .width(Length::Fill)
                             .padding([7, 10])
                             .style(|t, s| pill_button_style(t, s, false))
-                            .on_press(Message::LaunchApp(open_cmd.into(), vec![full])),
+                            .on_press(open_file_message(p)),
                         );
                     }
                 }
@@ -1725,9 +2053,7 @@ impl KodaPanel {
             }
             // 5. Open Window Jump + App Search
             else {
-                for w in self.open_windows.iter().filter(|w| {
-                    w.title.to_lowercase().contains(&q) || w.app_id.to_lowercase().contains(&q)
-                }) {
+                for w in self.matching_windows(&q) {
                     list = list.push(
                         button(
                             row![
@@ -1749,9 +2075,7 @@ impl KodaPanel {
                     );
                 }
 
-                for app in self.apps.iter().filter(|a| {
-                    a.name.to_lowercase().contains(&q) || a.subtitle.to_lowercase().contains(&q)
-                }) {
+                for app in self.matching_apps(&q) {
                     let tag = match app.kind {
                         AppKind::Browser => "WEB",
                         AppKind::Ide => "IDE",
@@ -1802,7 +2126,7 @@ impl KodaPanel {
         .align_y(Alignment::Center);
 
         column![
-            self.header_bar("Spotlight 2.0", "Win+Space · /files · ?ai · =math".into()),
+            self.header_bar("Spotlight", "Win+Space · /files · ?ai · =math".into()),
             search,
             quick_tools,
             body,
@@ -1813,6 +2137,35 @@ impl KodaPanel {
     }
 
     fn view_winx(&self) -> Element<'_, Message> {
+        let (reboot_label, reboot_msg) = self.guarded(
+            "reboot",
+            "Reboot",
+            "Unsaved work will be lost. Press again to reboot.",
+            Message::SystemPower("reboot".into()),
+        );
+        let (off_label, off_msg) = self.guarded(
+            "poweroff",
+            "Power",
+            "Unsaved work will be lost. Press again to power off.",
+            Message::SystemPower("poweroff".into()),
+        );
+        let (out_label, out_msg) = self.guarded(
+            "logout",
+            "Log out",
+            if vibe_core::prefs::signs_in_automatically() {
+                "All programs close and the desktop starts again. Press again."
+            } else {
+                "All programs close. Press again to log out."
+            },
+            Message::SystemPower("logout".into()),
+        );
+        let small = |label: &'static str, act: Message| {
+            button(container(text(label).size(10)).center_x(Length::Fill))
+                .width(Length::FillPortion(1))
+                .padding([6, 6])
+                .style(|t, s| pill_button_style(t, s, false))
+                .on_press(act)
+        };
         let item = |label: &'static str, cmd: &'static str, args: Vec<String>| {
             button(text(label).size(12))
                 .width(Length::Fill)
@@ -1822,14 +2175,14 @@ impl KodaPanel {
         };
 
         column![
-            self.header_bar("Quick Menu", "VetraOS 2.0 Obsidian".into()),
+            self.header_bar("Quick Menu", vibe_core::os_label()),
             button(text("VetraOS Settings (Win+I)").size(12))
                 .width(Length::Fill)
                 .padding([6, 11])
                 .style(|t, s| pill_button_style(t, s, true))
                 .on_press(Message::SwitchPanelMode("settings".into())),
             item("Terminal", "alacritty", vec![]),
-            item("Files", "cosmic-files", vec![]),
+            item("Files", "/usr/local/bin/vetra-files-launch", vec![]),
             item("Task Manager", "alacritty", vec!["-e".into(), "btm".into()]),
             item(
                 "Windows C:\\ Bridge",
@@ -1847,21 +2200,22 @@ impl KodaPanel {
                 ],
             ),
             row![
-                button(container(text("Lock").size(10)).center_x(Length::Fill))
+                small("Lock", Message::LockScreen),
+                small("Sleep", Message::SystemPower("suspend".into())),
+                small(out_label, out_msg),
+            ]
+            .spacing(5),
+            row![
+                button(container(text(reboot_label).size(10)).center_x(Length::Fill))
                     .width(Length::FillPortion(1))
                     .padding([6, 6])
                     .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::LockScreen),
-                button(container(text("Reboot").size(10)).center_x(Length::Fill))
-                    .width(Length::FillPortion(1))
-                    .padding([6, 6])
-                    .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::SystemPower("reboot".into())),
-                button(container(text("Power").size(10)).center_x(Length::Fill))
+                    .on_press(reboot_msg),
+                button(container(text(off_label).size(10)).center_x(Length::Fill))
                     .width(Length::FillPortion(1))
                     .padding([6, 6])
                     .style(danger_close_style)
-                    .on_press(Message::SystemPower("poweroff".into())),
+                    .on_press(off_msg),
             ]
             .spacing(5),
         ]
@@ -1931,7 +2285,7 @@ impl KodaPanel {
             let active = self.settings_tab == tab;
             button(text(label).size(12))
                 .width(Length::Fill)
-                .padding([9, 12])
+                .padding([7, 12])
                 .style(move |t, s| sidebar_row_style(t, s, active))
                 .on_press(Message::SwitchSettingsTab(tab))
         };
@@ -1945,17 +2299,20 @@ impl KodaPanel {
         let sidebar = container(
             column![
                 nav_btn("Display & Theme", SettingsTab::Display),
+                nav_btn("Sound", SettingsTab::Sound),
+                nav_btn("Keyboard & Mouse", SettingsTab::Input),
+                nav_btn("Time & Programs", SettingsTab::Region),
                 nav_btn("Network & Security", SettingsTab::Network),
                 nav_btn("Power & Battery", SettingsTab::Power),
-                nav_btn("Keyboard & Shortcuts", SettingsTab::Shortcuts),
+                nav_btn("Shortcuts", SettingsTab::Shortcuts),
                 nav_btn("WinBox & Windows C:", SettingsTab::WinBox),
                 nav_btn("System & Install", SettingsTab::System),
                 nav_btn(upd_label, SettingsTab::Update),
                 Space::with_height(Length::Fill),
                 container(
                     column![
-                        text("VetraOS 2.2").size(11).color(ACCENT_SKY),
-                        text("Obsidian · Rust + Wine 12")
+                        text(format!("VetraOS {}", vibe_core::OS_VERSION)).size(11).color(ACCENT_SKY),
+                        text("Obsidian · Rust + Wine")
                             .size(9)
                             .color(TEXT_MUTED),
                     ]
@@ -1974,6 +2331,9 @@ impl KodaPanel {
 
         let content: Element<'_, Message> = match self.settings_tab {
             SettingsTab::Display => self.view_settings_display(),
+            SettingsTab::Sound => self.view_settings_sound(),
+            SettingsTab::Input => self.view_settings_input(),
+            SettingsTab::Region => self.view_settings_region(),
             SettingsTab::Network => self.view_settings_network(),
             SettingsTab::Power => self.view_settings_power(),
             SettingsTab::Shortcuts => self.view_settings_shortcuts(),
@@ -1993,12 +2353,12 @@ impl KodaPanel {
     }
 
     fn view_settings_display(&self) -> Element<'_, Message> {
-        let mut col = column![].spacing(10);
+        let mut col = column![].spacing(10).push_maybe(self.view_display_question());
 
         if self.displays.is_empty() {
             col = col.push(
                 container(
-                    text("Connected displays are managed via wlr-randr (144Hz / 60Hz & HiDPI scaling ready).")
+                    text("No display information is available.")
                         .size(11)
                         .color(TEXT_MUTED),
                 )
@@ -2009,25 +2369,35 @@ impl KodaPanel {
         } else {
             for d in &self.displays {
                 let mut mode_row = row![].spacing(6);
-                for m in d.modes.iter().take(4) {
+                for m in &d.modes {
                     let active = m == &d.current_mode;
                     mode_row = mode_row.push(
-                        button(text(m).size(10))
+                        button(text(short_mode(m)).size(10))
                             .padding([4, 8])
                             .style(move |t, s| pill_button_style(t, s, active))
-                            .on_press(Message::SetDisplayMode(d.name.clone(), m.clone())),
+                            .on_press(Message::Desk(DeskMsg::TryDisplay {
+                                output: d.name.clone(),
+                                what: "mode",
+                                new: m.clone(),
+                                old: d.current_mode.clone(),
+                            })),
                     );
                 }
                 let mut scale_row = row![text("Scale:").size(11).color(TEXT_SECONDARY)]
                     .spacing(6)
                     .align_y(Alignment::Center);
-                for sc in ["1.0", "1.25", "1.5"] {
-                    let active = d.scale.starts_with(sc);
+                for sc in ["1.0", "1.25", "1.5", "2.0"] {
+                    let active = d.scale.parse::<f32>().ok() == sc.parse::<f32>().ok();
                     scale_row = scale_row.push(
                         button(text(format!("{sc}x")).size(10))
                             .padding([4, 9])
                             .style(move |t, s| pill_button_style(t, s, active))
-                            .on_press(Message::SetDisplayScale(d.name.clone(), sc.into())),
+                            .on_press(Message::Desk(DeskMsg::TryDisplay {
+                                output: d.name.clone(),
+                                what: "scale",
+                                new: sc.into(),
+                                old: d.scale.clone(),
+                            })),
                     );
                 }
                 col = col.push(
@@ -2036,9 +2406,9 @@ impl KodaPanel {
                             row![
                                 text(format!("Display · {}", d.name)).size(13),
                                 horizontal_space(),
-                                text(&d.current_mode).size(11).color(ACCENT_SKY),
+                                text(short_mode(&d.current_mode)).size(11).color(ACCENT_SKY),
                             ],
-                            mode_row,
+                            mode_row.wrap(),
                             scale_row,
                         ]
                         .spacing(8),
@@ -2263,17 +2633,22 @@ impl KodaPanel {
                 row![
                     column![
                         text("Screen Lock & Auto-Sleep (swayidle)").size(13),
-                        text("Auto-locks after 10 min idle, display sleeps after 15 min, locks on lid sleep.")
+                        text("Dims after 15 minutes without use, locks after 20 and then switches the screen off. Always locks before sleep.")
                             .size(11)
                             .color(TEXT_MUTED),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
+                    button(text("Screen off").size(11))
+                        .padding([6, 11])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::ScreenOff),
                     button(text("Lock Now (Win+L)").size(11))
                         .padding([6, 11])
                         .style(|t, s| pill_button_style(t, s, true))
                         .on_press(Message::LockScreen),
                 ]
+                .spacing(6)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
@@ -2286,11 +2661,16 @@ impl KodaPanel {
 
     fn view_settings_shortcuts(&self) -> Element<'_, Message> {
         let rows = [
-            ("Alt + Shift", "Switch Keyboard Language (English ↔ Arabic)"),
-            ("Win + Space", "Spotlight 2.0 (Apps, Windows, /files, ?ai, =math)"),
+            ("Alt + Shift", "Switch Keyboard Language (change it under Keyboard & Mouse)"),
+            ("Win + Space", "Spotlight (Apps, Windows, /files, ?ai, =math)"),
             ("Win + K", "Vetra Hub (200+ Skills, Blueprints, App Store, WinBox, Rewind)"),
             ("Win + Shift + A", "Vetra AI Studio (Two-Sided Local Agentic Chat & Servers)"),
             ("Win + A / Win + I", "Control Center / VetraOS Settings"),
+            ("Win + J / Win + Shift + J", "Jarvis / Jarvis Hands-Free"),
+            ("Win + E / Win + T", "Files / Terminal"),
+            ("Win + Shift + R", "Record the Screen"),
+            ("Win + Shift + E", "Explain the Error in the Clipboard"),
+            ("Win + N", "Notifications & Calendar"),
             ("Win + D", "Show / Restore Desktop"),
             ("Win + Shift + S", "Vetra Snip & Vision OCR (Screenshot + Text + AI)"),
             ("Win + Shift + C", "Screen Color Picker (Copies #HEX)"),
@@ -2350,8 +2730,8 @@ impl KodaPanel {
             container(
                 row![
                     column![
-                        text("Wine 12 + Linux /dev/ntsync + DXVK").size(13),
-                        text("Run native Windows .exe & .msi apps with GTX 1650 PRIME offload.")
+                        text("Wine + DXVK").size(13),
+                        text("Runs Windows .exe and .msi programs, on the NVIDIA card when there is one.")
                             .size(11)
                             .color(TEXT_MUTED),
                     ]
@@ -2387,7 +2767,7 @@ impl KodaPanel {
         let mut err_list = column![].spacing(4);
         if self.recent_errors.is_empty() {
             err_list = err_list.push(
-                text("No errors caught yet — Jarvis, AI Harness & OS services look clean.")
+                text("No errors recorded.")
                     .size(10)
                     .color(ACCENT_EMERALD),
             );
@@ -2406,16 +2786,48 @@ impl KodaPanel {
             }
         }
 
+        let (send_label, send_msg) = self.guarded(
+            "send-report",
+            "Send This Text",
+            "The report will be public on GitHub. Press again to send it.",
+            Message::SendDiagnosticsNow,
+        );
+        let (label, msg) = match (self.telemetry_sending, &self.report) {
+            (true, _) => ("Please wait...", None),
+            (_, Some(_)) => (send_label, Some(send_msg)),
+            _ => ("Read a Report", Some(Message::PreviewReport)),
+        };
+        let mut main_button = row![button(text(label).size(10))
+            .padding([6, 12])
+            .style(|t, s| pill_button_style(t, s, !self.telemetry_sending))
+            .on_press_maybe(msg)]
+        .spacing(6);
+        let mut report_view = column![].spacing(4);
+        if let Some(report) = &self.report {
+            main_button = main_button.push(
+                button(text("Do Not Send").size(10))
+                    .padding([6, 12])
+                    .style(|t, s| pill_button_style(t, s, false))
+                    .on_press(Message::CloseReport),
+            );
+            report_view = report_view
+                .push(text("This is the whole report. Keys, addresses and your home folder were removed. Read it before you send it.").size(10).color(ACCENT_SKY))
+                .push(
+                    scrollable(text(report.as_str()).size(10).color(TEXT_SECONDARY).width(Length::Fill))
+                        .style(slim_scroll_style)
+                        .height(Length::Fixed(220.0)),
+                );
+        }
         let telemetry_card = container(
             column![
                 row![
                     column![
                         text(format!(
-                            "Error Logging & Developer Telemetry ({} caught)",
+                            "Error Log & Reports ({} recent)",
                             self.recent_errors.len()
                         ))
                         .size(13),
-                        text("Auto-scrubs all API keys/paths and sends deduplicated crash & mic/AI logs to Astra321/vetraos Issues.")
+                        text("Errors are kept on this computer. Nothing is sent on its own. A report is a PUBLIC issue on github.com/Astra321/vetraos, and you read every word of it first.")
                             .size(10)
                             .color(TEXT_MUTED),
                     ]
@@ -2423,9 +2835,9 @@ impl KodaPanel {
                     .width(Length::Fill),
                     button(
                         text(if self.telemetry_cfg.auto_send {
-                            "Auto-Send: ON"
+                            "Prepare reports for me: ON"
                         } else {
-                            "Auto-Send: OFF"
+                            "Prepare reports for me: OFF"
                         })
                         .size(10)
                     )
@@ -2436,11 +2848,9 @@ impl KodaPanel {
                 .spacing(8)
                 .align_y(Alignment::Center),
                 err_list,
+                report_view,
                 row![
-                    button(text(if self.telemetry_sending { "Sending..." } else { "Send Diagnostics Now" }).size(10))
-                        .padding([6, 12])
-                        .style(|t, s| pill_button_style(t, s, !self.telemetry_sending))
-                        .on_press(Message::SendDiagnosticsNow),
+                    main_button,
                     button(text("Clear Log").size(10))
                         .padding([6, 10])
                         .style(|t, s| pill_button_style(t, s, false))
@@ -2457,11 +2867,12 @@ impl KodaPanel {
         column![
             container(
                 column![
-                    text("VetraOS 2.5 Obsidian — System Health").size(13),
+                    text(format!("{} — System Health", vibe_core::os_label())).size(13),
                     text(format!(
-                        "Memory: {:.1}/{:.1} GB · 8 GB zRAM + earlyoom Guard ACTIVE",
+                        "Memory: {:.1}/{:.1} GB · {}",
                         self.snapshot.used_ram_mb as f32 / 1024.0,
-                        self.snapshot.total_ram_mb as f32 / 1024.0
+                        self.snapshot.total_ram_mb as f32 / 1024.0,
+                        self.zram
                     ))
                     .size(11)
                     .color(ACCENT_EMERALD),
@@ -2481,8 +2892,8 @@ impl KodaPanel {
             container(
                 row![
                     column![
-                        text("Permanent Dual-Boot Installer (Btrfs + Time-Machine)").size(13),
-                        text("Install VetraOS 2.0 alongside Windows 11 onto a dedicated NVMe partition.")
+                        text("Install on This Computer").size(13),
+                        text("Installs VetraOS permanently on its own partition, next to Windows.")
                             .size(11)
                             .color(TEXT_MUTED),
                     ]
@@ -2560,11 +2971,17 @@ impl KodaPanel {
                     "Installed: {}  ->  Latest: {} ({}) · {} OS commit(s), {} APT, {} Flatpak",
                     st.current_commit,
                     st.latest_commit,
-                    if st.latest_date.is_empty() { "main" } else { &st.latest_date },
+                    if st.latest_date.is_empty() { "GitHub" } else { &st.latest_date },
                     st.commits_behind,
                     st.apt_updates,
                     st.flatpak_updates
                 ),
+                ACCENT_AMBER,
+            )
+        } else if st.error.is_some() {
+            (
+                "Could Not Check for Updates".into(),
+                "See the note below, then try again.".into(),
                 ACCENT_AMBER,
             )
         } else if st.checked {
@@ -2572,7 +2989,7 @@ impl KodaPanel {
                 "VetraOS is Up to Date".into(),
                 format!(
                     "Version {} ({}) · Last checked {}",
-                    if st.current_version.is_empty() { "2.2 Obsidian" } else { &st.current_version },
+                    if st.current_version.is_empty() { vibe_core::OS_VERSION } else { &st.current_version },
                     if st.current_commit.is_empty() { "latest" } else { &st.current_commit },
                     st.checked_at
                 ),
@@ -2686,7 +3103,7 @@ impl KodaPanel {
                 text("Automatic Update Settings").size(12).color(TEXT_SECONDARY),
                 row![
                     pref_btn("Auto-Check Every 6 Hours", self.updater_cfg.auto_check, Message::ToggleUpdaterAutoCheck),
-                    pref_btn("Btrfs Safety Snapshot", self.updater_cfg.btrfs_snapshot, Message::ToggleUpdaterSnapshot),
+                    pref_btn("Checkpoint of ~/Projects", self.updater_cfg.btrfs_snapshot, Message::ToggleUpdaterSnapshot),
                 ]
                 .spacing(8),
                 row![
@@ -2694,12 +3111,17 @@ impl KodaPanel {
                     pref_btn("Include Flatpak Apps", self.updater_cfg.include_flatpak, Message::ToggleUpdaterFlatpak),
                 ]
                 .spacing(8),
+                row![pref_btn(
+                    "Development versions: newer, less tested, not signed",
+                    self.updater_cfg.channel == "edge",
+                    Message::ToggleUpdaterChannel,
+                )],
                 row![
-                    text("Every OS update takes a Btrfs Time-Machine snapshot first so you can roll back anytime.")
+                    text("The replaced VetraOS files are kept: `vetra-update --rollback` puts them back. A checkpoint of ~/Projects is saved as well.")
                         .size(10)
                         .color(TEXT_MUTED)
                         .width(Length::Fill),
-                    button(text("Open Terminal Log").size(10))
+                    button(text("Update in a Terminal").size(10))
                         .padding([5, 10])
                         .style(|t, s| pill_button_style(t, s, false))
                         .on_press(Message::LaunchApp(
@@ -2716,7 +3138,52 @@ impl KodaPanel {
         .padding(12)
         .style(bento_card_style);
 
-        col.push(prefs_card).into()
+        col = col.push(prefs_card);
+
+        if !self.saved_states.is_empty() {
+            let mut list = column![
+                text("Go Back to Before an Update").size(12).color(TEXT_SECONDARY),
+                text("Undoes changes to the system and its packages, also databases and Docker data. Your own files in the home folder stay as they are now.")
+                    .size(10)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(6);
+            for state in &self.saved_states {
+                let (label, msg) = self.guarded(
+                    &format!("restore-{}", state.name),
+                    "Go Back",
+                    "The next start uses this state. Press again to do it.",
+                    Message::RestoreState(state.name.clone()),
+                );
+                let (delete_label, delete) = self.guarded(
+                    &format!("delete-{}", state.name),
+                    "Delete",
+                    "This way back will be gone. Press again to free its space.",
+                    Message::DeleteState(state.name.clone()),
+                );
+                let idle = !self.restoring && !self.update_progress.running;
+                list = list.push(
+                    row![
+                        text(if state.running { format!("{} (running now)", state.title) } else { state.title.clone() })
+                            .size(11)
+                            .color(TEXT_PRIMARY)
+                            .width(Length::Fill),
+                        button(text(label).size(10))
+                            .padding([5, 10])
+                            .style(|t, s| pill_button_style(t, s, false))
+                            .on_press_maybe(idle.then_some(msg)),
+                        button(text(delete_label).size(10))
+                            .padding([5, 10])
+                            .style(|t, s| pill_button_style(t, s, false))
+                            .on_press_maybe((idle && !state.running).then_some(delete)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            col = col.push(container(list).width(Length::Fill).padding(12).style(bento_card_style));
+        }
+        col.into()
     }
 
     fn view_hub(&self) -> Element<'_, Message> {
@@ -3010,9 +3477,9 @@ impl KodaPanel {
             row![
                 button(
                     text(if gpu_on {
-                        "GTX 1650 Turbo: ON"
+                        "NVIDIA Graphics: ON"
                     } else {
-                        "GTX 1650 Turbo: OFF"
+                        "NVIDIA Graphics: OFF"
                     })
                     .size(11)
                 )
@@ -3150,6 +3617,12 @@ impl KodaPanel {
             );
         } else {
             for item in &self.rewind_items {
+                let (restore_label, restore_msg) = self.guarded(
+                    &format!("restore-{}", item.id),
+                    "Restore",
+                    "This replaces the files in the folder (the present state is saved first). Press again to restore.",
+                    Message::RewindRestore(item.id.clone()),
+                );
                 list = list.push(
                     container(
                         row![
@@ -3162,10 +3635,10 @@ impl KodaPanel {
                                 text(&item.project_dir).size(10).color(TEXT_MUTED),
                             ]
                             .width(Length::Fill),
-                            button(text("Restore").size(11))
+                            button(text(restore_label).size(11))
                                 .padding([4, 10])
                                 .style(|t, s| pill_button_style(t, s, true))
-                                .on_press(Message::RewindRestore(item.id.clone())),
+                                .on_press(restore_msg),
                         ]
                         .spacing(10)
                         .align_y(Alignment::Center),
@@ -3189,13 +3662,13 @@ impl KodaPanel {
             ("OBS Studio", "Screen recording & streaming", "flatpak", "com.obsproject.Studio"),
             ("Postman", "API testing & collections", "flatpak", "com.getpostman.Postman"),
             ("Obsidian", "Jarvis Memory Vault (~/VetraMemory) + Graph View", "flatpak", "md.obsidian.Obsidian"),
-            ("Blender", "3D modeling & rendering (GTX 1650)", "flatpak", "org.blender.Blender"),
+            ("Blender", "3D modeling & rendering", "flatpak", "org.blender.Blender"),
             ("Telegram", "Fast desktop messaging", "flatpak", "org.telegram.desktop"),
             ("VLC Media", "Play any video or audio format", "flatpak", "org.videolan.VLC"),
             ("GIMP", "Image & UI asset editing", "flatpak", "org.gimp.GIMP"),
             ("DBeaver", "Universal SQL & Postgres client", "flatpak", "io.dbeaver.DBeaverCommunity"),
             ("Bitwarden", "Open-source password vault", "flatpak", "com.bitwarden.desktop"),
-            ("Steam", "PC gaming via Proton + GTX 1650", "flatpak", "com.valvesoftware.Steam"),
+            ("Steam", "PC gaming via Proton", "flatpak", "com.valvesoftware.Steam"),
         ];
 
         let mut grid = column![].spacing(7);
@@ -3203,9 +3676,9 @@ impl KodaPanel {
             let mut r = row![].spacing(8);
             for (name, desc, kind, pkg) in pair {
                 let install_cmd = if *kind == "flatpak" {
-                    format!("flatpak install -y flathub {pkg}; echo ''; read -r -p 'Done! Press Enter...'")
+                    format!("sudo flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; if flatpak install -y flathub {pkg}; then echo 'Installed. You find it in the Start menu.'; else echo 'The installation did not work.'; fi; read -r -p 'Press Enter...'")
                 } else {
-                    format!("sudo apt-get update && sudo apt-get install -y {pkg}; read -r -p 'Done! Press Enter...'")
+                    format!("if sudo apt-get update && sudo apt-get install -y {pkg}; then echo 'Installed.'; else echo 'The installation did not work.'; fi; read -r -p 'Press Enter...'")
                 };
                 r = r.push(
                     container(
@@ -3472,7 +3945,7 @@ impl KodaPanel {
         } else if self.active_ports.is_empty() {
             list = list.push(
                 container(
-                    text("No active dev servers (:3000, :5173, :8000, :8080, :11434).")
+                    text("None of your programs is listening on a port.")
                         .size(11)
                         .color(TEXT_MUTED),
                 )
@@ -3482,6 +3955,18 @@ impl KodaPanel {
             );
         } else {
             for p in &self.active_ports {
+                let (share_label, share_msg) = self.guarded(
+                    &format!("share-{}", p.port),
+                    "Share",
+                    "Anyone with the link can open this server from the internet. Press again to share.",
+                    Message::SharePort(p.port),
+                );
+                let (kill_label, kill_msg) = self.guarded(
+                    &format!("kill-{}", p.port),
+                    "Kill",
+                    "This ends the program behind the port. Press again to end it.",
+                    Message::KillPort(p.port),
+                );
                 list = list.push(
                     container(
                         row![
@@ -3494,14 +3979,14 @@ impl KodaPanel {
                                 .padding([4, 9])
                                 .style(|t, s| pill_button_style(t, s, true))
                                 .on_press(Message::OpenPort(p.url.clone())),
-                            button(text("Share").size(10))
+                            button(text(share_label).size(10))
                                 .padding([4, 9])
                                 .style(|t, s| pill_button_style(t, s, false))
-                                .on_press(Message::SharePort(p.port)),
-                            button(text("Kill").size(10))
+                                .on_press(share_msg),
+                            button(text(kill_label).size(10))
                                 .padding([4, 9])
                                 .style(|t, s| pill_button_style(t, s, false))
-                                .on_press(Message::KillPort(p.port)),
+                                .on_press(kill_msg),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center),
@@ -3540,7 +4025,7 @@ impl KodaPanel {
         } else if self.ai_radar.ollama_models.is_empty() {
             models = models.push(
                 container(
-                    text("No local Ollama models yet — pull a GTX 1650 model below.")
+                    text("No local Ollama models yet — pull one below.")
                         .size(11)
                         .color(TEXT_MUTED),
                 )
@@ -3658,7 +4143,7 @@ impl KodaPanel {
                 if self.loading {
                     "Checking status...".into()
                 } else if self.ai_radar.ollama_online {
-                    "Ollama ONLINE · GTX 1650 CUDA".into()
+                    "Ollama ONLINE".into()
                 } else {
                     "Ollama standby".into()
                 },
@@ -3703,6 +4188,12 @@ impl KodaPanel {
     }
 
     fn view_clip(&self) -> Element<'_, Message> {
+        let (clear_label, clear_msg) = self.guarded(
+            "clear-clipboard",
+            "Clear History",
+            "Press again to delete everything that is not pinned.",
+            Message::ClearClipboard,
+        );
         let mut list = column![].spacing(6);
         if self.loading {
             list = list.push(
@@ -3724,11 +4215,20 @@ impl KodaPanel {
             );
         } else {
             for item in &self.clipboard_history {
+                let pinned = item.pinned;
                 let mut actions = row![
                     button(text("Copy").size(10))
                         .padding([4, 9])
                         .style(|t, s| pill_button_style(t, s, false))
-                        .on_press(Message::CopyClip(item.text.clone())),
+                        .on_press(Message::CopyEntry(item.clone())),
+                    button(text(if pinned { "Pinned" } else { "Pin" }).size(10))
+                        .padding([4, 9])
+                        .style(move |t, s| pill_button_style(t, s, pinned))
+                        .on_press(Message::PinClip(item.clone(), !pinned)),
+                    button(text("×").size(10))
+                        .padding([4, 7])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::DeleteClip(item.clone())),
                 ]
                 .spacing(5);
                 if item.looks_like_error {
@@ -3741,9 +4241,16 @@ impl KodaPanel {
                 }
                 list = list.push(
                     container(
-                        row![text(&item.preview).size(11).width(Length::Fill), actions]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
+                        row![
+                            row![text(&item.preview).size(11)]
+                                .push_maybe(item.image_path().map(|p| image(p).height(Length::Fixed(54.0))))
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .width(Length::Fill),
+                            actions,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
                     )
                     .padding([7, 10])
                     .style(bento_card_style),
@@ -3757,6 +4264,13 @@ impl KodaPanel {
                 format!("{} saved · Win+V", self.clipboard_history.len()),
             ),
             slim_scrollable(list).height(Length::Fill),
+            row![
+                horizontal_space(),
+                button(text(clear_label).size(10))
+                    .padding([5, 10])
+                    .style(|t, s| pill_button_style(t, s, false))
+                    .on_press_maybe((!self.clipboard_history.is_empty()).then_some(clear_msg)),
+            ],
         ]
         .spacing(10)
         .into()
@@ -3784,6 +4298,10 @@ impl KodaPanel {
                         .padding([2, 7])
                         .style(|t, s| pill_button_style(t, s, false))
                         .on_press(Message::LaunchApp("pavucontrol".into(), vec![])),
+                    button(text("Devices").size(10))
+                        .padding([2, 7])
+                        .style(|t, s| pill_button_style(t, s, false))
+                        .on_press(Message::SwitchPanelMode("settings:sound".into())),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -4074,7 +4592,7 @@ impl KodaPanel {
         let gpu_line = if let Some(gpu) = &self.snapshot.gpu {
             format!("{} · {}°C", shorten(&gpu.name, 18), gpu.temp_c)
         } else {
-            "AMD Radeon iGPU · PRIME Ready".into()
+            vibe_core::telemetry::graphics_maker().into()
         };
 
         body_col = body_col.push(
@@ -4108,7 +4626,7 @@ impl KodaPanel {
         );
 
         let mut main_col = column![
-            self.header_bar("Control Center", "VetraOS 2.6 Obsidian".into()),
+            self.header_bar("Control Center", vibe_core::os_label()),
             slim_scrollable(body_col).height(Length::Fill),
         ]
         .spacing(7);
@@ -4119,6 +4637,18 @@ impl KodaPanel {
         } else {
             "Updates"
         };
+        let (reboot_label, reboot_msg) = self.guarded(
+            "reboot",
+            "Reboot",
+            "Unsaved work will be lost. Press again to reboot.",
+            Message::SystemPower("reboot".into()),
+        );
+        let (off_label, off_msg) = self.guarded(
+            "poweroff",
+            "Power",
+            "Unsaved work will be lost. Press again to power off.",
+            Message::SystemPower("poweroff".into()),
+        );
         main_col = main_col.push(
             row![
                 button(text("Settings").size(10))
@@ -4134,14 +4664,14 @@ impl KodaPanel {
                 .style(|t, s| pill_button_style(t, s, self.update_status.has_any_update()))
                 .on_press(Message::SwitchPanelMode("update".into())),
                 horizontal_space(),
-                button(text("Reboot").size(10))
+                button(text(reboot_label).size(10))
                     .padding([5, 8])
                     .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::SystemPower("reboot".into())),
-                button(text("Power").size(10))
+                    .on_press(reboot_msg),
+                button(text(off_label).size(10))
                     .padding([5, 8])
                     .style(danger_close_style)
-                    .on_press(Message::SystemPower("poweroff".into())),
+                    .on_press(off_msg),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
@@ -4151,26 +4681,12 @@ impl KodaPanel {
     }
 }
 
-fn eval_simple_math(expr: &str) -> Option<String> {
-    let clean = expr.trim();
-    for (op, ch) in [('+', '+'), ('-', '-'), ('*', '*'), ('/', '/')] {
-        if let Some((l, r)) = clean.split_once(ch) {
-            let a: f64 = l.trim().parse().ok()?;
-            let b: f64 = r.trim().parse().ok()?;
-            let res = match op {
-                '+' => a + b,
-                '-' => a - b,
-                '*' => a * b,
-                '/' if b != 0.0 => a / b,
-                _ => return None,
-            };
-            if (res - res.round()).abs() < 1e-9 {
-                return Some(format!("{}", res.round() as i64));
-            }
-            return Some(format!("{res:.4}"));
-        }
+/// "1920x1080@144.003006" as people say it: "1920x1080 · 144 Hz".
+fn short_mode(mode: &str) -> String {
+    match mode.split_once('@').and_then(|(size, hz)| Some((size, hz.parse::<f32>().ok()?))) {
+        Some((size, hz)) => format!("{size} · {hz:.0} Hz"),
+        None => mode.to_string(),
     }
-    None
 }
 
 fn shorten(s: &str, max: usize) -> String {

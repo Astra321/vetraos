@@ -7,7 +7,8 @@ if [ -z "$PT" ]; then
   exit 0
 fi
 
-TMP="/tmp/koda-pixel.png"
+TMP="$(mktemp --suffix=.png)"
+trap 'rm -f "$TMP"' EXIT
 grim -g "$PT" "$TMP"
 
 HEX="$(python3 - "$TMP" <<'PYEOF'

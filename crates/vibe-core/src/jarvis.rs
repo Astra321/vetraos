@@ -3,7 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use crate::diagnostics::log_error;
+use crate::diagnostics::{log_error, log_warn};
+use crate::harness::write_secret_file;
 use crate::vibe_home;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +25,10 @@ pub struct JarvisConfig {
     pub whisper_model: String,
     #[serde(default = "default_wake")]
     pub wake_word: String,
+    /// Settings only the Python engine knows (`mic_device`, `silence_sec`, ...). Kept so that
+    /// saving from the Settings window does not erase them.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_true() -> bool {
@@ -56,6 +61,7 @@ impl Default for JarvisConfig {
             chimes: true,
             whisper_model: default_whisper(),
             wake_word: default_wake(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -116,7 +122,7 @@ pub fn load_jarvis_config() -> JarvisConfig {
 
 pub fn save_jarvis_config(cfg: &JarvisConfig) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(jarvis_config_path(), raw).map_err(|e| e.to_string())
+    write_secret_file(&jarvis_config_path(), &raw)
 }
 
 fn jarvis_bin() -> String {
@@ -202,12 +208,51 @@ pub fn fix_microphone() -> MicStatus {
     }
 }
 
+/// In hands-free mode the microphone hears everyone in the room. Returns what was said to Jarvis,
+/// without the name, or `None` when nobody spoke to it. The result is empty for the name alone.
+pub fn spoken_to_jarvis(heard: &str, wake_word: &str) -> Option<String> {
+    let wake = wake_word.trim().to_lowercase();
+    let names = [if wake.is_empty() { "jarvis" } else { wake.as_str() }, "جارفيس", "جارفس", "جارڤيس"];
+    let words: Vec<&str> = heard.split_whitespace().collect();
+    let plain = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    // The name may be written with a comma or "يا" stuck to it, and may consist of several words
+    let at = (0..words.len()).find_map(|i| {
+        names.iter().find_map(|name| {
+            let n = name.split_whitespace().count();
+            let said: Vec<String> = words.get(i..i + n)?.iter().map(|w| plain(w)).collect();
+            let said = said.join(" ");
+            (said == *name || said.strip_prefix("يا") == Some(name)).then_some((i, n))
+        })
+    });
+    let (i, n) = at?;
+    let after = words[i + n..].join(" ");
+    let before = words[..i].join(" ");
+    // "What time is it, Jarvis?" has the request in front of the name
+    let before_is_call = matches!(plain(&before).as_str(), "" | "hey" | "ok" | "okay" | "hi" | "hello" | "يا" | "مرحبا");
+    Some(match (before_is_call, after.is_empty()) {
+        (true, _) => after,
+        (false, true) => before,
+        (false, false) => format!("{before} {after}"),
+    })
+}
+
 pub fn listen_once() -> ListenResult {
+    listen(&["--listen"])
+}
+
+/// For hands-free mode, which starts recording again and again while it waits for its name.
+pub fn listen_quietly() -> ListenResult {
+    listen(&["--listen", "--no-chime"])
+}
+
+fn listen(args: &[&str]) -> ListenResult {
     let bin = jarvis_bin();
     let out = Command::new("timeout")
-        .args(["-k", "3s", "30s", &bin, "--listen"])
+        // Recording alone may take 30 s; transcription on a slow CPU comes on top
+        .args(["-k", "3s", "90s", &bin])
+        .args(args)
         .output()
-        .or_else(|_| Command::new(&bin).arg("--listen").output());
+        .or_else(|_| Command::new(&bin).args(args).output());
     match out {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
@@ -225,7 +270,8 @@ pub fn listen_once() -> ListenResult {
                 duration_ms: 0,
             });
             if !parsed.ok && !parsed.error.is_empty() {
-                log_error("jarvis-voice", "LISTEN_FAIL", &parsed.error, "");
+                // Silence is normal use, not a fault worth reporting
+                log_warn("jarvis-voice", "LISTEN_FAIL", &parsed.error, "");
             }
             parsed
         }
@@ -329,22 +375,12 @@ pub struct JarvisLiveState {
     pub memories: Vec<String>,
 }
 
-pub const JARVIS_STATE_FILE: &str = "/tmp/vetra-jarvis-state.json";
-
 pub fn jarvis_state_path() -> PathBuf {
-    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
-        let trimmed = rt.trim();
-        if !trimmed.is_empty() && PathBuf::from(trimmed).is_dir() {
-            return PathBuf::from(trimmed).join("vetra-jarvis-state.json");
-        }
-    }
-    PathBuf::from(JARVIS_STATE_FILE)
+    crate::runtime::runtime_path("vetra-jarvis-state.json")
 }
 
 pub fn read_jarvis_live_state() -> JarvisLiveState {
-    let primary = jarvis_state_path();
-    fs::read_to_string(&primary)
-        .or_else(|_| fs::read_to_string(JARVIS_STATE_FILE))
+    fs::read_to_string(jarvis_state_path())
         .ok()
         .and_then(|s| serde_json::from_str::<JarvisLiveState>(&s).ok())
         .unwrap_or_default()
@@ -372,11 +408,7 @@ pub fn launch_jarvis_hud(hands_free: bool) {
     if hands_free {
         cmd.arg("--hands-free");
     }
-    let _ = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    reap_spawn(cmd);
 }
 
 pub fn launch_jarvis_terminal(workspace: &str, hands_free: bool) {
@@ -394,9 +426,35 @@ pub fn launch_jarvis_terminal(workspace: &str, hands_free: bool) {
     } else {
         cmd.arg("--interactive");
     }
-    let _ = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    reap_spawn(cmd);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_speech_to_jarvis_counts() {
+        let said = |t: &str| spoken_to_jarvis(t, "jarvis");
+        assert_eq!(said("Hey Jarvis, open the browser").as_deref(), Some("open the browser"));
+        assert_eq!(said("What time is it, Jarvis?").as_deref(), Some("What time is it,"));
+        assert_eq!(said("Jarvis.").as_deref(), Some(""));
+        assert_eq!(said("يا جارفيس افتح المتصفح").as_deref(), Some("افتح المتصفح"));
+        assert_eq!(said("ياجارفيس، كم الساعة").as_deref(), Some("كم الساعة"));
+        assert_eq!(said("we should eat before the film"), None);
+        assert_eq!(said("the jarvisville road"), None);
+        assert_eq!(spoken_to_jarvis("ok computer stop", "OK Computer").as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn saving_keeps_settings_of_the_python_engine() {
+        let raw = r#"{"voice":"ar-EG-SalmaNeural","mic_device":"alsa_input.usb","silence_sec":1.4}"#;
+        let mut cfg: JarvisConfig = serde_json::from_str(raw).unwrap();
+        cfg.chimes = false;
+        let out: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(out["mic_device"], "alsa_input.usb");
+        assert_eq!(out["silence_sec"], 1.4);
+        assert_eq!(out["voice"], "ar-EG-SalmaNeural");
+        assert_eq!(out["chimes"], false);
+    }
 }

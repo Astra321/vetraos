@@ -28,6 +28,7 @@ echo "[3/5] Installing Vetra Jarvis engine, CLI, desktop launcher & Win+J shortc
 sudo cp "$REPO_DIR/os/mkosi.extra/usr/share/vibeos/jarvis/jarvis_engine.py" /usr/share/vibeos/jarvis/jarvis_engine.py
 sudo cp "$REPO_DIR/os/mkosi.extra/usr/local/bin/vetra-jarvis" /usr/local/bin/vetra-jarvis
 sudo cp "$REPO_DIR/os/mkosi.extra/usr/share/applications/vetra-jarvis.desktop" /usr/share/applications/vetra-jarvis.desktop
+sudo install -m 0755 "$REPO_DIR/os/mkosi.extra/usr/local/bin/vetra-jarvis-launch" /usr/local/bin/vetra-jarvis-launch
 sudo chmod +x /usr/local/bin/vetra-jarvis /usr/share/vibeos/jarvis/jarvis_engine.py
 
 # Wire Win+J and Win+Shift+J into active user's labwc config if not already present
@@ -58,15 +59,16 @@ echo "[4/5] Initializing Obsidian Memory Vault (~/VetraMemory), fixing PipeWire 
 
 echo "[5/5] Rebuilding Vetra Jarvis HUD (60 FPS Arc-Reactor), AI Studio & Taskbar..."
 if command -v cargo >/dev/null 2>&1 && [ -f "$REPO_DIR/Cargo.toml" ]; then
-  (
-    cd "$REPO_DIR"
-    cargo build --release -p vibe-shell --bins
-    sudo cp target/release/vetra-jarvis-hud /usr/local/bin/vetra-jarvis-hud
-    sudo cp target/release/vetra-ai-studio /usr/local/bin/vetra-ai-studio
-    sudo cp target/release/koda-bar /usr/local/bin/koda-bar
-    sudo cp target/release/koda-panel /usr/local/bin/koda-panel
-    sudo chmod +x /usr/local/bin/vetra-jarvis-hud /usr/local/bin/vetra-ai-studio /usr/local/bin/koda-bar /usr/local/bin/koda-panel
-  ) && echo "✓ Installed vetra-jarvis-hud + vetra-ai-studio + koda-bar + koda-panel!" || echo "[warn] Rust rebuild skipped (run 'cargo build --release -p vibe-shell' anytime)."
+  # Not inside `( ... ) && ...`: bash ignores `set -e` there and would report success after a failure
+  if (cd "$REPO_DIR" && cargo build --release --locked -p vibe-shell --bins); then
+    for b in vetra-jarvis-hud vetra-ai-studio koda-bar koda-panel; do
+      sudo install -m 0755 "$REPO_DIR/target/release/$b" "/usr/local/bin/$b.new"
+      sudo mv -f "/usr/local/bin/$b.new" "/usr/local/bin/$b"
+    done
+    echo "✓ Installed vetra-jarvis-hud + vetra-ai-studio + koda-bar + koda-panel!"
+  else
+    echo "[warn] The Rust programs could not be built; the installed ones were left as they are."
+  fi
 else
   echo "[info] cargo not found yet — standalone 'vetra-jarvis' & ~/VetraMemory vault are already 100% ready!"
 fi
