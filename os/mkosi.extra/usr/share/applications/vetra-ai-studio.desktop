@@ -1,8 +1,9 @@
 [Desktop Entry]
-Name=Vetra AI Studio
-Comment=Two-Sided Local Agentic AI Chat & Coding Workspace (Ollama and cloud models)
+Name=AI Studio
+Comment=Chats that can write files and run commands
 Exec=/usr/local/bin/vetra-ai-studio
 Icon=/usr/share/kodaos/icons/koda.png
+StartupWMClass=vetra-ai-studio
 Terminal=false
 Type=Application
 Categories=Development;Utility;

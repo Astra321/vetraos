@@ -10,7 +10,7 @@ stop_focus() {
   rm -f "$STATE_FILE"
   makoctl mode -r dnd 2>/dev/null || true
   pkill -u "$USER" -x wlsunset 2>/dev/null || true
-  notify-send -a "Vetra Focus" "Focus Mode Ended" "Notifications & normal display restored" 2>/dev/null || true
+  notify-send -a "Focus" "Focus time is over" "Notifications are back." 2>/dev/null || true
 }
 
 # Ends the session on time, unless it was stopped or started again in the meantime
@@ -27,7 +27,7 @@ start_focus() {
   [[ "$mins" =~ ^[1-9][0-9]{0,3}$ ]] || mins=25
   local end_ts="$(( $(date +%s) + mins * 60 ))"
   echo "$end_ts" > "$STATE_FILE"
-  notify-send -a "Vetra Focus" "Deep Vibe Focus (${mins}:00)" "Do Not Disturb & Night Light active" 2>/dev/null || true
+  notify-send -a "Focus" "Focus for ${mins} minutes" "Notifications stay silent until then." 2>/dev/null || true
   sleep 0.4
   makoctl mode -a dnd 2>/dev/null || true
   if command -v wlsunset >/dev/null 2>&1 && ! pgrep -u "$USER" -x wlsunset >/dev/null 2>&1; then

@@ -71,6 +71,11 @@ if [ -x /usr/local/bin/vetra-clip-watch ] && command -v wl-paste >/dev/null 2>&1
   /usr/local/bin/vetra-clip-watch </dev/null >/dev/null 2>&1 &
 fi
 
+# Reminders are kept over a restart: set them again and tell what was due in the meantime
+if [ -x /usr/local/bin/vetra-jarvis-hud ]; then
+  /usr/local/bin/vetra-jarvis-hud --restore-reminders </dev/null >/dev/null 2>&1 &
+fi
+
 # 5. Idle & Power Management (dim at 15m, lock at 20m, screen off half a minute later, lock on lid sleep)
 if command -v swayidle >/dev/null 2>&1 && ! pgrep -u "$USER" -x swayidle >/dev/null 2>&1; then
   swayidle -w \

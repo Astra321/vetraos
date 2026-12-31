@@ -2,7 +2,7 @@
 # KodaOS 2.0 Eyedropper Screen Color Picker (Win+Shift+C)
 set -euo pipefail
 
-PT="$(slurp -p -b '#00000000' -c '#38bdf8ff' 2>/dev/null || true)"
+PT="$(slurp -p -b '#00000000' -c '#5cc2faff' 2>/dev/null || true)"
 if [ -z "$PT" ]; then
   exit 0
 fi
@@ -23,5 +23,5 @@ rm -f "$TMP"
 
 printf "%s" "$HEX" | wl-copy 2>/dev/null || true
 if command -v notify-send >/dev/null 2>&1; then
-  notify-send -a "Vetra Color Picker" "Copied $HEX" "Hex color copied to clipboard"
+  notify-send -a "Color picker" "$HEX copied" "Paste it anywhere with Ctrl + V."
 fi

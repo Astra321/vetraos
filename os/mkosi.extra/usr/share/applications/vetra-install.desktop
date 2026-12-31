@@ -1,8 +1,9 @@
 [Desktop Entry]
 Name=Install VetraOS
-Comment=Permanent Bare-Metal Dual-Boot NVMe Setup Wizard
+Comment=On this computer, next to Windows
 Exec=/usr/local/bin/vetra-install-gui
 Icon=/usr/share/kodaos/icons/koda.png
+StartupWMClass=vetra-install-gui
 Terminal=false
 Type=Application
 Categories=System;

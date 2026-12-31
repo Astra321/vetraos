@@ -35,7 +35,7 @@ path = "src/files.rs"
 [dependencies]
 chrono.workspace = true
 dirs.workspace = true
-iced = { version = "0.13", features = ["tokio", "image", "canvas"] }
+iced = { version = "0.13", features = ["tokio", "image", "canvas", "advanced"] }
 iced_layershell = "=0.13.4"
 serde.workspace = true
 serde_json.workspace = true

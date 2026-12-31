@@ -1,21 +1,85 @@
-use iced::widget::{button, container, scrollable, slider, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+// Colours, type, spacing and control styles of every VetraOS program.
+// docs/DESIGN.md says when to use which; ui.rs builds the shared pieces from them.
+#![allow(dead_code)]
 
-// ─── Neutral Obsidian Surface System (Mobbin v0 / Claude / ChatGPT / Linear) ──
-pub const BG_CANVAS: Color = Color::from_rgb(0.039, 0.039, 0.047);   // #0A0A0C True OLED Obsidian
-pub const BG_SIDEBAR: Color = Color::from_rgb(0.059, 0.059, 0.071);  // #0F0F12 Recessed Rail
-pub const BG_SURFACE: Color = Color::from_rgb(0.086, 0.086, 0.102);  // #16161A Elevated Card
+use iced::overlay::menu;
+use iced::widget::{button, container, pick_list, progress_bar, rule, scrollable, slider, text_input, toggler};
+use iced::font::{Family, Weight};
+use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
+use std::borrow::Cow;
 
-pub const TEXT_PRIMARY: Color = Color::from_rgb(0.96, 0.96, 0.97);   // #F4F4F7 Crisp Neutral White
-pub const TEXT_SECONDARY: Color = Color::from_rgba(0.78, 0.79, 0.83, 0.76);
-pub const TEXT_MUTED: Color = Color::from_rgba(0.62, 0.64, 0.70, 0.56);
+// ─── Surfaces, from the back to the front ───
+pub const BG_CANVAS: Color = Color::from_rgb(0.039, 0.039, 0.047); // #0A0A0C
+pub const BG_SIDEBAR: Color = Color::from_rgb(0.059, 0.059, 0.071); // #0F0F12
+pub const BG_SURFACE: Color = Color::from_rgb(0.086, 0.086, 0.102); // #16161A
+pub const BG_RAISED: Color = Color::from_rgb(0.129, 0.129, 0.153); // #212127, tooltips and menus
+pub const HAIRLINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.08);
 
-// Semantic accents — reserved strictly for tiny 6px status dots, telemetry & Jarvis states
-pub const ACCENT_SKY: Color = Color::from_rgb(0.32, 0.76, 0.98);
-pub const ACCENT_COBALT: Color = Color::from_rgb(0.28, 0.56, 0.98);
-pub const ACCENT_EMERALD: Color = Color::from_rgb(0.24, 0.85, 0.58);
-pub const ACCENT_VIOLET: Color = Color::from_rgb(0.68, 0.55, 0.98);
-pub const ACCENT_AMBER: Color = Color::from_rgb(0.96, 0.74, 0.28);
+// ─── Text. Solid colours: every one reads at 4.5:1 or better on every surface ───
+pub const TEXT_PRIMARY: Color = Color::from_rgb(0.957, 0.957, 0.969); // #F4F4F7
+pub const TEXT_SECONDARY: Color = Color::from_rgb(0.722, 0.729, 0.773); // #B8BAC5
+pub const TEXT_MUTED: Color = Color::from_rgb(0.561, 0.573, 0.624); // #8F929F
+pub const TEXT_DISABLED: Color = Color::from_rgb(0.365, 0.373, 0.412); // #5D5F69
+pub const TEXT_ON_LIGHT: Color = Color::from_rgb(0.05, 0.05, 0.07);
+
+// ─── One accent, for what is selected, switched on, focused or a link ───
+pub const ACCENT: Color = Color::from_rgb(0.36, 0.76, 0.98); // #5CC2FA
+// ─── Meaning. Never the only sign: an icon or a word goes with it ───
+pub const SUCCESS: Color = Color::from_rgb(0.24, 0.85, 0.58);
+pub const WARNING: Color = Color::from_rgb(0.96, 0.74, 0.28);
+pub const DANGER: Color = Color::from_rgb(1.0, 0.45, 0.47);
+
+// ─── Type: four sizes, nothing below 12 ───
+pub const CAPTION: f32 = 12.0;
+pub const BODY: f32 = 13.0;
+pub const TITLE: f32 = 16.0;
+pub const DISPLAY: f32 = 22.0;
+
+pub const INTER: Font = Font::with_name("Inter");
+pub const MEDIUM: Font = Font { weight: Weight::Medium, ..INTER };
+pub const SEMIBOLD: Font = Font { weight: Weight::Semibold, ..INTER };
+pub const MONO: Font = Font::with_name("JetBrains Mono");
+pub const ICONS: Font = Font { family: Family::Name("Vetra Icons"), ..Font::DEFAULT };
+
+/// The fonts a program has to load itself. Inter and JetBrains Mono come with the system.
+pub fn fonts() -> Vec<Cow<'static, [u8]>> {
+    vec![Cow::Borrowed(ICON_FONT)]
+}
+pub const ICON_FONT: &[u8] = include_bytes!("../assets/vetra-icons.ttf");
+
+// ─── Corners ───
+pub const R_CONTROL: f32 = 8.0;
+pub const R_CARD: f32 = 12.0;
+pub const R_PANEL: f32 = 18.0;
+
+fn white(alpha: f32) -> Color {
+    Color::from_rgba(1.0, 1.0, 1.0, alpha)
+}
+
+fn tint(color: Color, alpha: f32) -> Color {
+    Color { a: alpha, ..color }
+}
+
+fn border(color: Color, radius: f32) -> Border {
+    Border { color, width: if color.a > 0.0 { 1.0 } else { 0.0 }, radius: radius.into() }
+}
+
+fn surface(background: Color, line: Color, radius: f32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(background)),
+        border: border(line, radius),
+        ..container::Style::default()
+    }
+}
+
+fn control(background: Color, text: Color, line: Color, radius: f32) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: text,
+        border: border(line, radius),
+        shadow: Shadow::default(),
+    }
+}
 
 pub fn transparent_app_style(_theme: &Theme) -> iced_layershell::Appearance {
     iced_layershell::Appearance {
@@ -24,395 +88,355 @@ pub fn transparent_app_style(_theme: &Theme) -> iced_layershell::Appearance {
     }
 }
 
-/// Floating Obsidian Glass Dock Island — pure neutral charcoal with razor-thin top-lit rim.
+// ─── Containers ───
+
+/// The islands of the dock and the volume display.
 pub fn glass_island_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.055, 0.055, 0.066, 0.88))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-            width: 1.0,
-            radius: 16.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.68),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
-        },
-        ..container::Style::default()
+        shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.5), offset: Vector::new(0.0, 6.0), blur_radius: 18.0 },
+        ..surface(Color::from_rgba(0.055, 0.055, 0.066, 0.92), white(0.10), 16.0)
     }
 }
 
-/// Outer machined Double-Bezel shell for floating overlays (concentric 20px radius).
-pub fn glass_panel_outer_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.048, 0.048, 0.058, 0.95))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.11),
-            width: 1.0,
-            radius: 20.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.80),
-            offset: Vector::new(0.0, 16.0),
-            blur_radius: 38.0,
-        },
-        ..container::Style::default()
-    }
+/// A panel that floats over the desktop.
+pub fn panel_style(_theme: &Theme) -> container::Style {
+    surface(Color::from_rgba(0.059, 0.059, 0.071, 0.98), white(0.12), R_PANEL)
 }
 
-/// Inner concentric core surface inside a Double-Bezel panel (radius = 20 - 5 = 15px).
-pub fn glass_panel_inner_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.068, 0.068, 0.082, 0.72))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.05),
-            width: 1.0,
-            radius: 15.0.into(),
-        },
-        ..container::Style::default()
-    }
+/// The background of a program with its own window.
+pub fn canvas_style(_theme: &Theme) -> container::Style {
+    surface(BG_CANVAS, Color::TRANSPARENT, 0.0)
 }
 
-/// Clean elevated Obsidian card — neutral charcoal, subtle hairline, zero muddy blue tint.
-pub fn bento_card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.090, 0.090, 0.106, 0.86))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.075),
-            width: 1.0,
-            radius: 13.0.into(),
-        },
-        ..container::Style::default()
-    }
+/// The side with places, pages or steps.
+pub fn rail_style(_theme: &Theme) -> container::Style {
+    surface(BG_SIDEBAR, HAIRLINE, R_CARD)
 }
 
-/// Elevated floating prompt composer card (v0 / Claude Mobbin style).
+pub fn card_style(_theme: &Theme) -> container::Style {
+    surface(BG_SURFACE, HAIRLINE, R_CARD)
+}
+
+/// A card that carries a warning, an error or good news.
+pub fn tinted_card_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| surface(tint(color, 0.08), tint(color, 0.28), R_CARD)
+}
+
 pub fn composer_card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.095, 0.095, 0.112, 0.96))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
-            width: 1.0,
-            radius: 16.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 22.0,
-        },
-        ..container::Style::default()
-    }
+    surface(BG_SURFACE, white(0.14), 16.0)
 }
 
-/// Recessed segmented control tray (macOS / Linear neutral dark tray).
 pub fn segmented_tray_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.035, 0.035, 0.044, 0.92))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
-            width: 1.0,
-            radius: 11.0.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-/// Clean neutral segmented item — calm elevated slate on active, transparent on idle (no loud neon blue!).
-pub fn segmented_item_style(_theme: &Theme, status: button::Status, active: bool) -> button::Style {
-    let bg = if active {
-        match status {
-            button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-            _ => Color::from_rgba(1.0, 1.0, 1.0, 0.12),
-        }
-    } else {
-        match status {
-            button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.06),
-            button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-            _ => Color::TRANSPARENT,
-        }
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
-        border: Border {
-            color: if active {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.12)
-            } else {
-                Color::TRANSPARENT
-            },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        shadow: Shadow::default(),
-    }
-}
-
-/// Borderless flat sidebar nav row (Claude / ChatGPT / Twenty / Graphite Mobbin style).
-pub fn sidebar_row_style(_theme: &Theme, status: button::Status, active: bool) -> button::Style {
-    let bg = if active {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
-    } else {
-        match status {
-            button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.055),
-            button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.09),
-            _ => Color::TRANSPARENT,
-        }
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 9.0.into(),
-        },
-        shadow: Shadow::default(),
-    }
-}
-
-/// High-contrast monochrome primary CTA (Pure White pill + deep Obsidian text — v0 / Linear / Apple).
-pub fn primary_cta_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Color::from_rgb(1.0, 1.0, 1.0),
-        button::Status::Pressed => Color::from_rgb(0.84, 0.85, 0.88),
-        _ => Color::from_rgb(0.94, 0.94, 0.96),
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Color::from_rgb(0.05, 0.05, 0.07),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 10.0.into(),
-        },
-        shadow: Shadow::default(),
-    }
+    surface(Color::from_rgb(0.047, 0.047, 0.059), HAIRLINE, 10.0)
 }
 
 pub fn badge_chip_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-            width: 1.0,
-            radius: 999.0.into(),
-        },
-        ..container::Style::default()
+    surface(white(0.07), Color::TRANSPARENT, 6.0)
+}
+
+pub fn tinted_chip_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| surface(tint(color, 0.14), Color::TRANSPARENT, 6.0)
+}
+
+/// Today in the calendar.
+pub fn today_style(_theme: &Theme) -> container::Style {
+    surface(ACCENT, Color::TRANSPARENT, 999.0)
+}
+
+pub fn keycap_style(_theme: &Theme) -> container::Style {
+    surface(white(0.08), white(0.12), 6.0)
+}
+
+pub fn tooltip_style(_theme: &Theme) -> container::Style {
+    container::Style { text_color: Some(TEXT_PRIMARY), ..surface(BG_RAISED, white(0.14), R_CONTROL) }
+}
+
+pub fn hairline_style(_theme: &Theme) -> rule::Style {
+    rule::Style { color: HAIRLINE, width: 1, radius: 0.0.into(), fill_mode: rule::FillMode::Full }
+}
+
+// ─── Buttons. A view has one primary button at most ───
+
+/// The one thing this view is for.
+pub fn primary_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, text) = match status {
+        button::Status::Active => (Color::from_rgb(0.925, 0.925, 0.945), TEXT_ON_LIGHT),
+        button::Status::Hovered => (Color::WHITE, TEXT_ON_LIGHT),
+        button::Status::Pressed => (Color::from_rgb(0.80, 0.81, 0.85), TEXT_ON_LIGHT),
+        button::Status::Disabled => (white(0.10), TEXT_DISABLED),
+    };
+    control(bg, text, Color::TRANSPARENT, R_CONTROL)
+}
+
+/// Everything else that can be pressed.
+pub fn secondary_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, text, line) = match status {
+        button::Status::Active => (white(0.065), TEXT_PRIMARY, white(0.10)),
+        button::Status::Hovered => (white(0.12), TEXT_PRIMARY, white(0.16)),
+        button::Status::Pressed => (white(0.18), TEXT_PRIMARY, white(0.18)),
+        button::Status::Disabled => (white(0.025), TEXT_DISABLED, white(0.05)),
+    };
+    control(bg, text, line, R_CONTROL)
+}
+
+/// Icons in a toolbar and quiet actions at the end of a row.
+pub fn ghost_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, text) = match status {
+        button::Status::Active => (Color::TRANSPARENT, TEXT_SECONDARY),
+        button::Status::Hovered => (white(0.09), TEXT_PRIMARY),
+        button::Status::Pressed => (white(0.15), TEXT_PRIMARY),
+        button::Status::Disabled => (Color::TRANSPARENT, TEXT_DISABLED),
+    };
+    control(bg, text, Color::TRANSPARENT, R_CONTROL)
+}
+
+/// Deletes, ends or turns something off. Red before it is touched, not only after.
+pub fn danger_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, text, line) = match status {
+        button::Status::Active => (tint(DANGER, 0.09), DANGER, tint(DANGER, 0.24)),
+        button::Status::Hovered => (Color::from_rgb(0.80, 0.20, 0.24), Color::WHITE, Color::TRANSPARENT),
+        button::Status::Pressed => (Color::from_rgb(0.66, 0.15, 0.19), Color::WHITE, Color::TRANSPARENT),
+        button::Status::Disabled => (white(0.025), TEXT_DISABLED, white(0.05)),
+    };
+    control(bg, text, line, R_CONTROL)
+}
+
+/// The same, for an icon at the end of a row: quiet until the pointer is on it.
+pub fn danger_ghost_style(theme: &Theme, status: button::Status) -> button::Style {
+    match status {
+        button::Status::Active | button::Status::Disabled => ghost_style(theme, status),
+        _ => danger_style(theme, status),
     }
 }
 
-/// Compact rounded squircle icon hit-target for the Smooth bottom dock.
-pub fn dock_icon_style(
-    _theme: &Theme,
-    status: button::Status,
-    focused: bool,
-    open: bool,
-) -> button::Style {
-    let base_bg = if focused {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.13)
-    } else if open {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.045)
-    } else {
-        Color::TRANSPARENT
-    };
+/// The last line of a menu: ends something.
+pub fn danger_row_style(_theme: &Theme, status: button::Status) -> button::Style {
+    match status {
+        button::Status::Active | button::Status::Disabled => control(Color::TRANSPARENT, DANGER, Color::TRANSPARENT, R_CONTROL),
+        _ => control(tint(DANGER, 0.16), DANGER, Color::TRANSPARENT, R_CONTROL),
+    }
+}
+
+/// One of several values, or a tile that is on. Selected is the accent, never the primary white.
+pub fn choice_style(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
+    if !selected {
+        return secondary_style(theme, status);
+    }
     let bg = match status {
-        button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.11),
-        button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.18),
-        _ => base_bg,
+        button::Status::Hovered => 0.26,
+        button::Status::Pressed => 0.32,
+        _ => 0.17,
     };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
-        border: Border {
-            color: if focused {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.18)
-            } else if matches!(status, button::Status::Hovered) {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
-            } else {
-                Color::TRANSPARENT
-            },
-            width: 1.0,
-            radius: 11.0.into(),
-        },
-        shadow: Shadow::default(),
-    }
+    control(tint(ACCENT, bg), TEXT_PRIMARY, tint(ACCENT, 0.55), R_CONTROL)
 }
 
-/// Clean squircle app tile for Start Menu icon grid.
-pub fn app_tile_style(_theme: &Theme, status: button::Status) -> button::Style {
+pub fn segmented_item_style(_theme: &Theme, status: button::Status, active: bool) -> button::Style {
+    let (bg, text) = match (active, status) {
+        (true, _) => (white(0.13), TEXT_PRIMARY),
+        (_, button::Status::Hovered) => (white(0.06), TEXT_PRIMARY),
+        (_, button::Status::Pressed) => (white(0.10), TEXT_PRIMARY),
+        (_, button::Status::Disabled) => (Color::TRANSPARENT, TEXT_DISABLED),
+        _ => (Color::TRANSPARENT, TEXT_SECONDARY),
+    };
+    control(bg, text, Color::TRANSPARENT, 7.0)
+}
+
+/// A page or place in the rail, and a row of a list.
+pub fn sidebar_row_style(_theme: &Theme, status: button::Status, active: bool) -> button::Style {
+    let (bg, text) = match (active, status) {
+        (true, _) => (white(0.11), TEXT_PRIMARY),
+        (_, button::Status::Hovered) => (white(0.06), TEXT_PRIMARY),
+        (_, button::Status::Pressed) => (white(0.10), TEXT_PRIMARY),
+        (_, button::Status::Disabled) => (Color::TRANSPARENT, TEXT_DISABLED),
+        _ => (Color::TRANSPARENT, TEXT_SECONDARY),
+    };
+    control(bg, text, Color::TRANSPARENT, R_CONTROL)
+}
+
+/// A row in a list of files or results: the selection is the accent, so that it is found at once.
+pub fn list_row_style(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
+    if selected {
+        return control(tint(ACCENT, 0.18), TEXT_PRIMARY, Color::TRANSPARENT, R_CONTROL);
+    }
+    button::Style { text_color: TEXT_PRIMARY, ..sidebar_row_style(theme, status, false) }
+}
+
+pub fn dock_icon_style(_theme: &Theme, status: button::Status, focused: bool) -> button::Style {
     let bg = match status {
-        button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-        button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.035),
+        button::Status::Hovered => white(0.12),
+        button::Status::Pressed => white(0.18),
+        _ if focused => white(0.12),
+        _ => Color::TRANSPARENT,
     };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
-        border: Border {
-            color: match status {
-                button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-                _ => Color::from_rgba(1.0, 1.0, 1.0, 0.06),
-            },
-            width: 1.0,
-            radius: 14.0.into(),
-        },
-        shadow: Shadow::default(),
-    }
+    control(bg, if focused { TEXT_PRIMARY } else { TEXT_SECONDARY }, Color::TRANSPARENT, 10.0)
 }
 
-/// Refined Obsidian pill button: crisp white-on-obsidian when `active`, calm neutral surface when secondary.
-pub fn pill_button_style(_theme: &Theme, status: button::Status, active: bool) -> button::Style {
-    if active {
-        return primary_cta_style(_theme, status);
-    }
+pub fn app_tile_style(_theme: &Theme, status: button::Status, selected: bool) -> button::Style {
     let bg = match status {
-        button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.11),
-        button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.055),
+        button::Status::Hovered => white(0.09),
+        button::Status::Pressed => white(0.14),
+        _ if selected => white(0.09),
+        _ => Color::TRANSPARENT,
     };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        shadow: Shadow::default(),
-    }
+    control(bg, TEXT_PRIMARY, Color::TRANSPARENT, R_CARD)
 }
 
-pub fn ghost_pill_style(_theme: &Theme, status: button::Status, active: bool) -> button::Style {
-    let bg = if active {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.13)
-    } else {
-        match status {
-            button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-            button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.15),
-            _ => Color::TRANSPARENT,
-        }
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
-        border: Border {
-            color: if active {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
-            } else {
-                Color::TRANSPARENT
-            },
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        shadow: Shadow::default(),
-    }
-}
+// ─── Inputs ───
 
-pub fn danger_close_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Color::from_rgba(0.90, 0.25, 0.29, 0.88),
-        button::Status::Pressed => Color::from_rgba(0.76, 0.18, 0.22, 0.96),
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.05),
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-            width: 1.0,
-            radius: 999.0.into(),
-        },
-        shadow: Shadow::default(),
-    }
-}
-
-/// Minimal neutral Obsidian input — crisp white focus hairline, zero boxy blue glow.
-pub fn glass_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
-    let (border_color, bg) = match status {
-        text_input::Status::Focused => (
-            Color::from_rgba(1.0, 1.0, 1.0, 0.34),
-            Color::from_rgba(0.055, 0.055, 0.068, 0.98),
-        ),
-        text_input::Status::Hovered => (
-            Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-            Color::from_rgba(0.055, 0.055, 0.068, 0.94),
-        ),
-        _ => (
-            Color::from_rgba(1.0, 1.0, 1.0, 0.09),
-            Color::from_rgba(0.048, 0.048, 0.058, 0.90),
-        ),
+pub fn input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let line = match status {
+        text_input::Status::Focused => ACCENT,
+        text_input::Status::Hovered => white(0.22),
+        text_input::Status::Active => white(0.13),
+        text_input::Status::Disabled => white(0.06),
     };
     text_input::Style {
-        background: Background::Color(bg),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 11.0.into(),
-        },
+        background: Background::Color(Color::from_rgb(0.047, 0.047, 0.059)),
+        border: border(line, R_CONTROL),
         icon: TEXT_MUTED,
         placeholder: TEXT_MUTED,
-        value: TEXT_PRIMARY,
-        selection: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+        value: if matches!(status, text_input::Status::Disabled) { TEXT_DISABLED } else { TEXT_PRIMARY },
+        selection: tint(ACCENT, 0.35),
     }
 }
 
-/// Ultra-thin 4px floating pill scrollbar — invisible track, soft neutral thumb.
-pub fn slim_scroll_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
-    let scroller_color = match status {
-        scrollable::Status::Hovered {
-            is_vertical_scrollbar_hovered: true,
-            ..
-        }
-        | scrollable::Status::Dragged { .. } => Color::from_rgba(1.0, 1.0, 1.0, 0.38),
-        scrollable::Status::Hovered { .. } => Color::from_rgba(1.0, 1.0, 1.0, 0.20),
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-    };
+/// A search field that fills the top of a panel: no box around it.
+pub fn bare_input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
+        ..input_style(theme, status)
+    }
+}
 
+pub fn select_style(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let (bg, line) = match status {
+        pick_list::Status::Active => (white(0.065), white(0.10)),
+        pick_list::Status::Hovered => (white(0.12), white(0.16)),
+        pick_list::Status::Opened => (white(0.12), ACCENT),
+    };
+    pick_list::Style {
+        text_color: TEXT_PRIMARY,
+        placeholder_color: TEXT_MUTED,
+        handle_color: TEXT_SECONDARY,
+        background: Background::Color(bg),
+        border: border(line, R_CONTROL),
+    }
+}
+
+pub fn select_menu_style(_theme: &Theme) -> menu::Style {
+    menu::Style {
+        background: Background::Color(BG_RAISED),
+        border: border(white(0.16), R_CONTROL),
+        text_color: TEXT_PRIMARY,
+        selected_text_color: TEXT_PRIMARY,
+        selected_background: Background::Color(tint(ACCENT, 0.28)),
+    }
+}
+
+pub fn switch_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let (on, hovered, enabled) = match status {
+        toggler::Status::Active { is_toggled } => (is_toggled, false, true),
+        toggler::Status::Hovered { is_toggled } => (is_toggled, true, true),
+        toggler::Status::Disabled => (false, false, false),
+    };
+    let background = match (enabled, on) {
+        (false, _) => white(0.06),
+        (_, true) => if hovered { Color::from_rgb(0.45, 0.81, 1.0) } else { ACCENT },
+        (_, false) => white(if hovered { 0.24 } else { 0.17 }),
+    };
+    toggler::Style {
+        background,
+        background_border_width: 0.0,
+        background_border_color: Color::TRANSPARENT,
+        foreground: if !enabled { TEXT_DISABLED } else if on { TEXT_ON_LIGHT } else { TEXT_PRIMARY },
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+    }
+}
+
+pub fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (Background::Color(ACCENT), Background::Color(white(0.16))),
+            width: 5.0,
+            border: border(Color::TRANSPARENT, 999.0),
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: if matches!(status, slider::Status::Active) { 8.0 } else { 9.0 } },
+            background: Background::Color(Color::WHITE),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+pub fn progress_style(color: Color) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_| progress_bar::Style {
+        background: Background::Color(white(0.12)),
+        bar: Background::Color(color),
+        border: border(Color::TRANSPARENT, 999.0),
+    }
+}
+
+/// A thin scrollbar that is always there when there is more to see.
+pub fn slim_scroll_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let color = match status {
+        scrollable::Status::Hovered { is_vertical_scrollbar_hovered: true, .. } | scrollable::Status::Dragged { .. } => white(0.45),
+        scrollable::Status::Hovered { .. } => white(0.28),
+        _ => white(0.16),
+    };
     let rail = scrollable::Rail {
         background: None,
         border: Border::default(),
-        scroller: scrollable::Scroller {
-            color: scroller_color,
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: 999.0.into(),
-            },
-        },
+        scroller: scrollable::Scroller { color, border: border(Color::TRANSPARENT, 999.0) },
     };
-
-    scrollable::Style {
-        container: container::Style::default(),
-        vertical_rail: rail,
-        horizontal_rail: rail,
-        gap: None,
-    }
+    scrollable::Style { container: container::Style::default(), vertical_rail: rail, horizontal_rail: rail, gap: None }
 }
 
-/// Smooth direct-manipulation Apple Control Center style slider (pure white rail + crisp knob).
-pub fn glass_slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
-    let handle_border = match status {
-        slider::Status::Hovered | slider::Status::Dragged => Color::WHITE,
-        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.40),
-    };
-    slider::Style {
-        rail: slider::Rail {
-            backgrounds: (
-                Background::Color(Color::from_rgb(0.95, 0.95, 0.97)),
-                Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
-            ),
-            width: 5.0,
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: 999.0.into(),
-            },
-        },
-        handle: slider::Handle {
-            shape: slider::HandleShape::Circle { radius: 7.5 },
-            background: Background::Color(Color::WHITE),
-            border_width: 1.5,
-            border_color: handle_border,
-        },
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn light(c: Color) -> f32 {
+        let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    }
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_can_be_read_on_every_surface() {
+        for (name, text) in [
+            ("primary", TEXT_PRIMARY),
+            ("secondary", TEXT_SECONDARY),
+            ("muted", TEXT_MUTED),
+            ("accent", ACCENT),
+            ("success", SUCCESS),
+            ("warning", WARNING),
+            ("danger", DANGER),
+        ] {
+            for (ground, color) in [("canvas", BG_CANVAS), ("sidebar", BG_SIDEBAR), ("surface", BG_SURFACE), ("raised", BG_RAISED)] {
+                let c = contrast(text, color);
+                assert!(c >= 4.5, "{name} on {ground} is only {c:.1}:1");
+            }
+        }
+    }
+
+    #[test]
+    fn button_labels_can_be_read() {
+        for status in [button::Status::Active, button::Status::Hovered, button::Status::Pressed] {
+            let style = primary_style(&Theme::Dark, status);
+            let Some(Background::Color(bg)) = style.background else { panic!("no background") };
+            assert!(contrast(style.text_color, bg) >= 4.5);
+        }
+        for status in [button::Status::Hovered, button::Status::Pressed] {
+            let style = danger_style(&Theme::Dark, status);
+            let Some(Background::Color(bg)) = style.background else { panic!("no background") };
+            assert!(contrast(style.text_color, bg) >= 4.5);
+        }
     }
 }

@@ -11,6 +11,8 @@ pub struct IconBank {
     cache: HashMap<String, image::Handle>,
 }
 
+// Dock and panel each use a part of this
+#[allow(dead_code)]
 impl IconBank {
     pub fn load() -> Self {
         let mut bank = Self {
@@ -96,6 +98,9 @@ impl IconBank {
         }
         if low.contains("alacritty") || low.contains("term") {
             return self.get("terminal");
+        }
+        if low.contains("jarvis") {
+            return self.get("jarvis").or_else(|| self.get("ai-studio"));
         }
         if low.contains("ai-studio") || tlow.contains("vetra ai studio") {
             return self.get("ai-studio");

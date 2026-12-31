@@ -30,7 +30,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "chromium".into(),
             name: "Browser".into(),
-            subtitle: "Chromium · DevTools & Localhost Preview".into(),
+            subtitle: "Chromium".into(),
             command: "chromium".into(),
             args: vec!["--ozone-platform-hint=auto".into()],
             icon_badge: "WEB".into(),
@@ -40,7 +40,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "antigravity".into(),
             name: "Antigravity".into(),
-            subtitle: "Google AI Agent IDE".into(),
+            subtitle: "Code editor with Google AI".into(),
             command: "antigravity-app".into(),
             args: vec![],
             icon_badge: "AG".into(),
@@ -50,7 +50,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "ai-studio".into(),
             name: "AI Studio".into(),
-            subtitle: "Vetra Local Agentic AI · Files, Shell & Servers".into(),
+            subtitle: "Chats that can write files and run commands".into(),
             command: "/usr/local/bin/vetra-ai-studio".into(),
             args: vec![],
             icon_badge: "VA".into(),
@@ -60,7 +60,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "claude-desktop".into(),
             name: "Claude".into(),
-            subtitle: "Claude Desktop".into(),
+            subtitle: "Chat with Claude".into(),
             command: "claude-desktop".into(),
             args: vec![],
             icon_badge: "CL".into(),
@@ -70,7 +70,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "vscode".into(),
             name: "VS Code".into(),
-            subtitle: "Code IDE + React/Java/Python/Rust".into(),
+            subtitle: "Code editor".into(),
             command: "code".into(),
             args: vec![],
             icon_badge: "VS".into(),
@@ -80,7 +80,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "zed".into(),
             name: "Zed".into(),
-            subtitle: "Rust GPU Code Editor".into(),
+            subtitle: "Quick code editor".into(),
             command: "zed".into(),
             args: vec![],
             icon_badge: "ZD".into(),
@@ -90,7 +90,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "files".into(),
             name: "Files".into(),
-            subtitle: "Vetra Native Rust File Explorer + Yazi".into(),
+            subtitle: "Folders and files".into(),
             command: "/usr/local/bin/vetra-files".into(),
             args: vec![],
             icon_badge: "FL".into(),
@@ -100,7 +100,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "terminal".into(),
             name: "Terminal".into(),
-            subtitle: "Alacritty Rust GPU Terminal".into(),
+            subtitle: "Command line".into(),
             command: "alacritty".into(),
             args: vec![],
             icon_badge: ">_".into(),
@@ -109,8 +109,8 @@ pub fn default_apps() -> Vec<AppEntry> {
         },
         AppEntry {
             id: "wizard".into(),
-            name: "Vibe Wizard".into(),
-            subtitle: "60-Second First-Boot Setup (Keys, GitHub, Ollama)".into(),
+            name: "First steps".into(),
+            subtitle: "Sign in to GitHub, add keys, get AI models".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "vibe-wizard".into()],
             icon_badge: "WZ".into(),
@@ -120,7 +120,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "opencode".into(),
             name: "OpenCode".into(),
-            subtitle: "Open-Source Terminal Agent (Sandboxed)".into(),
+            subtitle: "AI for code, in the terminal".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "vibe-box".into(), "opencode".into()],
             icon_badge: "OC".into(),
@@ -130,7 +130,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "claude-code".into(),
             name: "Claude Code".into(),
-            subtitle: "Anthropic CLI Coding Agent (Sandboxed)".into(),
+            subtitle: "AI for code, in the terminal".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "vibe-box".into(), "claude".into()],
             icon_badge: "CC".into(),
@@ -140,7 +140,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "aider".into(),
             name: "Aider".into(),
-            subtitle: "Git-Native AI Pair Programmer".into(),
+            subtitle: "AI for code in Git projects, in the terminal".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "aider".into()],
             icon_badge: "AI".into(),
@@ -150,7 +150,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "goose".into(),
             name: "Goose".into(),
-            subtitle: "Block Open-Source Agent".into(),
+            subtitle: "AI helper in the terminal".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "goose".into(), "session".into()],
             icon_badge: "GS".into(),
@@ -160,7 +160,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "yazi".into(),
             name: "Yazi".into(),
-            subtitle: "Async Rust TUI Explorer".into(),
+            subtitle: "Files in the terminal".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "yazi".into()],
             icon_badge: "YZ".into(),
@@ -169,8 +169,8 @@ pub fn default_apps() -> Vec<AppEntry> {
         },
         AppEntry {
             id: "monitor".into(),
-            name: "Task Manager".into(),
-            subtitle: "Rust System Monitor (bottom)".into(),
+            name: "Task manager".into(),
+            subtitle: "What the computer is busy with".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "btm".into()],
             icon_badge: "TM".into(),
@@ -179,8 +179,8 @@ pub fn default_apps() -> Vec<AppEntry> {
         },
         AppEntry {
             id: "recorder".into(),
-            name: "Vibe Recorder".into(),
-            subtitle: "Win+Shift+R · Instant Demo Clips".into(),
+            name: "Screen recorder".into(),
+            subtitle: "Records a part of the screen (Win + Shift + R)".into(),
             command: "vibe-record".into(),
             args: vec![],
             icon_badge: "REC".into(),
@@ -190,7 +190,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "calculator".into(),
             name: "Calculator".into(),
-            subtitle: "Scientific & Programmer Calculator".into(),
+            subtitle: "For everyday and for scientists".into(),
             command: "galculator".into(),
             args: vec![],
             icon_badge: "CAL".into(),
@@ -200,7 +200,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "notes".into(),
             name: "Notepad".into(),
-            subtitle: "Instant Lightweight Text & Code Scratchpad".into(),
+            subtitle: "Quick notes and text files".into(),
             command: "mousepad".into(),
             args: vec![],
             icon_badge: "TXT".into(),
@@ -210,7 +210,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "lazygit".into(),
             name: "LazyGit".into(),
-            subtitle: "Visual Git TUI for AI Diffs & Branches".into(),
+            subtitle: "Git changes and branches".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "lazygit".into()],
             icon_badge: "GIT".into(),
@@ -219,8 +219,8 @@ pub fn default_apps() -> Vec<AppEntry> {
         },
         AppEntry {
             id: "gpumon".into(),
-            name: "GPU Monitor".into(),
-            subtitle: "Live graphics card monitor (nvtop)".into(),
+            name: "GPU monitor".into(),
+            subtitle: "What the graphics card is busy with".into(),
             command: "alacritty".into(),
             args: vec!["-e".into(), "nvtop".into()],
             icon_badge: "GPU".into(),
@@ -230,7 +230,7 @@ pub fn default_apps() -> Vec<AppEntry> {
         AppEntry {
             id: "installer".into(),
             name: "Install VetraOS".into(),
-            subtitle: "Permanent installation next to Windows 11".into(),
+            subtitle: "On this computer, next to Windows".into(),
             command: "/usr/local/bin/vetra-install-gui".into(),
             args: vec![],
             icon_badge: "INS".into(),

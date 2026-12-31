@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=Remove VetraOS from This Computer
-Comment=Takes the VetraOS boot menu away, so that the computer starts Windows
+Name=Remove the VetraOS startup menu
+Comment=After that, the computer starts Windows directly
 Exec=alacritty -e bash -c "/usr/local/bin/vetra-boot-setup remove; echo; read -r -p 'Press Enter to close...'"
 Icon=/usr/share/kodaos/icons/koda.png
 Terminal=false

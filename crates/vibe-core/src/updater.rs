@@ -298,7 +298,7 @@ pub fn start_system_update(cfg: &UpdaterConfig) -> Result<(), String> {
         step: 1,
         total_steps: 7,
         percent: 5.0,
-        label: "Starting VetraOS Software Update...".into(),
+        label: "Starting the update...".into(),
         done: false,
         ok: true,
         log_tail: String::new(),

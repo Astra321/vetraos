@@ -1,70 +1,86 @@
-/* VetraOS — Unified sleek GTK3 styling for Files (Thunar), Bluetooth & Audio */
-@define-color theme_bg_color #0b101b;
-@define-color theme_fg_color #e6edf7;
-@define-color theme_base_color #070b14;
-@define-color theme_text_color #eef4ff;
-@define-color theme_selected_bg_color #2563eb;
-@define-color theme_selected_fg_color #ffffff;
-@define-color borders #1b263b;
+/* VetraOS look for GTK 3 programs, such as Sound and Bluetooth. Colours as in docs/DESIGN.md */
+@define-color theme_bg_color #0a0a0c;
+@define-color theme_fg_color #f4f4f7;
+@define-color theme_base_color #0f0f12;
+@define-color theme_text_color #f4f4f7;
+@define-color theme_selected_bg_color #1f3f52;
+@define-color theme_selected_fg_color #f4f4f7;
+@define-color borders #26262c;
 
 window, dialog, .background {
-  background-color: #0b101b;
-  color: #e6edf7;
+  background-color: #0a0a0c;
+  color: #f4f4f7;
 }
 
 headerbar, toolbar, menubar {
-  background-color: #090d16;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.10);
+  background-color: #0f0f12;
+  background-image: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: none;
 }
 
 button {
-  border-radius: 9px;
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  background-image: none;
-  background-color: rgba(255, 255, 255, 0.04);
-  color: #e6edf7;
-  transition: background-color 140ms ease;
-}
-
-button:hover {
-  background-color: rgba(56, 189, 248, 0.14);
-  border-color: rgba(56, 189, 248, 0.35);
-}
-
-entry {
-  border-radius: 10px;
-  background-color: #060a12;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  color: #eef4ff;
-}
-
-entry:focus {
-  border-color: rgba(56, 189, 248, 0.60);
-}
-
-scrollbar slider {
-  min-width: 5px;
-  min-height: 5px;
-  border-radius: 999px;
-  background-color: rgba(255, 255, 255, 0.16);
-}
-
-scrollbar slider:hover {
-  background-color: rgba(56, 189, 248, 0.45);
-}
-
-treeview, iconview, .view {
-  background-color: #070b14;
-  color: #e6edf7;
-}
-
-treeview:selected, iconview:selected, .view:selected {
-  background-color: rgba(37, 99, 235, 0.72);
   border-radius: 8px;
 }
 
+entry {
+  border-radius: 8px;
+  background-color: #0a0a0c;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f4f4f7;
+}
+
+scrollbar slider {
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+scrollbar slider:hover {
+  background-color: rgba(255, 255, 255, 0.38);
+}
+
+selection {
+  background-color: #5cc2fa;
+  color: #0d0d12;
+}
+
+button {
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background-image: none;
+  background-color: rgba(255, 255, 255, 0.06);
+  box-shadow: none;
+  text-shadow: none;
+  color: #f4f4f7;
+}
+
+button:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+button:disabled, label:disabled {
+  color: #5d5f69;
+}
+
+button:focus, entry:focus {
+  border-color: #5cc2fa;
+}
+
+menu, .popup, popover, tooltip {
+  background-color: #212127;
+  color: #f4f4f7;
+}
+
+treeview, iconview, .view {
+  background-color: #0f0f12;
+  color: #f4f4f7;
+}
+
+treeview:selected, iconview:selected, .view:selected, row:selected {
+  background-color: #1f3f52;
+  color: #f4f4f7;
+}
+
 placessidebar, .sidebar {
-  background-color: #090e18;
-  border-right: 1px solid rgba(148, 163, 184, 0.09);
+  background-color: #0f0f12;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
 }

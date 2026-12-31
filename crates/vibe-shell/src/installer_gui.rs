@@ -1,37 +1,33 @@
+mod glyphs;
 mod theme;
+mod ui;
+#[path = "installer_view.rs"]
+mod view;
 
-use iced::widget::{
-    button, column, container, horizontal_space, row, scrollable, text, text_input, Space,
-};
-use iced::{window, Alignment, Background, Element, Length, Task, Theme};
+use iced::{window, Alignment, Color, Element, Length, Padding, Task, Theme};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use theme::{
-    badge_chip_style, bento_card_style, glass_input_style, pill_button_style,
-    segmented_tray_style, sidebar_row_style, slim_scroll_style, ACCENT_AMBER,
-    ACCENT_EMERALD, ACCENT_SKY, BG_CANVAS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use theme::*;
 
 fn main() -> iced::Result {
     vibe_core::diagnostics::install_panic_hook("vetra-install-gui");
     let settings = window::Settings {
-        size: iced::Size::new(900.0, 610.0),
+        size: iced::Size::new(960.0, 660.0),
         min_size: Some(iced::Size::new(780.0, 520.0)),
         position: window::Position::Centered,
         decorations: true,
         resizable: true,
+        platform_specific: ui::window_named("vetra-install-gui"),
         ..window::Settings::default()
     };
 
-    iced::application(
-        "VetraOS Setup · Dual-Boot Installer",
-        InstallerApp::update,
-        InstallerApp::view,
-    )
+    iced::application("VetraOS Setup", InstallerApp::update, InstallerApp::view)
     .theme(|_| Theme::Dark)
     .window(settings)
+    .font(ICON_FONT)
+    .default_font(INTER)
     .run_with(InstallerApp::new)
 }
 
@@ -80,7 +76,6 @@ struct PartEntry {
     fstype: String,
     label: String,
     mountpoint: String,
-    parttype: String,
     is_efi: bool,
     is_windows: bool,
     is_live_medium: bool,
@@ -223,7 +218,7 @@ fn scan_partitions() -> Result<Scan, String> {
             "NAME,PATH,SIZE,FSTYPE,LABEL,MOUNTPOINT,MOUNTPOINTS,PARTTYPE,PARTTYPENAME,TYPE,RM",
         ])
         .output()
-        .map_err(|e| format!("Failed running lsblk: {e}"))?;
+        .map_err(|e| format!("lsblk did not start: {e}"))?;
     if !out.status.success() {
         return Err("lsblk returned an error.".into());
     }
@@ -328,7 +323,6 @@ fn scan_partitions() -> Result<Scan, String> {
                     fstype,
                     label,
                     mountpoint,
-                    parttype,
                     is_efi,
                     is_windows,
                     is_live_medium,
@@ -397,14 +391,14 @@ impl InstallerApp {
             show_password: false,
             has_bitlocker: false,
             recovery_key_ready: false,
-            status: "Scanning storage partitions...".into(),
+            status: "Looking at the disks...".into(),
         };
         (
             app,
             Task::batch([
                 spawn_bg(
                     || Message::LoadedDisks(scan_partitions()),
-                    Message::LoadedDisks(Err("Disk scan crashed unexpectedly.".into())),
+                    Message::LoadedDisks(Err("the search stopped by itself".into())),
                 ),
                 spawn_bg(
                     || Message::LoadedRegions(vibe_core::prefs::time_zones(), vibe_core::prefs::known_layouts()),
@@ -446,20 +440,16 @@ impl InstallerApp {
                             self.selected_root = only.path.clone();
                         }
                     }
-                    self.status = format!(
-                        "Detected {} partition(s) ({})",
-                        parts.len(),
-                        if self.is_uefi { "UEFI" } else { "Legacy BIOS" }
-                    );
+                    self.status.clear();
                     self.partitions = parts;
                 }
-                Err(e) => self.status = format!("Disk scan error: {e}"),
+                Err(e) => self.status = format!("The disks could not be read: {e}"),
             },
             Message::RefreshDisks => {
-                self.status = "Rescanning disks...".into();
+                self.status = "Looking at the disks...".into();
                 return spawn_bg(
                     || Message::LoadedDisks(scan_partitions()),
-                    Message::LoadedDisks(Err("Disk scan crashed.".into())),
+                    Message::LoadedDisks(Err("the search stopped by itself".into())),
                 );
             }
             Message::GoStep(s) => self.step = s,
@@ -470,18 +460,18 @@ impl InstallerApp {
                 }
                 self.erase_confirm.clear();
                 self.selected_root = p.clone();
-                self.status = format!("Target root: {p}");
+                self.status.clear();
             }
             Message::SelectEfi(p) => {
                 self.selected_efi = p.clone();
-                self.status = format!("UEFI ESP: {p}");
+                self.status.clear();
             }
             Message::OpenGParted => {
                 if let Ok(mut child) = Command::new("/usr/local/bin/vetra-gparted").spawn() {
                     thread::spawn(move || { let _ = child.wait(); });
-                    self.status = "Opened GParted — create a 38+ GB btrfs partition, then click Refresh.".into();
+                    self.status = "In GParted, create a partition of about 40 GB. Then press Look again.".into();
                 } else {
-                    self.status = "Could not launch GParted.".into();
+                    self.status = "GParted did not start.".into();
                 }
             }
             Message::AutoPrepDisk => {
@@ -490,9 +480,9 @@ impl InstallerApp {
                     .spawn()
                 {
                     thread::spawn(move || { let _ = child.wait(); });
-                    self.status = "Launched Safe 1-Click 38 GB NVMe Partition Prep — click Refresh when done!".into();
+                    self.status = "Follow the steps in the window that opened. Then press Look again.".into();
                 } else {
-                    self.status = "Could not launch Alacritty for disk prep.".into();
+                    self.status = "The window for this did not open.".into();
                 }
             }
             Message::UsernameChanged(v) => self.username = v,
@@ -537,8 +527,8 @@ impl InstallerApp {
             Message::InstallFinished(res) => {
                 self.installing = false;
                 self.status = match res {
-                    Ok(_) => "Installer finished — review terminal output and reboot when ready!".into(),
-                    Err(e) => format!("Installer error: {e}"),
+                    Ok(_) => "VetraOS is installed. Restart the computer and choose it in the startup menu.".into(),
+                    Err(e) => format!("The installation did not finish: {e}"),
                 };
             }
             Message::LaunchInstall => {
@@ -547,24 +537,24 @@ impl InstallerApp {
                 }
                 if self.selected_root.is_empty() || (self.is_uefi && self.selected_efi.is_empty()) {
                     self.status = if self.is_uefi {
-                        "Select both a target root partition and UEFI EFI partition first.".into()
+                        "Choose the place for VetraOS and for the startup menu first.".into()
                     } else {
-                        "Select a target root partition first.".into()
+                        "Choose the place for VetraOS first.".into()
                     };
                     return Task::none();
                 }
                 let user = self.username.trim().to_lowercase();
                 if !is_valid_unix_user(&user) {
-                    self.status = "Username must be lowercase letters/digits/_/- (not 'root').".into();
+                    self.status = "The user name can have only small letters, digits, - and _.".into();
                     return Task::none();
                 }
                 let host = self.hostname.trim().to_string();
                 if !is_valid_hostname(&host) {
-                    self.status = "Hostname must contain only letters, digits, and hyphens.".into();
+                    self.status = "The name of the computer can have only letters, digits and -.".into();
                     return Task::none();
                 }
                 if self.password.is_empty() || self.password.contains('\n') || self.password.contains('\0') {
-                    self.status = "Enter a valid non-empty password without line breaks.".into();
+                    self.status = "Enter a password.".into();
                     return Task::none();
                 }
                 if self.password != self.password_again {
@@ -576,11 +566,11 @@ impl InstallerApp {
                     return Task::none();
                 }
                 if self.has_bitlocker && !self.recovery_key_ready {
-                    self.status = "Confirm that you have the BitLocker recovery key.".into();
+                    self.status = "Say that you have the recovery key of Windows.".into();
                     return Task::none();
                 }
                 if self.fs_type != "btrfs" && self.fs_type != "ext4" {
-                    self.status = "Invalid filesystem type.".into();
+                    self.status = "Choose a file system.".into();
                     return Task::none();
                 }
                 // Write password to a private 0600 temp file so it NEVER appears in /proc/cmdline or shell quotes!
@@ -598,11 +588,11 @@ impl InstallerApp {
                         .open(&pw_file)
                     {
                         if f.write_all(self.password.as_bytes()).is_err() {
-                            self.status = "Failed writing secure temporary credential file.".into();
+                            self.status = "The password could not be handed over. Try again.".into();
                             return Task::none();
                         }
                     } else {
-                        self.status = "Failed creating secure temporary credential file.".into();
+                        self.status = "The password could not be handed over. Try again.".into();
                         return Task::none();
                     }
                 }
@@ -612,7 +602,7 @@ impl InstallerApp {
                 }
 
                 self.installing = true;
-                self.status = "Installer terminal launched — follow live installation progress!".into();
+                self.status = "Installing. You can follow it in the window that opened. Do not turn the computer off.".into();
                 let root = self.selected_root.clone();
                 let efi = if self.is_uefi { self.selected_efi.clone() } else { String::new() };
                 let fs_type = self.fs_type.clone();
@@ -657,601 +647,17 @@ exit "$ec"
                         match st {
                             Ok(s) if s.success() => Message::InstallFinished(Ok(())),
                             Ok(s) => Message::InstallFinished(Err(format!(
-                                "Exited with code {:?}",
+                                "it stopped with code {:?}. The other window says why.",
                                 s.code()
                             ))),
-                            Err(e) => Message::InstallFinished(Err(format!("Failed launching Alacritty: {e}"))),
+                            Err(e) => Message::InstallFinished(Err(format!("its window did not open: {e}"))),
                         }
                     },
-                    Message::InstallFinished(Err("Installer background thread crashed.".into())),
+                    Message::InstallFinished(Err("it stopped by itself".into())),
                 );
             }
         }
         Task::none()
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        let nav_item = |label: &'static str, s: Step| {
-            let active = self.step == s;
-            button(text(label).size(12))
-                .width(Length::Fill)
-                .padding([9, 12])
-                .style(move |t, st| sidebar_row_style(t, st, active))
-                .on_press(Message::GoStep(s))
-        };
-
-        let sidebar = container(
-            column![
-                text(format!("VetraOS {}", vibe_core::OS_VERSION)).size(16).color(TEXT_PRIMARY),
-                text("Setup for UEFI and BIOS").size(10).color(TEXT_MUTED),
-                Space::with_height(Length::Fixed(10.0)),
-                nav_item("1. Welcome", Step::Welcome),
-                nav_item("2. Language & Region", Step::Region),
-                nav_item("3. Disk & Partition", Step::Disk),
-                nav_item("4. Account & System", Step::Account),
-                nav_item("5. Install Dual-Boot", Step::Confirm),
-                Space::with_height(Length::Fill),
-                container(
-                    column![
-                        text(if self.is_live_boot {
-                            "Mode: Live Boot"
-                        } else {
-                            "Mode: Installed NVMe"
-                        })
-                        .size(10)
-                        .color(if self.is_live_boot {
-                            ACCENT_AMBER
-                        } else {
-                            ACCENT_EMERALD
-                        }),
-                        text("Windows 11 Safe Guard: ON")
-                            .size(9)
-                            .color(ACCENT_EMERALD),
-                    ]
-                    .spacing(3),
-                )
-                .width(Length::Fill)
-                .padding(9)
-                .style(bento_card_style),
-            ]
-            .spacing(6),
-        )
-        .width(Length::Fixed(215.0))
-        .height(Length::Fill)
-        .padding(14)
-        .style(segmented_tray_style);
-
-        let body: Element<'_, Message> = match self.step {
-            Step::Welcome => self.view_welcome(),
-            Step::Region => self.view_region(),
-            Step::Disk => self.view_disk(),
-            Step::Account => self.view_account(),
-            Step::Confirm => self.view_confirm(),
-        };
-
-        container(row![sidebar, body].spacing(16))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(16)
-            .style(|_| container::Style {
-                background: Some(Background::Color(BG_CANVAS)),
-                ..Default::default()
-            })
-            .into()
-    }
-
-    fn view_welcome(&self) -> Element<'_, Message> {
-        column![
-            text("Install VetraOS on This Computer")
-                .size(20)
-                .color(TEXT_PRIMARY),
-            text("A permanent installation next to Windows 11, with a menu at startup to choose between them.")
-                .size(12)
-                .color(TEXT_SECONDARY),
-            container(
-                column![
-                    text("What the Installation Gives You").size(13).color(ACCENT_SKY),
-                    text("• Permanent storage — Ollama models, AI Studio chats, apps, Wi-Fi & files survive every reboot.").size(11).color(TEXT_SECONDARY),
-                    text("• A startup menu (GRUB) to pick VetraOS or Windows 11.").size(11).color(TEXT_SECONDARY),
-                    text("• Btrfs with compression, and a snapshot of the clean installation.").size(11).color(TEXT_SECONDARY),
-                    text("• Faster startup than the live system.").size(11).color(TEXT_SECONDARY),
-                    text("• Windows partitions and \\EFI\\Microsoft\\ are never written to.").size(11).color(ACCENT_EMERALD),
-                ]
-                .spacing(7),
-            )
-            .width(Length::Fill)
-            .padding(14)
-            .style(bento_card_style),
-            Space::with_height(Length::Fill),
-            row![
-                text(&self.status).size(11).color(TEXT_MUTED),
-                horizontal_space(),
-                button(text("Next: Language ->").size(12))
-                    .padding([9, 18])
-                    .style(|t, s| pill_button_style(t, s, true))
-                    .on_press(Message::GoStep(Step::Region)),
-            ]
-            .align_y(Alignment::Center),
-        ]
-        .spacing(12)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn view_region(&self) -> Element<'_, Message> {
-        let choice = |label: String, active: bool, msg: Message| {
-            button(text(label).size(11))
-                .padding([6, 11])
-                .style(move |t, s| pill_button_style(t, s, active))
-                .on_press(msg)
-        };
-        let matches = |wanted: &str, name: &str| {
-            let wanted = wanted.trim().to_lowercase().replace(' ', "_");
-            !wanted.is_empty() && name.to_lowercase().replace(' ', "_").contains(&wanted)
-        };
-        let languages = LANGUAGES.iter().enumerate().fold(row![].spacing(6), |r, (i, l)| {
-            r.push(choice(l.1.into(), i == self.language, Message::SetLanguage(i)))
-        });
-
-        let name_of = |code: &str| {
-            self.known_layouts.iter().find(|(c, _)| c == code).map_or(code.to_string(), |(_, n)| n.clone())
-        };
-        let mut chosen = row![].spacing(6);
-        for code in &self.layouts {
-            let label = if self.layouts.len() > 1 { format!("{}  (remove)", name_of(code)) } else { name_of(code) };
-            chosen = chosen.push(choice(label, true, Message::ToggleLayout(code.clone())));
-        }
-        let mut layout_hits = row![].spacing(6);
-        for (code, name) in self
-            .known_layouts
-            .iter()
-            .filter(|(c, n)| !self.layouts.contains(c) && (matches(&self.layout_search, n) || *c == self.layout_search))
-            .take(6)
-        {
-            layout_hits = layout_hits.push(choice(name.clone(), false, Message::ToggleLayout(code.clone())));
-        }
-        let mut zone_hits = row![].spacing(6);
-        for z in self.zones.iter().filter(|z| matches(&self.zone_search, z)).take(6) {
-            zone_hits = zone_hits.push(choice(z.clone(), *z == self.timezone, Message::SetTimezone(z.clone())));
-        }
-        let search = |hint: &'static str, value: &str, msg: fn(String) -> Message| {
-            text_input(hint, value).on_input(msg).style(glass_input_style).padding([8, 10]).size(12)
-        };
-
-        column![
-            text("Language & Region").size(18).color(TEXT_PRIMARY),
-            text("Dates, numbers and many programs follow the language. The VetraOS desktop itself is in English for now.")
-                .size(11)
-                .color(TEXT_SECONDARY),
-            scrollable(
-                column![
-                    container(column![text("Language").size(12).color(ACCENT_SKY), languages.wrap()].spacing(8))
-                        .width(Length::Fill)
-                        .padding(14)
-                        .style(bento_card_style),
-                    container(
-                        column![
-                            text("Keyboard").size(12).color(ACCENT_SKY),
-                            chosen.wrap(),
-                            search("Add a layout, for example French", &self.layout_search, Message::LayoutSearch),
-                            layout_hits.wrap(),
-                            text("Alt+Shift switches between them. The first one is used for the password at sign-in.")
-                                .size(11)
-                                .color(TEXT_MUTED),
-                        ]
-                        .spacing(8),
-                    )
-                    .width(Length::Fill)
-                    .padding(14)
-                    .style(bento_card_style),
-                    container(
-                        column![
-                            text(format!("Time zone: {}", self.timezone)).size(12).color(ACCENT_SKY),
-                            search("Search for a city, for example Riyadh", &self.zone_search, Message::ZoneSearch),
-                            zone_hits.wrap(),
-                        ]
-                        .spacing(8),
-                    )
-                    .width(Length::Fill)
-                    .padding(14)
-                    .style(bento_card_style),
-                ]
-                .spacing(10),
-            )
-            .style(slim_scroll_style)
-            .height(Length::Fill),
-            row![
-                button(text("<- Back").size(11))
-                    .padding([8, 14])
-                    .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::GoStep(Step::Welcome)),
-                horizontal_space(),
-                button(text("Choose Partition ->").size(12))
-                    .padding([9, 18])
-                    .style(|t, s| pill_button_style(t, s, true))
-                    .on_press(Message::GoStep(Step::Disk)),
-            ],
-        ]
-        .spacing(12)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn view_disk(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(6);
-        for p in &self.partitions {
-            let is_sel_root = p.path == self.selected_root;
-            let is_sel_efi = p.path == self.selected_efi;
-
-            let tag_text = if p.is_windows {
-                "PROTECTED WINDOWS"
-            } else if p.is_efi {
-                "UEFI EFI"
-            } else if p.is_live_medium {
-                "LIVE MEDIUM (IN USE)"
-            } else if p.is_protected_fs {
-                "PROTECTED DATA"
-            } else if p.size_gb < MIN_ROOT_GB {
-                "TOO SMALL"
-            } else if p.is_empty() {
-                "READY FOR VETRAOS"
-            } else if p.is_vetraos() {
-                "INSTALLED VETRAOS · ITS FILES WOULD BE ERASED"
-            } else {
-                "HAS DATA · WOULD BE ERASED"
-            };
-            let tag_col = if p.is_efi {
-                ACCENT_SKY
-            } else if p.size_gb < MIN_ROOT_GB && !p.is_windows && !p.is_live_medium {
-                TEXT_MUTED
-            } else if p.can_be_root() && p.is_empty() {
-                ACCENT_EMERALD
-            } else {
-                ACCENT_AMBER
-            };
-
-            let mut right_btns = row![].spacing(6);
-            if p.is_efi {
-                right_btns = right_btns.push(
-                    button(text(if is_sel_efi { "EFI Selected" } else { "Use as EFI" }).size(10))
-                        .padding([5, 10])
-                        .style(move |t, s| pill_button_style(t, s, is_sel_efi))
-                        .on_press(Message::SelectEfi(p.path.clone())),
-                );
-            } else if p.can_be_root() {
-                right_btns = right_btns.push(
-                    button(
-                        text(if is_sel_root {
-                            "Target Selected"
-                        } else {
-                            "Install Here"
-                        })
-                        .size(10),
-                    )
-                    .padding([5, 10])
-                    .style(move |t, s| pill_button_style(t, s, is_sel_root))
-                    .on_press(Message::SelectRoot(p.path.clone())),
-                );
-            }
-
-            list = list.push(
-                container(
-                    row![
-                        column![
-                            row![
-                                text(&p.path).size(12).color(TEXT_PRIMARY),
-                                text(format!("{:.1} GB", p.size_gb))
-                                    .size(11)
-                                    .color(ACCENT_SKY),
-                                text(tag_text).size(9).color(tag_col),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                            text(format!(
-                                "{}FS: {} · Label: {} · {}",
-                                if p.is_removable { "Removable drive · " } else { "" },
-                                p.fstype,
-                                if p.label.is_empty() { "-" } else { &p.label },
-                                p.parttype
-                            ))
-                            .size(10)
-                            .color(TEXT_MUTED),
-                        ]
-                        .spacing(3)
-                        .width(Length::Fill),
-                        right_btns,
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([9, 12])
-                .style(bento_card_style),
-            );
-        }
-
-        column![
-            row![
-                column![
-                    text("Select Target NVMe Partition").size(18).color(TEXT_PRIMARY),
-                    text("Need to shrink C: or create a 40 GB partition? Click Open GParted, then Refresh Disks.")
-                        .size(11)
-                        .color(TEXT_SECONDARY),
-                ]
-                .spacing(2),
-                horizontal_space(),
-                button(text("Auto-Shrink C: (+38 GB)").size(11))
-                    .padding([6, 11])
-                    .style(|t, s| pill_button_style(t, s, true))
-                    .on_press(Message::AutoPrepDisk),
-                button(text("Open GParted").size(11))
-                    .padding([6, 11])
-                    .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::OpenGParted),
-                button(text("Refresh").size(11))
-                    .padding([6, 11])
-                    .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::RefreshDisks),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            scrollable(list)
-                .style(slim_scroll_style)
-                .height(Length::Fill),
-            row![
-                text(format!(
-                    "Root: {}   ·   EFI: {}",
-                    if self.selected_root.is_empty() {
-                        "(none)"
-                    } else {
-                        &self.selected_root
-                    },
-                    if self.selected_efi.is_empty() {
-                        "(none)"
-                    } else {
-                        &self.selected_efi
-                    }
-                ))
-                .size(11)
-                .color(ACCENT_SKY),
-                horizontal_space(),
-                button(text("Next: Account ->").size(12))
-                    .padding([9, 18])
-                    .style(|t, s| pill_button_style(t, s, !self.selected_root.is_empty()))
-                    .on_press(Message::GoStep(Step::Account)),
-            ]
-            .align_y(Alignment::Center),
-        ]
-        .spacing(12)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn view_account(&self) -> Element<'_, Message> {
-        let is_btrfs = self.fs_type == "btrfs";
-        column![
-            text("Account & System Settings").size(18).color(TEXT_PRIMARY),
-            container(
-                column![
-                    text("Username (lowercase, no spaces)").size(11).color(TEXT_SECONDARY),
-                    text_input("for example sara", &self.username)
-                        .on_input(Message::UsernameChanged)
-                        .style(glass_input_style)
-                        .padding([8, 10])
-                        .size(12),
-                    text("Login & Lock Screen Password").size(11).color(TEXT_SECONDARY),
-                    text_input("password", &self.password)
-                        .on_input(Message::PasswordChanged)
-                        .secure(!self.show_password)
-                        .style(glass_input_style)
-                        .padding([8, 10])
-                        .size(12),
-                    text_input("password again", &self.password_again)
-                        .on_input(Message::PasswordAgainChanged)
-                        .secure(!self.show_password)
-                        .style(glass_input_style)
-                        .padding([8, 10])
-                        .size(12),
-                    row![
-                        button(text(if self.show_password { "Hide password" } else { "Show password" }).size(11))
-                            .padding([5, 10])
-                            .style(|t, s| pill_button_style(t, s, false))
-                            .on_press(Message::ToggleShowPassword),
-                        text(if self.layouts[0] == "us" {
-                            ""
-                        } else {
-                            "This window still types with the English (US) keyboard. Look at the password before you go on."
-                        })
-                        .size(11)
-                        .color(ACCENT_AMBER),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    text("Computer Hostname").size(11).color(TEXT_SECONDARY),
-                    text_input("vetraos", &self.hostname)
-                        .on_input(Message::HostnameChanged)
-                        .style(glass_input_style)
-                        .padding([8, 10])
-                        .size(12),
-                ]
-                .spacing(7),
-            )
-            .width(Length::Fill)
-            .padding(14)
-            .style(bento_card_style),
-            container(
-                column![
-                    text("Filesystem & Sign-in").size(12).color(ACCENT_SKY),
-                    row![
-                        button(text("Btrfs + zstd (Recommended · Snapshots)").size(11))
-                            .padding([7, 12])
-                            .style(move |t, s| pill_button_style(t, s, is_btrfs))
-                            .on_press(Message::SetFsType("btrfs".into())),
-                        button(text("ext4 (Classic)").size(11))
-                            .padding([7, 12])
-                            .style(move |t, s| pill_button_style(t, s, !is_btrfs))
-                            .on_press(Message::SetFsType("ext4".into())),
-                    ]
-                    .spacing(8),
-                    button(text(if self.autologin {
-                        "Sign in automatically: ON"
-                    } else {
-                        "Sign in automatically: OFF"
-                    }).size(11))
-                    .padding([7, 12])
-                    .style(move |t, s| pill_button_style(t, s, self.autologin))
-                    .on_press(Message::ToggleAutologin),
-                    text(if self.autologin {
-                        "Anyone who starts this computer reaches your files without a password."
-                    } else {
-                        "The computer asks for your username and password when it starts."
-                    })
-                    .size(11)
-                    .color(if self.autologin { ACCENT_AMBER } else { TEXT_MUTED }),
-                ]
-                .spacing(9),
-            )
-            .width(Length::Fill)
-            .padding(14)
-            .style(bento_card_style),
-            Space::with_height(Length::Fill),
-            row![
-                button(text("<- Back").size(11))
-                    .padding([8, 14])
-                    .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::GoStep(Step::Disk)),
-                horizontal_space(),
-                button(text("Review & Install ->").size(12))
-                    .padding([9, 18])
-                    .style(|t, s| pill_button_style(t, s, true))
-                    .on_press(Message::GoStep(Step::Confirm)),
-            ],
-        ]
-        .spacing(12)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn view_confirm(&self) -> Element<'_, Message> {
-        let ready = !self.installing
-            && !self.selected_root.is_empty()
-            && (!self.is_uefi || !self.selected_efi.is_empty())
-            && is_valid_unix_user(&self.username.trim().to_lowercase())
-            && is_valid_hostname(self.hostname.trim())
-            && !self.password.is_empty()
-            && self.password == self.password_again
-            && self.erase_confirm.trim() == short_dev(&self.selected_root)
-            && (!self.has_bitlocker || self.recovery_key_ready);
-        let missing = if self.selected_root.is_empty() {
-            "Choose a partition in step 3 first."
-        } else if !is_valid_unix_user(&self.username.trim().to_lowercase()) {
-            "Choose a username in step 4 first."
-        } else if self.password.is_empty() || self.password != self.password_again {
-            "Enter the same password twice in step 4."
-        } else if !is_valid_hostname(self.hostname.trim()) {
-            "Choose a computer name in step 4."
-        } else if self.has_bitlocker && !self.recovery_key_ready {
-            "Confirm above that you have the BitLocker recovery key."
-        } else {
-            ""
-        };
-        let target = self.partitions.iter().find(|p| p.path == self.selected_root);
-        let erase_line = target.map(PartEntry::erase_warning).unwrap_or_default();
-        let boot_line = if self.is_uefi {
-            format!(
-                "UEFI EFI Partition (files are added, never formatted):  {}",
-                if self.selected_efi.is_empty() { "NOT SELECTED" } else { &self.selected_efi }
-            )
-        } else {
-            "Boot Mode:  Legacy BIOS (MBR) GRUB2 — no UEFI ESP required".into()
-        };
-        let recovery: Element<'_, Message> = if self.has_bitlocker {
-            let ready = self.recovery_key_ready;
-            container(
-                column![
-                    text("Have your recovery key ready").size(13).color(ACCENT_AMBER),
-                    text("A drive on this computer is encrypted with BitLocker. After the installation Windows may ask for its recovery key. You find it at account.microsoft.com/devices/recoverykey")
-                        .size(11)
-                        .color(TEXT_SECONDARY),
-                    button(text(if ready { "Confirmed: I have the recovery key" } else { "I have the recovery key" }).size(11))
-                        .padding([7, 12])
-                        .style(move |t, s| pill_button_style(t, s, ready))
-                        .on_press(Message::ToggleRecoveryKey),
-                ]
-                .spacing(7),
-            )
-            .width(Length::Fill)
-            .padding(14)
-            .style(bento_card_style)
-            .into()
-        } else {
-            Space::with_height(Length::Shrink).into()
-        };
-        let region_line = format!(
-            "Language:  {}  ·  Keyboard: {}  ·  Automatic sign-in: {}",
-            LANGUAGES[self.language].1,
-            self.layouts.join(", "),
-            if self.autologin { "on" } else { "off" }
-        );
-        column![
-            text("Ready to Install VetraOS to Disk").size(18).color(TEXT_PRIMARY),
-            scrollable(column![
-            recovery,
-            container(
-                column![
-                    text(format!("Target Root Partition (will be formatted {}):  {}", self.fs_type, if self.selected_root.is_empty() { "NOT SELECTED" } else { &self.selected_root })).size(12).color(ACCENT_AMBER),
-                    text(boot_line).size(12).color(ACCENT_SKY),
-                    text(format!("Account:  {}@{}  (Timezone: {})", self.username, self.hostname, self.timezone)).size(12).color(TEXT_PRIMARY),
-                    text(region_line).size(12).color(TEXT_PRIMARY),
-                    text("Dual-Boot Menu:  GRUB2 -> [1] VetraOS (Persistent Disk)  |  [2] Windows 11").size(12).color(ACCENT_EMERALD),
-                    text("Windows 11 NTFS/BitLocker C: and \\EFI\\Microsoft\\ will NOT be touched.").size(11).color(TEXT_SECONDARY),
-                ]
-                .spacing(8),
-            )
-            .width(Length::Fill)
-            .padding(16)
-            .style(bento_card_style),
-            container(
-                column![
-                    text(erase_line).size(12).color(ACCENT_AMBER),
-                    text(format!("Type {} to confirm:", short_dev(&self.selected_root))).size(11).color(TEXT_SECONDARY),
-                    text_input(short_dev(&self.selected_root), &self.erase_confirm)
-                        .on_input(Message::EraseConfirmChanged)
-                        .style(glass_input_style)
-                        .padding([8, 10])
-                        .size(12),
-                    text(missing).size(11).color(ACCENT_AMBER),
-                ]
-                .spacing(6),
-            )
-            .width(Length::Fill)
-            .padding(14)
-            .style(bento_card_style),
-            container(text(&self.status).size(11).color(ACCENT_SKY))
-                .padding([7, 12])
-                .style(badge_chip_style),
-            ].spacing(12))
-            .style(slim_scroll_style)
-            .height(Length::Fill),
-            row![
-                button(text("<- Back").size(11))
-                    .padding([8, 14])
-                    .style(|t, s| pill_button_style(t, s, false))
-                    .on_press(Message::GoStep(Step::Account)),
-                horizontal_space(),
-                button(text(if self.installing { "Installing..." } else { "Install VetraOS to Disk Now" }).size(13))
-                    .padding([11, 22])
-                    .style(move |t, s| pill_button_style(t, s, ready))
-                    .on_press_maybe(ready.then_some(Message::LaunchInstall)),
-            ],
-        ]
-        .spacing(12)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
     }
 }
 

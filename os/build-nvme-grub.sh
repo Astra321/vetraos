@@ -180,7 +180,7 @@ terminal-height: "72%"
   width = 780
   align = "center"
   font = "DejaVu Sans Regular 16"
-  color = "#7dd3fc"
+  color = "#5cc2fa"
   text = "Booting highlighted OS in %d seconds..."
 }
 EOF

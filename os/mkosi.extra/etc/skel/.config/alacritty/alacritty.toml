@@ -1,9 +1,10 @@
+# VetraOS terminal. Colours as in docs/DESIGN.md
 [window]
-opacity = 0.93
+opacity = 0.97
 blur = true
 padding = { x = 16, y = 14 }
 decorations = "Full"
-title = "VetraOS Terminal"
+title = "Terminal"
 
 [font]
 size = 11.0
@@ -13,15 +14,33 @@ family = "JetBrains Mono"
 style = "Regular"
 
 [colors.primary]
-background = "#080c14"
-foreground = "#eef4ff"
+background = "#0a0a0c"
+foreground = "#f4f4f7"
+
+[colors.cursor]
+text = "#0a0a0c"
+cursor = "#5cc2fa"
+
+[colors.selection]
+text = "CellForeground"
+background = "#1f3f52"
 
 [colors.normal]
-black = "#1b2232"
-red = "#ff6b7a"
-green = "#34d399"
-yellow = "#fbbf24"
-blue = "#38bdf8"
-magenta = "#a78bfa"
-cyan = "#22d3ee"
-white = "#e2e8f0"
+black = "#212127"
+red = "#ff7378"
+green = "#3dd994"
+yellow = "#f5bd47"
+blue = "#5cc2fa"
+magenta = "#ad8cfa"
+cyan = "#4fd6d9"
+white = "#b8bac5"
+
+[colors.bright]
+black = "#8f929f"
+red = "#ff9a9e"
+green = "#7be8b8"
+yellow = "#f9d37f"
+blue = "#93d7fc"
+magenta = "#c9b3fc"
+cyan = "#8be6e8"
+white = "#f4f4f7"

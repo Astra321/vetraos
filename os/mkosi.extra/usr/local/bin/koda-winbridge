@@ -23,11 +23,11 @@ if [ "${#CANDIDATES[@]}" -gt 1 ] && ! mountpoint -q "$MOUNT_PT" 2>/dev/null; the
   rmdir "$PROBE" 2>/dev/null || true
 fi
 if [ -z "$WIN_DEV" ] && lsblk -rno FSTYPE | grep -qi '^bitlocker$'; then
-  notify-send -a "Windows Bridge" "Windows C: is locked by BitLocker" "Turn BitLocker off in Windows to open the drive here" 2>/dev/null || echo "Windows C: is locked by BitLocker."
+  notify-send -a "Windows drive" "The Windows drive is encrypted" "It can be opened here only when BitLocker is off in Windows." 2>/dev/null || echo "Windows C: is locked by BitLocker."
   exit 1
 fi
 if [ -z "$WIN_DEV" ]; then
-  notify-send -a "Windows Bridge" "No Windows NTFS drive found" 2>/dev/null || echo "No Windows NTFS drive found."
+  notify-send -a "Windows drive" "No Windows drive found" 2>/dev/null || echo "No Windows NTFS drive found."
   exit 1
 fi
 
@@ -35,13 +35,13 @@ if ! mountpoint -q "$MOUNT_PT" 2>/dev/null; then
   sudo mkdir -p "$MOUNT_PT"
   if sudo mount -t ntfs-3g -o "uid=$(id -u),gid=$(id -g),windows_names" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null \
      || sudo mount -t ntfs3 -o "uid=$(id -u),gid=$(id -g)" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null; then
-    notify-send -a "Windows Bridge" "Mounted Windows C: ($WIN_DEV)" "Accessible at ~/Windows-C" 2>/dev/null || true
+    notify-send -a "Windows drive" "The Windows drive is open" "You find it in your home folder as Windows-C." 2>/dev/null || true
   elif sudo mount -t ntfs-3g -o "ro,uid=$(id -u),gid=$(id -g)" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null \
      || sudo mount -t ntfs3 -o "ro,uid=$(id -u),gid=$(id -g)" "$WIN_DEV" "$MOUNT_PT" 2>/dev/null; then
-    notify-send -a "Windows Bridge" "Mounted Windows C: (Read-Only)" "Windows Fast Startup detected — safe read-only mode" 2>/dev/null || true
+    notify-send -a "Windows drive" "The Windows drive is open, for reading only" "Windows was not shut down completely. Shut it down once with Shift held." 2>/dev/null || true
   else
     command -v vetra-log >/dev/null 2>&1 && vetra-log koda-winbridge WINBRIDGE_MOUNT_FAIL "Failed mounting Windows NTFS $WIN_DEV" ""
-    notify-send -a "Windows Bridge" "Could not mount Windows C: ($WIN_DEV)" 2>/dev/null || true
+    notify-send -a "Windows drive" "The Windows drive did not open" "Start Windows once, shut it down and try again." 2>/dev/null || true
     exit 1
   fi
 fi

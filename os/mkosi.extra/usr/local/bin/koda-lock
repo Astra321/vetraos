@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VetraOS 2.6 (Obsidian) Lock Screen (Win+L, idle lock, lid-close lock)
+# VetraOS lock screen (Win+L, idle lock, lid-close lock)
 set -u
 
 LOCK_MODE="${1:-interactive}"
@@ -34,34 +34,34 @@ COMMON_ARGS=(
   -F
   --indicator-radius 64
   --indicator-thickness 6
-  --font "Noto Sans"
+  --font "Inter"
   --font-size 16
-  --ring-color 38bdf8cc
-  --ring-clear-color 7dd3fcff
-  --ring-caps-lock-color f59e0bff
-  --ring-ver-color 6366f1ee
-  --ring-wrong-color ef4444ee
-  --key-hl-color 7dd3fcff
-  --bs-hl-color f87171ff
-  --caps-lock-key-hl-color fbbf24ff
-  --inside-color 090d16dd
-  --inside-clear-color 0f172aee
-  --inside-caps-lock-color 1f1709dd
-  --inside-ver-color 090d16ee
-  --inside-wrong-color 2a0d12ee
+  --ring-color ffffff2e
+  --ring-clear-color b8bac5ff
+  --ring-caps-lock-color f5bd47ff
+  --ring-ver-color 5cc2faff
+  --ring-wrong-color ff7378ff
+  --key-hl-color 5cc2faff
+  --bs-hl-color ff7378ff
+  --caps-lock-key-hl-color f5bd47ff
+  --inside-color 0a0a0cd9
+  --inside-clear-color 0a0a0cd9
+  --inside-caps-lock-color 1c1710e6
+  --inside-ver-color 0a0a0ce6
+  --inside-wrong-color 221315e6
   --line-color 00000000
   --line-clear-color 00000000
   --line-ver-color 00000000
   --line-wrong-color 00000000
   --separator-color 00000000
-  --text-color eef4ffff
-  --text-clear-color eef4ffff
-  --text-caps-lock-color fbbf24ff
-  --text-ver-color 7dd3fcff
-  --text-wrong-color fca5a5ff
-  --layout-bg-color 090d16cc
-  --layout-border-color 38bdf855
-  --layout-text-color cbd5e1ff
+  --text-color f4f4f7ff
+  --text-clear-color f4f4f7ff
+  --text-caps-lock-color f5bd47ff
+  --text-ver-color 5cc2faff
+  --text-wrong-color ff9a9eff
+  --layout-bg-color 0a0a0cd9
+  --layout-border-color ffffff1f
+  --layout-text-color b8bac5ff
 )
 
 if command -v swaylock >/dev/null 2>&1; then
@@ -69,7 +69,7 @@ if command -v swaylock >/dev/null 2>&1; then
     swaylock "${COMMON_ARGS[@]}" -i "$IMG" -s fill && exit 0
   fi
   # Fallback to solid Obsidian background if PNG decoding fails
-  swaylock "${COMMON_ARGS[@]}" -c 080c14 && exit 0
+  swaylock "${COMMON_ARGS[@]}" -c 0a0a0c && exit 0
 fi
 
 if command -v gtklock >/dev/null 2>&1; then

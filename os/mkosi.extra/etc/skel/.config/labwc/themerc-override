@@ -1,4 +1,4 @@
-# VetraOS — Pure Neutral OLED Obsidian Window Chrome (Linear / macOS Sequoia inspired)
+# VetraOS window frames and the desktop menu. Colours as in docs/DESIGN.md
 border.width: 1
 window.active.border.color: #ffffff1f
 window.inactive.border.color: #ffffff0d
@@ -11,7 +11,7 @@ window.active.title.bg.color: #0a0a0c
 window.inactive.title.bg.color: #08080a
 
 window.active.label.text.color: #f4f4f7
-window.inactive.label.text.color: #52525b
+window.inactive.label.text.color: #8f929f
 window.label.text.justify: Center
 
 window.button.width: 22
@@ -20,8 +20,8 @@ window.button.spacing: 6
 window.button.hover.bg.corner-radius: 7
 window.button.hover.bg.color: #27272e
 
-window.active.button.unpressed.image.color: #a1a1aa
-window.inactive.button.unpressed.image.color: #3f3f46
+window.active.button.unpressed.image.color: #b8bac5
+window.inactive.button.unpressed.image.color: #5d5f69
 window.active.button.close.hover.bg.color: #ef4444
 window.active.button.close.hover.image.color: #ffffff
 
@@ -30,11 +30,19 @@ window.inactive.shadow.size: 18
 window.active.shadow.color: #000000cc
 window.inactive.shadow.color: #00000055
 
-menu.width.min: 184
+menu.width.min: 220
+menu.items.padding.x: 14
+menu.items.padding.y: 7
 menu.border.width: 1
 menu.border.color: #ffffff1a
-menu.items.bg.color: #101013f5
+menu.items.bg.color: #121215
 menu.items.text.color: #f4f4f7
 menu.items.active.bg.color: #27272e
 menu.items.active.text.color: #ffffff
 menu.separator.color: #27272e
+
+# The window list of Alt+Tab
+osd.bg.color: #121215
+osd.border.width: 1
+osd.border.color: #ffffff1f
+osd.label.text.color: #f4f4f7

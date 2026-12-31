@@ -100,12 +100,12 @@ pub struct ListenResult {
 }
 
 pub const VOICE_PRESETS: &[(&str, &str)] = &[
-    ("en-GB-RyanNeural", "Jarvis British (Ryan)"),
-    ("en-US-AndrewMultilingualNeural", "Natural EN/AR (Andrew)"),
-    ("en-US-BrianMultilingualNeural", "Studio Deep (Brian)"),
-    ("en-US-AvaMultilingualNeural", "Warm Neural (Ava)"),
-    ("ar-EG-ShakirNeural", "Egyptian Arabic (Shakir)"),
-    ("ar-EG-SalmaNeural", "Egyptian Arabic (Salma)"),
+    ("en-GB-RyanNeural", "Ryan, British"),
+    ("en-US-AndrewMultilingualNeural", "Andrew, English and Arabic"),
+    ("en-US-BrianMultilingualNeural", "Brian, deep"),
+    ("en-US-AvaMultilingualNeural", "Ava, warm"),
+    ("ar-EG-ShakirNeural", "Shakir, Egyptian Arabic"),
+    ("ar-EG-SalmaNeural", "Salma, Egyptian Arabic"),
 ];
 
 pub fn jarvis_config_path() -> PathBuf {
@@ -125,6 +125,33 @@ impl JarvisConfig {
 
     pub fn set_language(&mut self, language: &str) {
         self.extra.insert("language".into(), language.into());
+    }
+
+    /// What Jarvis calls the person, such as "sir", "ma'am" or a name. Empty: nothing.
+    pub fn address(&self) -> &str {
+        self.extra.get("address").and_then(|v| v.as_str()).unwrap_or("")
+    }
+
+    pub fn set_address(&mut self, address: &str) {
+        self.extra.insert("address".into(), address.trim().into());
+    }
+
+    /// Which model talks: "auto" (a small, quick one), "same" as for work, or the name of a local one.
+    pub fn talk_model(&self) -> &str {
+        self.extra.get("talk_model").and_then(|v| v.as_str()).unwrap_or("auto")
+    }
+
+    pub fn set_talk_model(&mut self, model: &str) {
+        self.extra.insert("talk_model".into(), model.into());
+    }
+
+    /// The city for the weather. Empty until the person says it.
+    pub fn city(&self) -> &str {
+        self.extra.get("city").and_then(|v| v.as_str()).unwrap_or("").trim()
+    }
+
+    pub fn set_city(&mut self, city: &str) {
+        self.extra.insert("city".into(), city.trim().into());
     }
 }
 
@@ -154,12 +181,21 @@ pub fn load_jarvis_config() -> JarvisConfig {
         .unwrap_or_default()
 }
 
+/// Changes one thing in the settings as they are on disk now. The Jarvis window, AI Studio and the terminal
+/// all write this file, and saving a copy from earlier would undo what another of them changed.
+pub fn change_jarvis_config(change: impl FnOnce(&mut JarvisConfig)) -> (JarvisConfig, Result<(), String>) {
+    let mut cfg = load_jarvis_config();
+    change(&mut cfg);
+    let saved = save_jarvis_config(&cfg);
+    (cfg, saved)
+}
+
 pub fn save_jarvis_config(cfg: &JarvisConfig) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     write_secret_file(&jarvis_config_path(), &raw)
 }
 
-fn jarvis_bin() -> String {
+pub(crate) fn jarvis_bin() -> String {
     if PathBuf::from("/usr/local/bin/vetra-jarvis").exists() {
         return "/usr/local/bin/vetra-jarvis".into();
     }
@@ -210,18 +246,24 @@ pub fn check_microphone() -> MicStatus {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
             parse_last_json::<MicStatus>(&stdout).unwrap_or_else(|| MicStatus {
-                detail: "Jarvis engine not initialized yet — run setup-jarvis.sh".into(),
+                detail: "Jarvis is not set up yet. Run setup-jarvis.sh in a terminal.".into(),
                 ..Default::default()
             })
         }
         Err(_) => MicStatus {
-            detail: "Run setup-jarvis.sh to enable PipeWire Mic + EdgeTTS".into(),
+            detail: "Jarvis is not set up yet. Run setup-jarvis.sh in a terminal.".into(),
             ..Default::default()
         },
     }
 }
 
 pub fn fix_microphone() -> MicStatus {
+    let status = fix_microphone_once();
+    crate::voice::microphone_changed();
+    status
+}
+
+fn fix_microphone_once() -> MicStatus {
     let bin = jarvis_bin();
     let out = Command::new("timeout")
         .args(["15s", &bin, "--fix-mic"])
@@ -231,12 +273,12 @@ pub fn fix_microphone() -> MicStatus {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout);
             parse_last_json::<MicStatus>(&stdout).unwrap_or_else(|| MicStatus {
-                detail: "Could not adjust PipeWire mic (check wpctl/pactl).".into(),
+                detail: "The microphone could not be changed.".into(),
                 ..Default::default()
             })
         }
         Err(e) => MicStatus {
-            detail: format!("vetra-jarvis missing ({e}) — run setup-jarvis.sh"),
+            detail: format!("Jarvis did not start ({e}). Run setup-jarvis.sh in a terminal."),
             ..Default::default()
         },
     }
@@ -280,6 +322,9 @@ pub fn listen_quietly() -> ListenResult {
 }
 
 fn listen(args: &[&str]) -> ListenResult {
+    if let Some(heard) = crate::voice::listen(args.contains(&"--no-chime")) {
+        return heard;
+    }
     let bin = jarvis_bin();
     let out = Command::new("timeout")
         // Recording alone may take 30 s; transcription on a slow CPU comes on top
@@ -322,7 +367,13 @@ fn listen(args: &[&str]) -> ListenResult {
     }
 }
 
+/// Says a text and waits until it was heard.
 pub fn speak_blocking(text: &str, voice: &str, rate: &str) -> Result<(), String> {
+    crate::voice::speak(text, voice, rate)
+}
+
+/// The same with a program of its own, for when no voice engine is running
+pub(crate) fn speak_once(text: &str, voice: &str, rate: &str) -> Result<(), String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -367,25 +418,11 @@ pub fn speak_async(text: &str, voice: &str, rate: &str) {
     reap_spawn(cmd);
 }
 
-pub fn stop_speaking_sync() {
-    let bin = jarvis_bin();
-    let _ = Command::new("timeout")
-        .args(["4s", &bin, "--stop-speech"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .or_else(|_| {
-            Command::new(&bin)
-                .arg("--stop-speech")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-        });
+pub fn stop_speaking() {
+    crate::voice::stop_everything();
 }
 
-pub fn stop_speaking() {
+pub(crate) fn stop_speaking_once() {
     let mut cmd = Command::new(jarvis_bin());
     cmd.arg("--stop-speech");
     reap_spawn(cmd);
@@ -449,7 +486,7 @@ pub fn launch_jarvis_terminal(workspace: &str, hands_free: bool) {
     let mut cmd = Command::new("alacritty");
     cmd.args([
         "--title",
-        "Vetra J.A.R.V.I.S. · Neural Voice Assistant",
+        "Jarvis",
         "-e",
         &jarvis_bin(),
         "--workspace",

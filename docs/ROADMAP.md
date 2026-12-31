@@ -13,6 +13,7 @@ Written after the audit of version 2.7.1 (December 2026). The "Today" lines desc
 - No blocking work on the UI threads of `panel.rs` and `bar.rs`: use `spawn_bg`.
 - Never write to the Windows partition or to `EFI/Microsoft`.
 - An action that cannot be undone needs a second press, and a failure is shown, never hidden.
+- Every screen follows [DESIGN.md](DESIGN.md).
 - Tests go in the crate, or in `tests/` for scripts. CI runs both.
 
 ## Overview
@@ -150,7 +151,7 @@ Before this work, no test had ever booted an image, installed one or run an upda
 ### 2.6 Settings that need no terminal (L)
 - **Status: Partly built.** Sound, keyboard, mouse and touchpad, time zone and default programs. Language, users, password and printers are missing (they need 1.1).
 - **Today:** the tabs are Display, Network, Power, Shortcuts, WinBox, System and Update. Missing: keyboard layouts (fixed to English and Arabic in `vibe-session/src/main.rs:76`), sound devices, mouse and touchpad, time zone, language, users and password, default programs, printers.
-- **Build:** one tab at a time in this order: Sound (`wpctl`), Keyboard, Mouse, Date and language, Default programs (`xdg-mime`), Users, Printers (CUPS). Split `panel.rs` (4,400 lines) first: one file per tab in `crates/vibe-shell/src/settings/`.
+- **Build:** one tab at a time in this order: Sound (`wpctl`), Keyboard, Mouse, Date and language, Default programs (`xdg-mime`), Users, Printers (CUPS). The tabs are in `panel_settings.rs`.
 - **Done when:** each setting survives a restart.
 - **Needs:** 1.1 for time zone, users and printers.
 
@@ -226,13 +227,13 @@ Before this work, no test had ever booted an image, installed one or run an upda
 - **Done when:** recorded sample answers per provider produce the same `ToolExecution` list as today.
 
 ### 3.6 One engine for text and voice (L)
-- **Status: Not built.** Both engines remain; tests compare their safety rules.
+- **Status: Partly built.** Requests that need no model have one implementation, `commands.rs`, which the terminal version asks through `vetra-jarvis-hud --do`. The file and command tools still exist twice; tests compare their safety rules.
 - **Today:** the tool rules exist twice, in `agent.rs` and in `jarvis_engine.py`. `tests/jarvis_engine.py` checks that the dangerous-command rules agree, but other behaviour can drift apart.
 - **Build:** a program `vibe-agent` that runs one turn from JSON on standard input; the Python engine keeps only microphone, speech recognition and voice.
 - **Done when:** `execute_tool` is gone from the Python file and the Jarvis tests still pass.
 
 ### 3.7 Wake word in the voice window, and voice without internet (M)
-- **Status: Partly built.** Hands-free reacts only after the wake word (recognised from the text). Voices without internet are missing: they need a download and a licence check.
+- **Status: Partly built.** Hands-free reacts only after the wake word (recognised from the text). Voices without internet are missing: they need a download and a licence check. They are also the next step for speed: measured from the end of a sentence to the first word of the answer, about 3.3 s pass, and 0.8 to 2.3 s of that are the wait for the voice service.
 - **Today:** the wake word works only in the terminal version; the window's hands-free mode reacts to everything it hears. The natural voice needs the internet, and the fallback `espeak-ng` sounds robotic.
 - **Build:** a small wake-word model (check licences first), and Piper voices for English and Arabic.
 - **Done when:** ordinary conversation starts nothing, and with the network off Jarvis hears and answers.

@@ -1,59 +1,63 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- VetraOS — Desktop Right-Click Context Menu -->
+<!-- VetraOS — the menu of the empty desktop -->
 <openbox_menu>
   <menu id="root-menu" label="VetraOS">
-    <item label="Open Terminal">
+    <item label="Terminal">
       <action name="Execute" command="alacritty"/>
     </item>
-    <item label="Open Files">
+    <item label="Files">
       <action name="Execute" command="/usr/local/bin/vetra-files-launch"/>
     </item>
-    <item label="Spotlight Search (Win+Space)">
+    <item label="Search (Win + Space)">
       <action name="Execute" command="/usr/local/bin/koda-toggle-panel start"/>
     </item>
-    <item label="Vetra Hub (Skills &amp; Blueprints)">
+    <item label="Hub (Win + K)">
       <action name="Execute" command="/usr/local/bin/koda-toggle-panel hub"/>
     </item>
     <separator/>
-    <item label="Snip &amp; OCR (Win+Shift+S)">
+    <item label="Screenshot (Win + Shift + S)">
       <action name="Execute" command="/usr/local/bin/koda-snip"/>
     </item>
-    <item label="Color Picker (Win+Shift+C)">
+    <item label="Color picker (Win + Shift + C)">
       <action name="Execute" command="/usr/local/bin/koda-colorpick"/>
     </item>
-    <item label="Mount Windows C:\ Bridge">
+    <item label="Open the Windows drive">
       <action name="Execute" command="/usr/local/bin/koda-winbridge open"/>
     </item>
     <separator/>
     <menu id="wallpaper-menu" label="Wallpaper">
-      <item label="Obsidian Flow">
+      <item label="Obsidian">
         <action name="Execute" command="/usr/local/bin/koda-wallpaper obsidian"/>
       </item>
-      <item label="Aurora Prism">
+      <item label="Aurora">
         <action name="Execute" command="/usr/local/bin/koda-wallpaper aurora"/>
       </item>
     </menu>
-    <item label="VetraOS Settings (Win+I)">
+    <item label="Settings (Win + I)">
       <action name="Execute" command="/usr/local/bin/koda-toggle-panel settings"/>
     </item>
-    <item label="Control Center (Win+A)">
+    <item label="Control center (Win + A)">
       <action name="Execute" command="/usr/local/bin/koda-toggle-panel qs"/>
     </item>
-    <item label="System Monitor">
+    <item label="Task manager">
       <action name="Execute" command="alacritty -e btm"/>
     </item>
     <separator/>
-    <item label="Lock Screen (Win+L)">
+    <item label="Lock (Win + L)">
       <action name="Execute" command="/usr/local/bin/koda-lock"/>
     </item>
-    <item label="Reload Compositor">
+    <item label="Reload the desktop settings">
       <action name="Reconfigure"/>
     </item>
-    <item label="Reboot">
-      <action name="Execute" command="systemctl reboot"/>
-    </item>
-    <item label="Power Off">
-      <action name="Execute" command="systemctl poweroff"/>
-    </item>
+    <menu id="restart-menu" label="Restart">
+      <item label="Restart now">
+        <action name="Execute" command="systemctl reboot"/>
+      </item>
+    </menu>
+    <menu id="shut-down-menu" label="Shut down">
+      <item label="Shut down now">
+        <action name="Execute" command="systemctl poweroff"/>
+      </item>
+    </menu>
   </menu>
 </openbox_menu>

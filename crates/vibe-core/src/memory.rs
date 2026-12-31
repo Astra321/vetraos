@@ -29,14 +29,17 @@ pub struct VaultStats {
 }
 
 pub fn vault_dir() -> PathBuf {
+    // Unit tests must never write into the memory of the developer
+    #[cfg(test)]
+    let home = Some(crate::vibe_home());
+    #[cfg(not(test))]
+    let home = dirs::home_dir();
     if let Ok(custom) = std::env::var("VETRA_MEMORY_VAULT") {
         if !custom.trim().is_empty() {
             return PathBuf::from(custom);
         }
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/home/vibe"))
-        .join("VetraMemory")
+    home.unwrap_or_else(|| PathBuf::from("/home/vibe")).join("VetraMemory")
 }
 
 /// Initializes an Obsidian-ready Markdown Memory Vault at `~/VetraMemory/`.
@@ -368,20 +371,16 @@ pub fn log_daily_interaction(source: &str, user_prompt: &str, summary: &str, mod
         let _ = fs::write(&daily_path, header);
     }
 
-    let q: String = user_prompt
-        .replace('\n', " ")
-        .chars()
-        .take(140)
-        .collect();
-    let s: String = summary
-        .replace('\n', " ")
-        .chars()
-        .take(220)
-        .collect();
-    let line = format!("- **{time}** `[{source} · {model_tag}]` **Q:** {q} → {s}\n");
+    // One line each. The diary is read again later, see `lookback`
+    let line = |text: &str, most: usize| -> String {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" → ", " - ");
+        if text.chars().count() > most { format!("{}…", text.chars().take(most).collect::<String>()) } else { text }
+    };
+    let line = format!("- **{time}** `[{source} · {model_tag}]` **Q:** {} → {}\n", line(user_prompt, 300), line(summary, 600));
     use std::io::Write;
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&daily_path) {
-        let _ = f.write_all(line.as_bytes());
+        // It has to be there after a power cut too
+        let _ = f.write_all(line.as_bytes()).and_then(|()| f.sync_all());
     }
 }
 
@@ -480,7 +479,8 @@ fn note_excerpt(content: &str, max_chars: usize) -> String {
 
 /// Formats recalled Obsidian memories into a compact system-prompt block + list of wikilink titles.
 pub fn build_memory_context(query: &str) -> (String, Vec<String>) {
-    let notes = recall_for_prompt(query, 5);
+    // Days are read entry by entry, see `lookback`
+    let notes: Vec<MemoryNote> = recall_for_prompt(query, 8).into_iter().filter(|n| n.category != "Daily").take(5).collect();
     if notes.is_empty() {
         return (String::new(), Vec::new());
     }

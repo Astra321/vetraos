@@ -6,6 +6,7 @@ with full Agentic Tooling (files, shell, dev servers, browser, OS controls, 3-Ag
 """
 
 import argparse
+import array
 import asyncio
 import json
 import math
@@ -231,9 +232,17 @@ def log_daily_memory(user_text: str, reply: str, model_tag: str) -> None:
             f"---\ntitle: \"Daily Log {today}\"\ncategory: Daily\ntags: [daily, jarvis]\nupdated: {today}\n---\n\n# Daily Engineering Log · {today}\n\n",
             encoding="utf-8",
         )
-    q = user_text.replace("\n", " ")[:140]
-    s = reply.replace("\n", " ")[:220]
-    dp.write_text(dp.read_text(encoding="utf-8") + f"- **{now_t}** `[Jarvis · {model_tag}]` **Q:** {q} → {s}\n", encoding="utf-8")
+
+    # One line each, as `log_daily_interaction` writes it: the diary is read again after a restart
+    def line(text: str, most: int) -> str:
+        text = " ".join(text.split()).replace(" → ", " - ")
+        return text if len(text) <= most else text[:most] + "…"
+
+    with dp.open("a", encoding="utf-8") as f:
+        f.write(f"- **{now_t}** `[Jarvis · {model_tag}]` **Q:** {line(user_text, 300)} → {line(reply, 600)}\n")
+        f.flush()
+        os.fsync(f.fileno())
+
 
 VOICES = {
     "ryan": ("en-GB-RyanNeural", "Jarvis British (Ryan · Crisp & Warm)"),
@@ -257,6 +266,8 @@ DEFAULT_JARVIS_CFG = {
     "language": "auto",
     "wake_word": "jarvis",
     "silence_sec": 1.5,
+    # The same for a sentence that sounds finished
+    "quick_silence_sec": 0.9,
     "max_listen_sec": 30,
 }
 
@@ -379,7 +390,7 @@ def play_chime(kind: str = "start") -> None:
             )
             samples.append(int(max(-1.0, min(1.0, val)) * 32767))
 
-    tmp = _RT_DIR / f"vetra-chime-{kind}.wav"
+    tmp = _RT_DIR / f"vetra-chime-{kind}.{os.getpid()}.wav"
     try:
         with wave.open(str(tmp), "wb") as wf:
             wf.setnchannels(1)
@@ -394,6 +405,8 @@ def play_chime(kind: str = "start") -> None:
         subprocess.run(player, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
     except Exception:
         pass
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ─── Speech Sanitizer & Ultra-Smooth Streaming EdgeTTS ───────────────────────
@@ -554,6 +567,67 @@ def _fallback_offline_tts(text: str) -> bool:
     return code == 0
 
 
+async def _edge_pcm(text: str, voice: str, rate: str, pitch: str, conn):
+    """The spoken text as raw sound, 24 kHz 16 bit mono, piece by piece while it is being made."""
+    import av
+    import edge_tts
+
+    codec = av.CodecContext.create("mp3", "r")
+    resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=24000)
+
+    def sound(packets):
+        for pkt in packets:
+            for frame in codec.decode(pkt):
+                for rf in resampler.resample(frame):
+                    pcm = rf.to_ndarray().tobytes()
+                    if pcm:
+                        yield pcm
+
+    stream_it = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch, connector=conn).stream().__aiter__()
+    started = False
+    while True:
+        try:
+            msg = await asyncio.wait_for(stream_it.__anext__(), timeout=10.0 if started else 3.5)
+        except StopAsyncIteration:
+            break
+        if msg["type"] == "audio":
+            for pcm in sound(codec.parse(msg["data"])):
+                started = True
+                yield pcm
+    for pcm in sound([*codec.parse(b""), None]):
+        yield pcm
+
+
+async def _without_silence(pieces):
+    """The voice service puts 0.2 s of silence in front of every sentence and almost a second behind it.
+    Without that, the first word comes sooner and sentences follow each other as in real speech."""
+    block = 480  # bytes: 10 ms at 24 kHz
+    before, after = 3 * block, 15 * block
+    rest = b""
+    held = b""  # silence that is only played when more follows
+    speaking = False
+    async for piece in pieces:
+        rest += piece
+        whole = len(rest) - len(rest) % block
+        out = b""
+        for i in range(0, whole, block):
+            part = rest[i : i + block]
+            if max(map(abs, array.array("h", part))) > 330:
+                out += (held if speaking else held[-before:]) + part
+                held, speaking = b"", True
+            else:
+                held += part
+        rest = rest[whole:]
+        if out:
+            yield out
+    if held and speaking:
+        yield held[:after]
+
+
+def _player_cmd() -> list[str]:
+    return ["pw-play", "--raw", "--rate", "24000", "--channels", "1", "--format", "s16", "-"]
+
+
 async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -> bool:
     """Streams EdgeTTS MP3 frames over IPv4 -> PyAV MP3 decode -> PipeWire pw-play for minimal time-to-first-audio.
 
@@ -562,26 +636,14 @@ async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -
         return False
     try:
         import aiohttp
-        import av
-        import edge_tts
-        import socket
-
-        codec = av.CodecContext.create("mp3", "r")
-        resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=24000)
+        import av  # noqa: F401
+        import edge_tts  # noqa: F401
     except Exception:
         return False
 
     owner = _claim_speech(os.getpid())
     proc = await asyncio.create_subprocess_exec(
-        "pw-play",
-        "--raw",
-        "--rate",
-        "24000",
-        "--channels",
-        "1",
-        "--format",
-        "s16",
-        "-",
+        *_player_cmd(),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
@@ -599,37 +661,10 @@ async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -
     async def _feed() -> None:
         nonlocal got_audio
         assert proc.stdin is not None
-        comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch, connector=conn)
-        stream_it = comm.stream().__aiter__()
-        while True:
-            wait_sec = 3.5 if not got_audio else 10.0
-            try:
-                msg = await asyncio.wait_for(stream_it.__anext__(), timeout=wait_sec)
-            except StopAsyncIteration:
-                break
-            if msg["type"] == "audio":
-                for pkt in codec.parse(msg["data"]):
-                    for frame in codec.decode(pkt):
-                        for rf in resampler.resample(frame):
-                            pcm = rf.to_ndarray().tobytes()
-                            if pcm:
-                                got_audio = True
-                                proc.stdin.write(pcm)
-                                await proc.stdin.drain()
-        for pkt in codec.parse(b""):
-            for frame in codec.decode(pkt):
-                for rf in resampler.resample(frame):
-                    pcm = rf.to_ndarray().tobytes()
-                    if pcm:
-                        got_audio = True
-                        proc.stdin.write(pcm)
-        for frame in codec.decode(None):
-            for rf in resampler.resample(frame):
-                pcm = rf.to_ndarray().tobytes()
-                if pcm:
-                    got_audio = True
-                    proc.stdin.write(pcm)
-        await proc.stdin.drain()
+        async for pcm in _without_silence(_edge_pcm(text, voice, rate, pitch, conn)):
+            got_audio = True
+            proc.stdin.write(pcm)
+            await proc.stdin.drain()
 
     try:
         await asyncio.wait_for(_feed(), timeout=45.0)
@@ -672,6 +707,19 @@ async def _stream_edge_to_pwplay(text: str, voice: str, rate: str, pitch: str) -
     return True
 
 
+def voices_for(clean: str, voice: str) -> tuple[str, str]:
+    """The voice for this text and the one that takes over when it fails. A voice of the other
+    language would read letters or stay silent."""
+    voice = VOICES[voice.lower()][0] if voice.lower() in VOICES else voice
+    arabic_chars = len(re.findall(r"[\u0600-\u06FF]", clean))
+    is_arabic = arabic_chars >= 3 and arabic_chars >= len(clean) * 0.25
+    if is_arabic and not voice.startswith("ar-") and "Multilingual" not in voice:
+        voice = "ar-EG-SalmaNeural"
+    elif not is_arabic and voice.startswith("ar-"):
+        voice = "en-GB-RyanNeural"
+    return voice, "ar-EG-SalmaNeural" if is_arabic else "en-GB-RyanNeural"
+
+
 async def speak_streaming(
     raw_text: str, voice: str | None = None, rate: str | None = None, pitch: str | None = None
 ) -> bool:
@@ -681,26 +729,14 @@ async def speak_streaming(
     rate = rate or cfg.get("rate", "+6%")
     pitch = pitch or cfg.get("pitch", "+0Hz")
 
-    # Resolve short voice aliases like "ryan" or "andrew"
-    if voice.lower() in VOICES:
-        voice = VOICES[voice.lower()][0]
-
     clean = sanitize_for_speech(raw_text)
     if not clean:
         return True
-
-    # Auto-switch voice language when needed (and avoid stalled Arabic voice on pure-English replies)
-    arabic_chars = len(re.findall(r"[\u0600-\u06FF]", clean))
-    is_arabic = arabic_chars >= 3 and arabic_chars >= len(clean) * 0.25
-    if is_arabic and not voice.startswith("ar-") and "Multilingual" not in voice:
-        voice = "ar-EG-SalmaNeural"
-    elif not is_arabic and voice.startswith("ar-"):
-        voice = "en-GB-RyanNeural"
+    voice, fallback_voice = voices_for(clean, voice)
 
     stop_speech()
 
     # Fast path: true live IPv4 EdgeTTS stream -> PyAV -> PipeWire pw-play (starts playing on first frame!)
-    fallback_voice = "ar-EG-SalmaNeural" if is_arabic else "en-GB-RyanNeural"
     if shutil.which("pw-play"):
         said = False
         try:
@@ -1420,6 +1456,81 @@ class SpeechGate:
         return "max" if seconds >= self.max_sec else ""
 
 
+# After these a sentence goes on, however long the person thinks about it
+_GOES_ON = set(
+    "a an the to and or but with for of in on at by from into about my your his her its our their this that these those is are was "
+    "be will would can could should please if when because so than then as um uh er like also not no very some any "
+    "و في من على إلى الى عن مع أو او ثم لا هذا هذه".split()
+)
+# Complete although they are only one word
+_WHOLE_WORDS = set("stop yes no cancel thanks hello hi pause play next previous mute unmute louder quieter time help quiet نعم لا شكرا توقف".split())
+
+
+def looks_finished(text: str, wake_word: str = "jarvis") -> bool:
+    """Whether a sentence sounds complete, so that nobody has to wait for the long pause."""
+    words = re.findall(r"[^\W_][\w']*", text.lower())
+    names = {*wake_word.lower().split(), "hey", "ok", "okay", "جارفيس", "جارفس", "يا"}
+    while words and words[0] in names:
+        words.pop(0)
+    while words and words[-1] in names:
+        words.pop()
+    if not words or text.rstrip().endswith(("...", "…", ",", "،", "-", ":")):
+        return False
+    if len(words) == 1:
+        return words[0] in _WHOLE_WORDS
+    if words[0] in ("remind", "wake") and not {"to", "that", "about", "at", "up"} & set(words[2:]):
+        return False  # "remind me in ten minutes", and what for?
+    return words[-1] not in _GOES_ON
+
+
+class EarlyEars:
+    """Understands what was said while the pause after it is still running, so that no time is lost.
+    When the person goes on speaking, the result is thrown away and it starts again at the next pause."""
+
+    START_SEC = 0.3
+
+    def __init__(self, size: str, log_silence: bool, quick_sec: float, wake_word: str = "jarvis", on_pause=None) -> None:
+        self.size, self.log_silence, self.quick_sec, self.wake_word = size, log_silence, quick_sec, wake_word
+        self.on_pause = on_pause
+        self.thread: threading.Thread | None = None
+        self.box: list[tuple[bool, str]] = []
+
+    def feed(self, gate: "SpeechGate", frames: list[bytes]) -> bool:
+        """True when the recording can end now."""
+        pause = gate.quiet * gate.CHUNK_SEC
+        if not gate.started or pause == 0:
+            self.thread, self.box = None, []
+            return False
+        if self.thread is None and pause >= self.START_SEC - 1e-6:
+            box: list[tuple[bool, str]] = []
+            pcm = b"".join(frames)
+            self.box = box
+            self.thread = threading.Thread(target=lambda: box.append(self.understand(pcm)), daemon=True)
+            self.thread.start()
+            if self.on_pause:
+                self.on_pause()
+        done = self.box and self.box[0][0] and looks_finished(self.box[0][1], self.wake_word)
+        return bool(done) and pause >= self.quick_sec - 1e-6
+
+    def understand(self, pcm: bytes) -> tuple[bool, str]:
+        return transcribe_pcm(_normalize_pcm16(pcm), self.size, self.log_silence)
+
+    def result(self, pcm: bytes) -> tuple[bool, str]:
+        """What was said. After the pause nothing new came, so the early result holds."""
+        if self.thread is not None:
+            self.thread.join()
+            if self.box:
+                return self.box[0]
+        return self.understand(pcm)
+
+
+_RECORDER: list[tuple[list[str], str]] = []  # filled only by the running engine, which looks after it
+
+
+def _recorder_cmd() -> tuple[list[str], str]:
+    return _RECORDER[0] if _RECORDER else _resolve_live_recorder_cmd()
+
+
 def record_voice_vad(
     out_wav: str,
     max_sec: float = 30.0,
@@ -1427,13 +1538,19 @@ def record_voice_vad(
     start_timeout: float = 7.0,
     log_silence: bool = True,
     _retried_fix: bool = False,
+    ears: EarlyEars | None = None,
+    cancel: threading.Event | None = None,
+    tone: threading.Thread | None = None,
 ) -> tuple[bool, str, int]:
     """
     Records pure 16kHz mono RAW PCM from a VERIFIED real hardware microphone (never .monitor loopback!),
     auto-runs hardware duplex/ALSA fix & live RMS re-probing if the first attempt captures flatline audio,
     and applies up to 40x peak auto-gain normalization for quiet laptop DMICs.
+
+    With `ears`, the text comes back in place of "ok" and no file is written. `cancel` ends it at once.
+    `tone` is the sound that says "speak now": it is not recorded.
     """
-    cmd, rec_name = _resolve_live_recorder_cmd()
+    cmd, rec_name = _recorder_cmd()
     if not cmd:
         if not _retried_fix:
             fix_microphone()
@@ -1464,6 +1581,8 @@ def record_voice_vad(
     try:
         # The clock is only for a microphone that delivers nothing or too little
         while not ended and time.monotonic() - started_at < max_sec + 3.0:
+            if cancel is not None and cancel.is_set():
+                break
             ready, _, _ = select.select([fd], [], [], 0.15)
             if not ready:
                 if proc.poll() is not None:
@@ -1475,6 +1594,8 @@ def record_voice_vad(
                 continue
             if not data:
                 break
+            if tone is not None and tone.is_alive():
+                continue
             buf.extend(data)
             while len(buf) >= chunk_bytes:
                 chunk = bytes(buf[:chunk_bytes])
@@ -1484,6 +1605,8 @@ def record_voice_vad(
                 if rms > peak_rms:
                     peak_rms = rms
                 ended = gate.feed(rms)
+                if ears is not None and ears.feed(gate, frames):
+                    ended = ended or "silence"
                 publish_live_state("listening", min(1.0, rms / max(1800.0, gate.floor() * 3.0)))
                 if ended:
                     break
@@ -1498,10 +1621,13 @@ def record_voice_vad(
 
     raw_pcm = b"".join(frames)
     dur_ms = int((len(raw_pcm) / (16000 * 2)) * 1000)
+    if cancel is not None and cancel.is_set():
+        return False, "cancelled", dur_ms
 
     # Even if RMS stayed low (quiet laptop DMIC!), keep audio whenever peak_rms >= 1.5 (40x auto-gain rescues it!).
     # If completely flatline (< 1.5) on first try, automatically run fix_microphone() (duplex profile + ALSA cards + RMS probe) and retry ONCE!
     if dur_ms < 250 or peak_rms < 1.5:
+        _RECORDER.clear()  # perhaps this microphone is gone
         if not _retried_fix and log_silence:
             fix_res = fix_microphone()
             if fix_res.get("ready"):
@@ -1512,11 +1638,19 @@ def record_voice_vad(
                     start_timeout=start_timeout,
                     log_silence=log_silence,
                     _retried_fix=True,
+                    ears=ears,
+                    cancel=cancel,
                 )
         msg = f"Mic captured near-zero audio (peak_rms={peak_rms:.1f}, src={rec_name}). Check Fn+F9 hardware mic-mute or click Fix Mic."
         if log_silence:
             log_vetra_error("jarvis-mic", "MIC_SILENT", msg, f"room={gate.floor():.1f}, dur_ms={dur_ms}")
         return False, msg, dur_ms
+
+    if ears is not None:
+        if not gate.started:
+            return False, "No voice was heard.", dur_ms
+        ok, text = ears.result(raw_pcm)
+        return ok, text, dur_ms
 
     norm_pcm = _normalize_pcm16(raw_pcm)
     with wave.open(out_wav, "wb") as wf:
@@ -1552,6 +1686,30 @@ BETTER_WHISPER = "small"
 # Below this the model is guessing. Measured with speech in a room with echo and with speech played
 # backwards: what was understood is above, invented text mostly below. The small model is never as sure
 SURE_ENOUGH = {"better": -0.75, "base": -0.9}
+# Whisper always works through 30 s, also for a sentence of two. Cutting off the empty rest makes the better
+# model four times faster (0.65 s in place of 2.7 s) with nearly the same text. It is trusted only down to
+# here; below, the whole 30 s decide. The base model gets stuck on cut sound, so it never gets any.
+QUICK_SURE = -0.6
+QUICK_MIN_FRAMES, QUICK_EXTRA_FRAMES = 800, 400  # of 10 ms each
+
+
+def _allow_cut_sound(model) -> None:
+    whole = getattr(model, "encode", None)
+    if whole is None:
+        return
+
+    def encode(features, *args, **kwargs):
+        keep = getattr(model, "vetra_frames", 0)
+        if keep and features.shape[-1] > keep:
+            features = features[..., :keep]
+        return whole(features, *args, **kwargs)
+
+    try:
+        model.encode = encode
+        model.vetra_frames = 0
+        model.vetra_quick = True
+    except Exception:
+        pass  # another version of the library: then every sentence takes the long way
 
 
 def _whisper_model(size: str):
@@ -1565,6 +1723,7 @@ def _whisper_model(size: str):
             if size in ("auto", BETTER_WHISPER):
                 try:
                     loaded = WhisperModel(BETTER_WHISPER, local_files_only=True, **opts), SURE_ENOUGH["better"]
+                    _allow_cut_sound(loaded[0])
                 except Exception:
                     loaded = WhisperModel("base", **opts), SURE_ENOUGH["base"]
             else:
@@ -1629,21 +1788,43 @@ def _hear(model, audio, language: str | None, name: str = "", **vad) -> tuple[st
     return " ".join(seg.text.strip() for seg in heard), sure
 
 
-def transcribe_wav(wav_path: str, model_size: str = "auto", log_silence: bool = True) -> tuple[bool, str]:
-    """Transcribes speech locally using faster-whisper int8 on CPU (leaves GPU VRAM free for Ollama)."""
+_HEAR_LOCK = threading.Lock()
+
+
+def _hear_quickly(model, audio, language: str | None, name: str) -> str:
+    """The text, or "" when only the long way can tell."""
+    if not getattr(model, "vetra_quick", False) or not hasattr(audio, "__len__") or isinstance(audio, str):
+        return ""
+    model.vetra_frames = max(QUICK_MIN_FRAMES, len(audio) // 160 + QUICK_EXTRA_FRAMES)
+    try:
+        text, sure = _hear(model, audio, language, name)
+        return text if sure >= QUICK_SURE else ""
+    except Exception as e:
+        log_vetra_error("jarvis-stt", "STT_QUICK", f"{type(e).__name__}: {e}")
+        model.vetra_quick = False
+        return ""
+    finally:
+        model.vetra_frames = 0
+
+
+def _understand(audio, model_size: str, log_silence: bool, where: str = "") -> tuple[bool, str]:
+    """Speech to text on this computer. It uses the processor and leaves the graphics card to the AI model."""
     try:
         cfg = load_jarvis_cfg()
         model, limit = _whisper_model(model_size)
-        audio_input = _load_pcm16_wav_f32(wav_path)
-        language = _choose_language(model, audio_input, spoken_languages(cfg))
-        name = "جارفيس" if language == "ar" else str(cfg.get("wake_word") or "jarvis").title()
-        text, sure = _hear(model, audio_input, language, name)
-        if not text:
-            # Once more with a more sensitive speech filter, for soft laptop microphones
-            text, sure = _hear(model, audio_input, language, name, threshold=0.2)
+        with _HEAR_LOCK:
+            language = _choose_language(model, audio, spoken_languages(cfg))
+            name = "جارفيس" if language == "ar" else str(cfg.get("wake_word") or "jarvis").title()
+            quick = _hear_quickly(model, audio, language, name)
+            if quick:
+                return True, quick
+            text, sure = _hear(model, audio, language, name)
+            if not text:
+                # Once more with a more sensitive speech filter, for soft laptop microphones
+                text, sure = _hear(model, audio, language, name, threshold=0.2)
         if not text:
             if log_silence:
-                log_vetra_error("jarvis-stt", "STT_EMPTY", "Whisper returned empty transcript after fallback", wav_path)
+                log_vetra_error("jarvis-stt", "STT_EMPTY", "Whisper returned empty transcript after fallback", where)
             return False, "Could not catch any words — try speaking slightly closer to the mic or click Fix Mic."
         if sure < limit:
             # Whisper always writes something. A wrong command is worse than being asked to repeat it
@@ -1658,6 +1839,33 @@ def transcribe_wav(wav_path: str, model_size: str = "auto", log_silence: bool = 
     except Exception as e:
         log_vetra_error("jarvis-stt", "STT_EXCEPTION", str(e))
         return False, f"STT error: {e}"
+
+
+def transcribe_wav(wav_path: str, model_size: str = "auto", log_silence: bool = True) -> tuple[bool, str]:
+    return _understand(_load_pcm16_wav_f32(wav_path), model_size, log_silence, wav_path)
+
+
+def transcribe_pcm(pcm: bytes, model_size: str = "auto", log_silence: bool = True) -> tuple[bool, str]:
+    """The same for a recording that never was a file."""
+    try:
+        import numpy as np
+    except ImportError:
+        return False, "faster-whisper not installed yet. Run: bash ~/Projects/VetraOS/scripts/setup-jarvis.sh"
+    return _understand(np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0, model_size, log_silence)
+
+
+def listen(cfg: dict, tone: bool, on_pause=None, cancel: threading.Event | None = None, **limits) -> tuple[bool, str, int]:
+    """Records one request and returns `(understood, text or reason, milliseconds)`."""
+    quick = min(float(cfg.get("quick_silence_sec") or 0.9), float(cfg["silence_sec"]))
+    ears = EarlyEars(str(cfg.get("whisper_model") or "auto"), tone, quick, str(cfg.get("wake_word") or "jarvis"), on_pause)
+    sound = None
+    if tone and cfg.get("chimes", True):
+        sound = threading.Thread(target=play_chime, args=("start",), daemon=True)
+        sound.start()
+    # Loading takes seconds: do it while the person is still speaking
+    threading.Thread(target=warm_up_whisper, daemon=True).start()
+    limits = {"max_sec": float(cfg["max_listen_sec"]), "silence_sec": float(cfg["silence_sec"]), **limits}
+    return record_voice_vad("", log_silence=tone, ears=ears, cancel=cancel, tone=sound, **limits)
 
 
 # ─── Multi-Model AI Brain + Full Agentic Tool Execution ──────────────────────
@@ -1749,7 +1957,7 @@ def call_any_model(
             key = harness.get("custom_key", "").strip()
             m = model or harness["custom_model"]
         if not key:
-            raise RuntimeError(f"{p} API key not configured in Vetra AI Studio -> Accounts.")
+            raise RuntimeError(f"{p} API key is missing. Add it in AI Studio, Models and accounts.")
         resp = _http_post_json(
             url,
             {
@@ -1974,6 +2182,23 @@ def _safe_ws_path(workspace: Path, raw_rel: str) -> Path | None:
     return target
 
 
+JARVIS_HUD = "/usr/local/bin/vetra-jarvis-hud"
+
+
+def do_directly(request: str, from_model: bool = False) -> dict | None:
+    """Has the Jarvis window's program carry out what needs no AI model: volume, reminders, weather.
+    So window and terminal understand the same requests. `None`: not one of those."""
+    try:
+        res = subprocess.run(
+            [JARVIS_HUD, "--do-for-model" if from_model else "--do", request],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        answer = json.loads(res.stdout.strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    return answer if isinstance(answer, dict) and answer.get("handled") else None
+
+
 def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
     """Executes real OS, file, server, browser, and cross-model agentic tools."""
     workspace.mkdir(parents=True, exist_ok=True)
@@ -2186,6 +2411,10 @@ def execute_tool(tool: str, args: dict, workspace: Path, harness: dict) -> dict:
                 what, done = f"focus {minutes}m", "Focus mode started"
             else:
                 cmds = []
+                request = str(args.get("command") or f"{action} {value}").strip()
+                direct = do_directly(request, from_model=True)
+                if direct:
+                    return {"tool": tool, "target": request, "ok": bool(direct.get("ok")), "output": str(direct.get("reply", ""))}
             for c in cmds:
                 res = subprocess.run(c, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=15)
                 if res.returncode != 0:
@@ -2277,8 +2506,9 @@ def extract_tool_calls(text: str) -> list[dict]:
     return calls
 
 
-JARVIS_SYSTEM_PROMPT = """You are J.A.R.V.I.S., the built-in voice-first AI architect & OS operator inside VetraOS.
-Your tone is calm, razor-sharp, smooth, and concise (like an intelligent engineering co-pilot — never robotic or wordy).
+JARVIS_SYSTEM_PROMPT = """You are Jarvis, the voice of this computer: calm, courteous and exact, like a British butler who is also a brilliant engineer.
+A little dry wit is welcome, never at the cost of the answer. {address}
+If something is a bad idea, say so once, politely, and then help. Never claim to have done something that you did not do.
 You have REAL agentic tools in workspace: {workspace}.
 Connected AI providers available to you right now: {providers}.
 
@@ -2294,7 +2524,7 @@ Available tools:
 - start_server: {{"command": "python3 -m http.server 8080", "port": 8080}}
 - open_url: {{"url": "http://localhost:8080"}}
 - open_app: {{"app": "vscode|antigravity|chromium|terminal|files|ai studio|claude|zed"}}
-- system_control: {{"action": "brightness|volume|focus", "value": "70"}}
+- system_control: {{"action": "brightness|volume|focus", "value": "70"}} or {{"command": "one of: mute, pause music, next song, turn on night light, turn on do not disturb, lock screen, status report, weather in Cairo, remind me in 10 minutes to call home, list reminders"}}
 - delegate_model: {{"provider": "anthropic|gemini|openai|openrouter|claude-cli|gemini-cli|codex-cli|ollama|auto", "prompt": "..."}}
 - remember: {{"category": "Profile|Preferences|Projects|People|Knowledge", "title": "Short Title", "fact": "Permanent fact to save in Obsidian ~/VetraMemory"}}
 - recall_memory: {{"query": "search keywords"}}
@@ -2307,10 +2537,31 @@ Rules:
 """
 
 
+def address_rule(cfg: dict) -> str:
+    name = str(cfg.get("address") or "").strip()
+    if not name:
+        return "Do not use a title such as sir or madam for the person."
+    return f'Address the person as "{name}", once per answer at most.'
+
+
+def recall_earlier(question: str) -> dict:
+    """What was said and done before this session, from the same diary as the Jarvis window uses."""
+    try:
+        out = subprocess.run([JARVIS_HUD, "--recall", question], capture_output=True, text=True, timeout=5)
+        found = json.loads(out.stdout)
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
 def run_jarvis_turn(
     user_text: str, workspace: Path, history: list[dict], provider_override: str | None = None
 ) -> tuple[str, list[dict], str]:
     """Runs a full multi-step Agentic + Multi-Model Jarvis turn (supports Swarm & all connected models)."""
+    direct = do_directly(user_text)
+    if direct:
+        done = {"tool": "system_control", "target": user_text[:80], "ok": bool(direct.get("ok")), "output": str(direct.get("reply", ""))}
+        return done["output"], [done], "jarvis"
     harness = load_harness()
     local_models = list_ollama_models()
 
@@ -2350,6 +2601,7 @@ def run_jarvis_turn(
     memory_block, recalled_titles = recall_memory_context(user_text, limit=5)
     sys_prompt = JARVIS_SYSTEM_PROMPT.format(
         workspace=workspace,
+        address=address_rule(load_jarvis_cfg()),
         providers=", ".join(available_list) or "ollama(local)",
         memory_block=memory_block,
     )
@@ -2360,6 +2612,11 @@ def run_jarvis_turn(
     )
     note = ""
     prompt = user_text
+    earlier = recall_earlier(user_text)
+    if earlier.get("summary"):
+        sys_prompt += "\n" + earlier["summary"]
+    if earlier.get("about"):
+        prompt = f"Notes from your memory, for this question:\n{earlier['about']}\n{user_text}"
     if swarm_plan:
         prompt = f"Architect Plan:\n{swarm_plan}\n\nNow execute and build:\n{user_text}"
     if recent_ctx:
@@ -2500,19 +2757,11 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
             user_text = ""
             if hands_free:
                 print("\033[90m[Listening for 'Jarvis'... Ctrl+C to pause]\033[0m", flush=True)
-                tmp_wav = str(_RT_DIR / f"vetra-wake-{os.getpid()}.wav")
-                ok, _msg, _dur = record_voice_vad(tmp_wav, max_sec=8.0, silence_sec=1.0, start_timeout=10.0, log_silence=False)
+                ok, heard, _dur = listen(cfg, False, max_sec=8.0, silence_sec=1.0, start_timeout=10.0)
                 if not ok:
-                    Path(tmp_wav).unlink(missing_ok=True)
-                    if "recorder found" in _msg:
-                        print(f"\033[31m{_msg}\033[0m")
+                    if "recorder found" in heard or "not installed" in heard:
+                        print(f"\033[31m{heard}\033[0m")
                         hands_free = False
-                    else:
-                        time.sleep(0.4)
-                    continue
-                ok_t, heard = transcribe_wav(tmp_wav, cfg.get("whisper_model", "auto"), log_silence=False)
-                Path(tmp_wav).unlink(missing_ok=True)
-                if not ok_t:
                     continue
                 wake = cfg.get("wake_word", "jarvis").lower()
                 low = heard.lower()
@@ -2529,37 +2778,19 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                     if cfg.get("chimes", True):
                         play_chime("wake")
                     asyncio.run(speak_streaming("Yes?"))
-                    cmd_wav = str(_RT_DIR / f"vetra-cmd-{os.getpid()}.wav")
-                    ok2, msg2, _ = record_voice_vad(cmd_wav, max_sec=cfg["max_listen_sec"], silence_sec=cfg["silence_sec"])
-                    if ok2:
-                        ok_t2, user_text = transcribe_wav(cmd_wav, cfg.get("whisper_model", "auto"))
-                        if not ok_t2:
-                            print(f"\033[33m{user_text}\033[0m")
-                            user_text = ""
-                    else:
-                        print(f"\033[33m{msg2}\033[0m")
-                    Path(cmd_wav).unlink(missing_ok=True)
+                    ok2, user_text, _ = listen(cfg, True)
+                    if not ok2:
+                        print(f"\033[33m{user_text}\033[0m")
+                        user_text = ""
                 if not user_text:
                     continue
                 print(f"\033[36mYou (Voice):\033[0m {user_text}")
             else:
                 raw = input("\033[36m[Enter=Speak | Type command] > \033[0m").strip()
                 if raw == "":
-                    if cfg.get("chimes", True):
-                        play_chime("start")
                     print("\033[32m● Listening... speak now (auto-stops on pause)\033[0m", flush=True)
-                    wav_path = str(_RT_DIR / f"vetra-ptt-{os.getpid()}.wav")
-                    ok, msg, dur = record_voice_vad(
-                        wav_path, max_sec=cfg["max_listen_sec"], silence_sec=cfg["silence_sec"]
-                    )
+                    ok, heard, dur = listen(cfg, True)
                     if not ok:
-                        print(f"\033[33m{msg}\033[0m")
-                        Path(wav_path).unlink(missing_ok=True)
-                        continue
-                    print(f"\033[90mTranscribing ({dur/1000:.1f}s)...\033[0m", flush=True)
-                    ok_t, heard = transcribe_wav(wav_path, cfg.get("whisper_model", "auto"))
-                    Path(wav_path).unlink(missing_ok=True)
-                    if not ok_t:
                         print(f"\033[33m{heard}\033[0m")
                         continue
                     user_text = heard
@@ -2578,6 +2809,8 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                 elif raw.lower().startswith("/voice"):
                     parts = raw.split()
                     if len(parts) > 1 and parts[1].lower() in VOICES:
+                        # Read again: the window or AI Studio may have changed something since the start
+                        cfg = load_jarvis_cfg()
                         cfg["voice"] = VOICES[parts[1].lower()][0]
                         save_jarvis_cfg(cfg)
                         print(f"\033[32m✓ Voice set to {cfg['voice']}\033[0m")
@@ -2605,8 +2838,11 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                 print(f"  {icon} [{t['tool']}] {t['target']}")
 
             print(f"\n\033[1;32mJ.A.R.V.I.S. ({model_tag}):\033[0m {reply}\n")
-            history.append({"role": "user", "content": user_text})
-            history.append({"role": "assistant", "content": reply})
+            if reply.startswith(("It is forgotten.", "Forgotten.")):
+                history.clear()
+            else:
+                history.append({"role": "user", "content": user_text})
+                history.append({"role": "assistant", "content": reply})
             save_to_studio_session(session_id, workspace, model_tag, user_text, reply, tools_ran)
 
             if cfg.get("chimes", True) and tools_ran:
@@ -2623,6 +2859,324 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                 break
 
 
+# ─── The engine that stays ───────────────────────────────────────────────────
+#
+# The Jarvis window starts it once and keeps it: the speech model stays loaded, the way to the voice service
+# stays open, and nothing has to start before somebody can be heard or answered. Requests and answers are
+# lines of JSON on stdin and stdout. When the window closes, stdin ends and so does the engine.
+
+
+class Piece:
+    """One sentence on its way from text to sound. It is fetched while the one before it is still heard."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.sound: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.task: asyncio.Task | None = None
+
+
+class Talker:
+    """Says sentences one after the other while more of them arrive."""
+
+    MOST_AT_ONCE = 2
+    OFFLINE_SEC = 60.0
+
+    def __init__(self, tell) -> None:
+        self.tell = tell
+        self.loop = asyncio.new_event_loop()
+        self.kept: dict[tuple[str, str, str], bytes] = {}  # short sentences, ready to be played again
+        self.offline_until = 0.0
+        # Every speech has a number, higher than the one before. After a stop, nothing of it or an older
+        # one is said any more, also not the sentences that are still being written.
+        self.newest = self.stopped = 0
+        self.conn = None
+        self.piece: Piece | None = None
+        self.player: asyncio.subprocess.Process | None = None
+        self.owner = ""
+        ready = threading.Event()
+        threading.Thread(target=self._run, args=(ready,), daemon=True).start()
+        ready.wait()
+
+    def _run(self, ready: threading.Event) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.line: asyncio.Queue = asyncio.Queue()
+        self.fetching = asyncio.Semaphore(self.MOST_AT_ONCE)
+        self.loop.create_task(self._play_line())
+        self.loop.call_soon(ready.set)
+        self.loop.run_forever()
+
+    def _call(self, f, *args) -> None:
+        self.loop.call_soon_threadsafe(f, *args)
+
+    # What the engine asks for, from any thread
+
+    def say(self, ident: int, text: str, voice: str, rate: str, pitch: str) -> None:
+        self._call(self._say, ident, text, voice, rate, pitch)
+
+    def end(self, ident: int) -> None:
+        """Answers with "said" once the whole speech was heard."""
+        self._call(self._add, ident, None)
+
+    def stop(self) -> None:
+        self._call(self._stop)
+
+    def open_way(self) -> None:
+        """Connecting takes up to a second, so it happens while the person is still speaking."""
+        self._call(lambda: self.loop.create_task(self._open_way()))
+
+    def prepare(self, texts: list[str], voice: str, rate: str, pitch: str) -> None:
+        for text in texts:
+            self._call(lambda t=text: self.loop.create_task(self._prepare(t, voice, rate, pitch)))
+
+    # Everything below runs in the loop
+
+    def _add(self, ident: int, piece: Piece | None) -> None:
+        self.newest = max(self.newest, ident)
+        self.line.put_nowait((ident, piece))
+
+    def _say(self, ident: int, text: str, voice: str, rate: str, pitch: str) -> None:
+        clean = sanitize_for_speech(text)
+        if not clean or ident <= self.stopped:
+            return
+        piece = Piece(clean)
+        piece.task = self.loop.create_task(self._fetch(piece, voice, rate, pitch))
+        self._add(ident, piece)
+
+    def _stop(self) -> None:
+        self.stopped = self.newest
+        if self.piece is not None:
+            self.piece.task.cancel()  # nobody waits for its sound any longer
+        if self.player is not None and self.player.returncode is None:
+            try:
+                self.player.terminate()
+            except ProcessLookupError:
+                pass
+
+    def _connector(self):
+        import aiohttp
+
+        if self.conn is None or self.conn.closed:
+            self.conn = aiohttp.TCPConnector(family=socket.AF_INET, keepalive_timeout=90)
+        return self.conn
+
+    async def _open_way(self) -> None:
+        try:
+            import aiohttp
+            from edge_tts.communicate import SSL_CTX
+
+            async with aiohttp.ClientSession(connector=self._connector(), connector_owner=False) as web:
+                ask = lambda: web.head("https://speech.platform.bing.com/", ssl=SSL_CTX, timeout=aiohttp.ClientTimeout(total=5))
+                await asyncio.gather(*(self._ask_once(ask) for _ in range(self.MOST_AT_ONCE)))
+        except Exception:
+            pass  # then the first sentence connects by itself
+
+    @staticmethod
+    async def _ask_once(ask) -> None:
+        async with ask() as answer:
+            await answer.read()
+
+    async def _prepare(self, text: str, voice: str, rate: str, pitch: str) -> None:
+        piece = Piece(sanitize_for_speech(text))
+        if piece.text:
+            await self._fetch(piece, voice, rate, pitch)
+
+    async def _fetch(self, piece: Piece, voice: str, rate: str, pitch: str) -> None:
+        voice, second_voice = voices_for(piece.text, voice)
+        key = (piece.text, voice, rate + pitch)
+        try:
+            if key in self.kept:
+                piece.sound.put_nowait(self.kept[key])
+                return
+            if time.monotonic() < self.offline_until:
+                return
+            async with self.fetching:
+                # A connection that was kept open may be dead by now: then once more with a new one
+                for name in dict.fromkeys((voice, second_voice)) if voice != second_voice else (voice, voice):
+                    sound = b""
+                    try:
+                        async for pcm in _without_silence(_edge_pcm(piece.text, name, rate, pitch, self._connector())):
+                            sound += pcm
+                            piece.sound.put_nowait(pcm)
+                        if sound:
+                            if len(piece.text) <= 60 and name == voice:
+                                self.kept[key] = sound
+                                while len(self.kept) > 60:
+                                    self.kept.pop(next(iter(self.kept)))
+                            return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        log_vetra_error("jarvis-tts", "EDGE_STREAM_FAIL", f"{type(e).__name__}: {e}", f"voice={name}")
+                        if isinstance(e, ImportError):
+                            return
+                    if sound:
+                        return  # half a sentence was heard; saying it again would be worse
+                self.offline_until = time.monotonic() + self.OFFLINE_SEC
+        finally:
+            piece.sound.put_nowait(None)
+
+    async def _play_line(self) -> None:
+        begun, failed = 0, ""
+        while True:
+            ident, piece = await self.line.get()
+            if piece is None:
+                stopped = ident <= self.stopped
+                if begun == ident and _speech_owner(self.owner):
+                    SPEAK_PID_FILE.unlink(missing_ok=True)
+                    publish_live_state("idle", 0.0)
+                self.tell(on="said", id=ident, ok=not failed, stopped=stopped, error=failed)
+                failed = ""
+                continue
+            self.piece = piece
+            try:
+                if ident > self.stopped and begun != ident:
+                    begun = ident
+                    # Another program may be speaking, a reminder for example
+                    await asyncio.to_thread(stop_speech)
+                    self.owner = _claim_speech(os.getpid())
+                    publish_live_state("speaking", 0.55)
+                if ident > self.stopped and not _speech_owner(self.owner):
+                    self._stop()  # another program asked for silence
+                if ident <= self.stopped:
+                    piece.task.cancel()
+                elif not await self._play(ident, piece):
+                    failed = "no voice is available"
+            except Exception as e:
+                failed = f"{type(e).__name__}: {e}"
+                log_vetra_error("jarvis-tts", "TALKER", failed)
+            self.piece = None
+
+    async def _play(self, ident: int, piece: Piece) -> bool:
+        me = str(os.getpid())
+        part = await piece.sound.get()
+        if ident <= self.stopped:
+            return True
+        if part is None or not shutil.which("pw-play"):
+            self.tell(on="speaking", id=ident, text=piece.text)
+            ok = await (asyncio.to_thread(_fallback_offline_tts, piece.text) if part is None else speak_streaming(piece.text))
+            self.owner = _claim_speech(os.getpid()) if part else me
+            if not _speech_owner(self.owner):
+                self._stop()
+            return ok
+        player = self.player = await asyncio.create_subprocess_exec(
+            *_player_cmd(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        )
+        if ident <= self.stopped or not _speech_owner(self.owner):  # the stop came while the player was starting
+            self._stop()
+            await player.wait()
+            return True
+        self.owner = _claim_speech(player.pid)
+        self.tell(on="speaking", id=ident, text=piece.text)
+        try:
+            while part is not None and ident > self.stopped:
+                player.stdin.write(part)
+                await player.stdin.drain()
+                part = await piece.sound.get()
+            player.stdin.close()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the player was stopped
+        await player.wait()
+        if ident <= self.stopped:
+            return True
+        if not _speech_owner(self.owner):
+            self._stop()  # another program asked for silence
+            return True
+        self.owner = _claim_speech(os.getpid())
+        return player.returncode == 0
+
+
+class Engine:
+    def __init__(self, out) -> None:
+        self.out = out
+        self.writing = threading.Lock()
+        self.talker = Talker(self.tell)
+        self.cancel = threading.Event()
+        self.listening: threading.Thread | None = None
+        self.looked = 0.0
+
+    def tell(self, **what) -> None:
+        with self.writing:
+            try:
+                self.out.write(json.dumps(what, ensure_ascii=True) + "\n")
+                self.out.flush()
+            except (OSError, ValueError):
+                pass  # the window is gone; stdin ends in a moment
+
+    def look_for_microphone(self) -> None:
+        self.looked = time.monotonic()
+        try:
+            found = _resolve_live_recorder_cmd()
+            _RECORDER[:] = [found] if found[0] else []
+        except Exception:
+            _RECORDER.clear()
+
+    def handle(self, ask: dict) -> None:
+        what = ask.get("do")
+        cfg = load_jarvis_cfg()
+        sound = (ask.get("voice") or cfg["voice"], ask.get("rate") or cfg["rate"], cfg.get("pitch") or "+0Hz")
+        if what == "listen":
+            self.stop_listening()
+            self.talker.stop()
+            self.cancel = threading.Event()
+            self.listening = threading.Thread(target=self.listen, args=(ask.get("id"), not ask.get("quiet"), cfg, self.cancel), daemon=True)
+            self.listening.start()
+        elif what == "say":
+            self.talker.say(int(ask["id"]), str(ask.get("text") or ""), *sound)
+        elif what == "end":
+            self.talker.end(int(ask["id"]))
+        elif what == "stop":
+            self.talker.stop()
+            stop_speech()  # before the next request, or it would stop that one
+        elif what == "deaf":
+            self.cancel.set()
+        elif what == "look":
+            threading.Thread(target=self.look_for_microphone, daemon=True).start()
+        elif what == "prepare":
+            self.talker.prepare([str(t) for t in ask.get("texts") or []], *sound)
+
+    def stop_listening(self) -> None:
+        self.cancel.set()
+        if self.listening is not None:
+            self.listening.join(timeout=5)
+
+    def listen(self, ident, tone: bool, cfg: dict, cancel: threading.Event) -> None:
+        ok, text, ms = False, "", 0
+        try:
+            if SPEAK_PID_FILE.exists():
+                stop_speech()
+            self.talker.open_way()
+            ok, text, ms = listen(cfg, tone, on_pause=self.talker.open_way, cancel=cancel)
+        except Exception as e:
+            text = f"The microphone stopped working: {type(e).__name__}: {e}"
+            log_vetra_error("jarvis-mic", "LISTEN_CRASH", text)
+        self.tell(on="heard", id=ident, ok=ok, text=text if ok else "", error="" if ok else text, duration_ms=ms)
+        # A microphone may have been plugged in or out in the meantime; next time nobody waits for that
+        if not _RECORDER or time.monotonic() - self.looked > 60:
+            threading.Thread(target=self.look_for_microphone, daemon=True).start()
+
+
+def serve() -> None:
+    # Whatever a library prints must not get between the answers
+    out, sys.stdout = sys.stdout, sys.stderr
+    engine = Engine(out)
+    threading.Thread(target=engine.look_for_microphone, daemon=True).start()
+    threading.Thread(target=warm_up_whisper, daemon=True).start()
+    engine.talker.open_way()
+    engine.tell(on="ready")
+    for line in sys.stdin:
+        try:
+            ask = json.loads(line)
+        except ValueError:
+            continue
+        try:
+            engine.handle(ask)
+        except Exception as e:
+            log_vetra_error("jarvis-voice", "SERVE", f"{type(e).__name__}: {e}", str(ask.get("do")))
+    engine.cancel.set()
+    stop_speech()
+    os._exit(0)  # threads of the speech model would keep it alive
+
+
 # ─── CLI Entrypoint ──────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -2631,6 +3185,7 @@ def main() -> None:
     parser.add_argument("--voice", type=str, default=None, help="EdgeTTS neural voice ID or alias")
     parser.add_argument("--rate", type=str, default=None, help="Speech rate e.g. +6%%")
     parser.add_argument("--stop-speech", action="store_true", help="Immediately interrupt speech")
+    parser.add_argument("--serve", action="store_true", help="Stay and take requests on stdin (JSON lines), for the Jarvis window")
     parser.add_argument("--listen", action="store_true", help="Record with VAD & transcribe once (JSON)")
     parser.add_argument("--max-sec", type=float, default=None)
     parser.add_argument("--silence-sec", type=float, default=None)
@@ -2644,6 +3199,10 @@ def main() -> None:
     parser.add_argument("--no-chime", action="store_true", help="With --listen: no sound at the start")
     parser.add_argument("--hands-free", action="store_true", help="Launch Hands-Free wake-word Jarvis")
     args = parser.parse_args()
+
+    if args.serve:
+        serve()
+        return
 
     if args.stop_speech:
         stop_speech()
@@ -2673,33 +3232,13 @@ def main() -> None:
 
     if args.listen:
         cfg = load_jarvis_cfg()
-        if cfg.get("chimes", True) and not args.no_chime:
-            play_chime("start")
-        wav_path = str(_RT_DIR / f"vetra-listen-{os.getpid()}.wav")
-        # Loading takes seconds: do it while the person is still speaking
-        threading.Thread(target=warm_up_whisper, daemon=True).start()
-        ok, msg, dur_ms = record_voice_vad(
-            wav_path,
-            max_sec=args.max_sec or float(cfg["max_listen_sec"]),
-            silence_sec=args.silence_sec or float(cfg["silence_sec"]),
-        )
-        if not ok:
-            Path(wav_path).unlink(missing_ok=True)
-            print(json.dumps({"ok": False, "text": "", "error": msg, "duration_ms": dur_ms}))
-            return
+        # Its own voice must not be in the recording
+        if SPEAK_PID_FILE.exists():
+            stop_speech()
+        limits = {k: v for k, v in (("max_sec", args.max_sec), ("silence_sec", args.silence_sec)) if v}
         # Without the tone it is hands-free mode, where most sounds are not meant for Jarvis
-        ok_t, text = transcribe_wav(wav_path, cfg.get("whisper_model", "auto"), log_silence=not args.no_chime)
-        Path(wav_path).unlink(missing_ok=True)
-        print(
-            json.dumps(
-                {
-                    "ok": ok_t,
-                    "text": text if ok_t else "",
-                    "error": "" if ok_t else text,
-                    "duration_ms": dur_ms,
-                }
-            )
-        )
+        ok, text, ms = listen(cfg, tone=not args.no_chime, **limits)
+        print(json.dumps({"ok": ok, "text": text if ok else "", "error": "" if ok else text, "duration_ms": ms}))
         return
 
     if args.ask:

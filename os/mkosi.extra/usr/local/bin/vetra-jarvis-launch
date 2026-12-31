@@ -4,4 +4,4 @@ set -u
 if [ -x /usr/local/bin/vetra-jarvis-hud ]; then
   exec /usr/local/bin/vetra-jarvis-hud "$@"
 fi
-exec alacritty --title "Vetra J.A.R.V.I.S." -e /usr/local/bin/vetra-jarvis "$@"
+exec alacritty --title "Jarvis" -e /usr/local/bin/vetra-jarvis "$@"

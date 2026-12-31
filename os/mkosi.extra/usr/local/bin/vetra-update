@@ -316,14 +316,14 @@ os.replace(tmp, out_path)
 print(json.dumps(status, indent=2))
 
 if notify and (status["os_update_available"] or status["apt_updates"] > 0 or status["flatpak_updates"] > 0):
-    summary = f"{status['commits_behind']} OS update(s)" if status["os_update_available"] else ""
+    summary = "A new VetraOS" if status["os_update_available"] else ""
     extra = []
     if status["apt_updates"] > 0:
-        extra.append(f"{status['apt_updates']} system pkgs")
+        extra.append(f"{status['apt_updates']} system packages")
     if status["flatpak_updates"] > 0:
-        extra.append(f"{status['flatpak_updates']} Flatpak apps")
-    body = " · ".join([x for x in [summary, *extra] if x]) + "\nOpen Settings (Win+I) -> Software Update to install."
-    subprocess.run(["notify-send", "-a", "VetraOS Updater", "VetraOS Update Available", body], check=False)
+        extra.append(f"{status['flatpak_updates']} programs")
+    body = ", ".join([x for x in [summary, *extra] if x]) + ".\nInstall them in Settings (Win + I), Updates."
+    subprocess.run(["notify-send", "-a", "Updates", "Updates are ready", body], check=False)
 PY
 }
 
@@ -442,7 +442,7 @@ save_system_state() {
   save_state_if_possible
   # A disk that runs full in the middle of a package update leaves a broken system
   if [ "$(df -Pk / | awk 'NR==2 {print $4}')" -lt "${NEED_KB:-2097152}" ]; then
-    echo "ERROR: Less than 2 GB are free, too little for an update. Delete large files or saved states (Settings, Software Update) first."
+    echo "ERROR: Less than 2 GB are free, too little for an update. Delete large files or saved states (Settings, Updates) first."
     return 1
   fi
 }
@@ -559,10 +559,11 @@ print(t["sha"], t["ref"], t["state"]) if "error" not in t else sys.exit(t["error
     install_file 0644 "$extra/etc/skel/$theme" "/etc/skel/$theme" || warn "Theme defaults not updated."
   fi
 
-  # Shortcuts, menu, notifications and login: what was delivered until now is kept first, so that
+  # Shortcuts, menu, notifications, terminal and program colours, login: what was delivered until now is kept first, so that
   # `vibe-session` can tell a file the user changed from one that is only old
   local name delivered="$VIBE_HOME/delivered"
-  for name in .config/labwc/rc.xml .config/labwc/menu.xml .config/mako/config .profile; do
+  for name in .config/labwc/rc.xml .config/labwc/menu.xml .config/mako/config .config/alacritty/alacritty.toml \
+    .config/gtk-3.0/gtk.css .config/gtk-4.0/gtk.css .profile; do
     [ -f "$extra/etc/skel/$name" ] || continue
     if [ ! -f "$delivered/$name" ] && [ -f "/etc/skel/$name" ]; then
       mkdir -p "$(dirname "$delivered/$name")" && cp "/etc/skel/$name" "$delivered/$name"
@@ -592,7 +593,7 @@ run_full_update() {
 
   # Otherwise the last good state would be changed, and the next start would not have the update
   if findmnt -no OPTIONS / 2>/dev/null | grep -q 'subvol=/@snapshots/'; then
-    echo "ERROR: This is the system as it was before an update. Go back to it for good in Settings, Software Update, and restart. Then update."
+    echo "ERROR: This is the system as it was before an update. Go back to it for good in Settings, Updates, and restart. Then update."
     return 1
   fi
 
@@ -675,7 +676,7 @@ run_full_update() {
   FINISHED=1
   write_progress 0 7 100 "$summary" 1 1
 
-  notify-send -a "VetraOS Updater" "VetraOS Updated" "$summary" 2>/dev/null || true
+  notify-send -a "Updates" "VetraOS is up to date" "$summary" 2>/dev/null || true
   nohup /usr/local/bin/vetra-jarvis --speak="VetraOS software update complete." </dev/null >/dev/null 2>&1 9>&- &
 
   echo ""

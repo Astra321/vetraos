@@ -1,9 +1,9 @@
 NAME="VetraOS"
-PRETTY_NAME="VetraOS 2.8.1 (Obsidian)"
+PRETTY_NAME="VetraOS 2.9.0 (Obsidian)"
 ID=vetraos
 ID_LIKE=debian
-VERSION_ID="2.8.1"
-VERSION="2.8.1 (Obsidian)"
+VERSION_ID="2.9.0"
+VERSION="2.9.0 (Obsidian)"
 VERSION_CODENAME=obsidian
 DEBIAN_CODENAME=sid
 HOME_URL="https://astra321.github.io/vetraos/"

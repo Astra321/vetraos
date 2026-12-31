@@ -1,8 +1,9 @@
 [Desktop Entry]
-Name=Vetra J.A.R.V.I.S.
-Comment=Voice-First Neural AI Assistant (EdgeTTS + faster-whisper + Obsidian Memory Vault)
+Name=Jarvis
+Comment=Opens programs, answers questions and remembers what you say
 Exec=/usr/local/bin/vetra-jarvis-launch
 Icon=/usr/share/kodaos/icons/koda.png
+StartupWMClass=vetra-jarvis-hud
 Terminal=false
 Type=Application
 Categories=Development;Utility;

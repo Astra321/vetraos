@@ -2,9 +2,10 @@
 //! keyboard and mouse, time zone and default programs.
 
 use super::theme::*;
-use super::{slim_scrollable, shorten, spawn_bg, KodaPanel, Message, SettingsTab};
+use super::ui::{self, glyphs as g, Pick};
+use super::{shorten, spawn_bg, KodaPanel, Message, SettingsTab};
 use chrono::Datelike;
-use iced::widget::{button, column, container, horizontal_space, row, slider, text, text_input, Space};
+use iced::widget::{column, container, horizontal_space, row, slider, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use std::time::Duration;
 use vibe_core::calendar::{month_weeks, shift_month};
@@ -44,7 +45,6 @@ pub enum DeskMsg {
     ZoneSearch(String),
     SetZone(String),
     ZoneSet(Result<(), String>, String),
-    OpenRole(usize),
     SetRole(usize, Opener),
     RoleSet(Result<(), String>, Vec<RoleChoice>),
 }
@@ -75,7 +75,6 @@ pub struct Desk {
     layout_search: String,
     region: Option<Box<RegionState>>,
     zone_search: String,
-    open_role: Option<usize>,
 }
 
 impl Desk {
@@ -120,22 +119,6 @@ pub fn load_tab(tab: SettingsTab) -> Task<Message> {
         }),
         _ => Task::none(),
     }
-}
-
-fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content).width(Length::Fill).padding(12).style(bento_card_style).into()
-}
-
-fn hint<'a>(s: impl text::IntoFragment<'a>) -> Element<'a, Message> {
-    text(s).size(11).color(TEXT_MUTED).into()
-}
-
-fn pill<'a>(label: impl text::IntoFragment<'a>, active: bool, act: Message) -> Element<'a, Message> {
-    button(text(label).size(11))
-        .padding([5, 10])
-        .style(move |t, s| pill_button_style(t, s, active))
-        .on_press(act)
-        .into()
 }
 
 impl KodaPanel {
@@ -279,9 +262,6 @@ impl KodaPanel {
                     r.zone = now;
                 }
             }
-            DeskMsg::OpenRole(i) => {
-                self.desk.open_role = (self.desk.open_role != Some(i)).then_some(i);
-            }
             DeskMsg::SetRole(i, opener) => {
                 return spawn_bg(move || {
                     let res = set_default_program(i, &opener);
@@ -289,7 +269,6 @@ impl KodaPanel {
                 });
             }
             DeskMsg::RoleSet(res, roles) => {
-                self.desk.open_role = None;
                 self.report(res, "Default program changed.");
                 if let Some(r) = self.desk.region.as_mut() {
                     r.roles = roles;
@@ -314,46 +293,49 @@ impl KodaPanel {
     // ---- Notifications and calendar ---------------------------------------------------------
 
     pub fn view_notices(&self) -> Element<'_, Message> {
-        let dnd = self.sys_controls.dnd;
-        let mut list = column![].spacing(6);
         let mut count = 0;
-        match &self.desk.notices {
-            None => list = list.push(card(hint("Reading notifications..."))),
-            Some(Err(e)) => list = list.push(card(hint(e.as_str()))),
-            Some(Ok(all)) if all.is_empty() => list = list.push(card(hint("No notifications."))),
+        let list: Element<'_, Message> = match &self.desk.notices {
+            None => ui::empty(g::BELL, "Reading notifications...", ""),
+            Some(Err(e)) => ui::notice(g::WARNING, WARNING, e.as_str()),
+            Some(Ok(all)) if all.is_empty() => {
+                ui::empty(g::BELL, "No notifications", "What programs tell you is kept here until you log out.")
+            }
             Some(Ok(all)) => {
                 count = all.len();
+                let mut list = column![].spacing(8);
                 for n in all {
                     let app = if n.app.is_empty() { "Program" } else { n.app.as_str() };
-                    let color = if n.urgent { ACCENT_AMBER } else { ACCENT_SKY };
-                    let mut c = column![
-                        text(app).size(9).color(color),
-                        text(shorten(&n.title, 90)).size(12),
+                    let mut words = column![
+                        row![]
+                            .push_maybe(n.urgent.then(|| ui::icon(g::WARNING, 13.0).color(WARNING)))
+                            .push(ui::hint(app))
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        ui::label(shorten(&n.title, 90)),
                     ]
-                    .spacing(2);
+                    .spacing(3);
                     if !n.body.is_empty() {
-                        c = c.push(text(shorten(&n.body, 240)).size(11).color(TEXT_SECONDARY));
+                        words = words.push(ui::body(shorten(&n.body, 240)));
                     }
-                    list = list.push(
-                        container(c).width(Length::Fill).padding([8, 11]).style(bento_card_style),
-                    );
+                    list = list.push(ui::card(words).padding([10, 13]));
                 }
+                ui::scroll(list).into()
             }
-        }
+        };
         column![
-            self.header_bar("Notifications", format!("{count} in this session · Win+N")),
-            row![
-                pill("Do not disturb", dnd, Message::ToggleDnd),
+            ui::panel_header("Notifications", self.state(String::new()), Message::Dismiss),
+            ui::gutter(row![
+                ui::label("Do not disturb"),
+                ui::switch(self.sys_controls.dnd, Message::ToggleDnd),
                 horizontal_space(),
-                button(text("Clear all").size(11))
-                    .padding([5, 10])
-                    .style(|t, s| pill_button_style(t, s, false))
-                    .on_press_maybe((count > 0).then_some(msg(DeskMsg::ClearNotices))),
-            ],
-            slim_scrollable(list).height(Length::Fill),
-            self.view_calendar(),
+                ui::ghost("Clear all").on_press_maybe((count > 0).then_some(msg(DeskMsg::ClearNotices))),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)),
+            container(list).height(Length::Fill),
+            ui::gutter(self.view_calendar()),
         ]
-        .spacing(9)
+        .spacing(12)
         .into()
     }
 
@@ -363,273 +345,235 @@ impl KodaPanel {
         let title = chrono::NaiveDate::from_ymd_opt(year, month, 1)
             .map(|d| d.format("%B %Y").to_string())
             .unwrap_or_default();
-        let cell = |label: String, color, marked: bool| {
-            let c = container(text(label).size(11).color(color))
-                .center_x(Length::FillPortion(1))
-                .padding([4, 0]);
-            if marked { c.style(badge_chip_style) } else { c }
-        };
-        let mut grid = column![].spacing(1);
         let mut names = row![];
         for d in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
-            names = names.push(cell(d.into(), TEXT_MUTED, false));
+            names = names.push(container(ui::hint(d)).center_x(Length::FillPortion(1)).padding([5, 0]));
         }
-        grid = grid.push(names);
+        let mut grid = column![names];
         for week in month_weeks(year, month) {
             let mut r = row![];
             for day in week {
                 let is_today = self.desk.month_offset == 0 && day == Some(today.day());
-                let color = if is_today { ACCENT_SKY } else { TEXT_PRIMARY };
-                r = r.push(cell(day.map(|d| d.to_string()).unwrap_or_default(), color, is_today));
+                let number = text(day.map(|d| d.to_string()).unwrap_or_default())
+                    .size(BODY)
+                    .font(if is_today { SEMIBOLD } else { INTER })
+                    .color(if is_today { TEXT_ON_LIGHT } else { TEXT_PRIMARY });
+                let mut cell = container(number).center(27);
+                if is_today {
+                    cell = cell.style(today_style);
+                }
+                r = r.push(container(cell).center_x(Length::FillPortion(1)));
             }
             grid = grid.push(r);
         }
-        card(
+        ui::card(
             column![
                 row![
-                    button(text(title).size(12))
-                        .padding([4, 8])
-                        .style(|t, s| ghost_pill_style(t, s, false))
-                        .on_press(msg(DeskMsg::Month(0))),
-                    horizontal_space(),
-                    pill("‹", false, msg(DeskMsg::Month(-1))),
-                    pill("›", false, msg(DeskMsg::Month(1))),
+                    ui::label(title).width(Length::Fill),
+                    ui::icon_button(g::CHEVRON_LEFT, "Month before", Some(msg(DeskMsg::Month(-1)))),
+                    ui::ghost("Today").on_press_maybe((self.desk.month_offset != 0).then(|| msg(DeskMsg::Month(0)))),
+                    ui::icon_button(g::CHEVRON_RIGHT, "Next month", Some(msg(DeskMsg::Month(1)))),
                 ]
-                .spacing(5)
                 .align_y(Alignment::Center),
                 grid,
             ]
-            .spacing(6),
+            .spacing(4),
         )
+        .padding([8, 12])
+        .into()
     }
 
     // ---- Settings pages ---------------------------------------------------------------------
 
     pub fn view_display_question(&self) -> Option<Element<'_, Message>> {
         let p = self.desk.pending.as_ref()?;
-        Some(card(
-            row![
-                column![
-                    text("Keep this display setting?").size(13),
-                    hint(format!(
-                        "{} · {} · the old one returns in {} s",
-                        p.output, p.value, p.seconds_left
-                    )),
+        Some(
+            container(
+                row![
+                    column![
+                        ui::label("Keep this display setting?"),
+                        ui::hint(format!("{}: {}. The old one comes back in {} s.", p.output, p.value, p.seconds_left)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    ui::secondary("Go back").on_press(msg(DeskMsg::AnswerDisplay(false))),
+                    ui::primary("Keep").on_press(msg(DeskMsg::AnswerDisplay(true))),
                 ]
-                .spacing(2)
-                .width(Length::Fill),
-                pill("Go back", false, msg(DeskMsg::AnswerDisplay(false))),
-                pill("Keep", true, msg(DeskMsg::AnswerDisplay(true))),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        ))
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding(14)
+            .style(tinted_card_style(ACCENT))
+            .into(),
+        )
     }
 
     pub fn view_settings_sound(&self) -> Element<'_, Message> {
         let Some(s) = &self.desk.sound else {
-            return card(hint("Reading sound devices..."));
+            return ui::empty(g::VOLUME, "Looking for sound devices...", "");
         };
-        let group = |title: &'static str, list: &[SoundDevice], is_output: bool, none: &'static str| {
-            let mut col = column![text(title).size(13)].spacing(6);
-            if list.is_empty() {
-                col = col.push(hint(none));
-            }
-            for d in list {
-                let active = d.active;
-                col = col.push(
-                    button(text(shorten(&d.label, 70)).size(11))
-                        .width(Length::Fill)
-                        .padding([7, 10])
-                        .style(move |t, s| pill_button_style(t, s, active))
-                        .on_press(msg(DeskMsg::UseSound(d.name.clone(), is_output))),
-                );
-            }
-            card(col)
+        let devices = |title: &'static str, list: &[SoundDevice], is_output: bool, none: &'static str| {
+            let body = if list.is_empty() {
+                ui::card(ui::hint(none)).into()
+            } else {
+                ui::options(
+                    list.iter()
+                        .map(|d| (shorten(&d.label, 80), d.active, msg(DeskMsg::UseSound(d.name.clone(), is_output)))),
+                )
+            };
+            column![ui::section(title), body].spacing(8)
         };
-        let muted = self.sys_controls.muted;
+        let c = &self.sys_controls;
         column![
-            card(
-                column![
+            ui::titled(
+                "Volume",
+                vec![
                     row![
-                        text("Volume").size(13),
-                        horizontal_space(),
-                        text(format!("{}%", self.sys_controls.volume_percent)).size(11).color(ACCENT_SKY),
-                        pill(if muted { "Unmute" } else { "Mute" }, muted, Message::ToggleMute),
+                        ui::icon(g::VOLUME, 18.0).color(TEXT_SECONDARY),
+                        slider(0..=150, c.volume_percent, Message::VolumeSlide).style(slider_style),
+                        ui::body(format!("{}%", c.volume_percent)).width(Length::Fixed(42.0)).align_x(Alignment::End),
                     ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    slider(0..=150, self.sys_controls.volume_percent, Message::VolumeSlide)
-                        .style(glass_slider_style),
-                ]
-                .spacing(8)
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into(),
+                    ui::setting("Mute", "", ui::switch(c.muted, Message::ToggleMute)),
+                    ui::setting(
+                        "Volume of each program",
+                        "",
+                        ui::secondary("Open mixer").on_press(Message::LaunchApp("pavucontrol".into(), vec![])),
+                    ),
+                ],
             ),
-            group("Play sound on", &s.outputs, true, "No speakers or headphones were found."),
-            group("Record sound with", &s.inputs, false, "No microphone was found."),
+            devices("Speakers and headphones", &s.outputs, true, "No speakers or headphones were found."),
+            devices("Microphone", &s.inputs, false, "No microphone was found."),
         ]
-        .spacing(10)
+        .spacing(20)
         .into()
     }
 
     pub fn view_settings_input(&self) -> Element<'_, Message> {
         let Some(i) = &self.desk.input else {
-            return card(hint("Reading keyboard and mouse settings..."));
+            return ui::empty(g::KEYBOARD, "Reading the settings...", "");
         };
         let name_of = |code: &str| {
             i.layouts.iter().find(|(c, _)| c == code).map_or(code.to_string(), |(_, n)| n.clone())
         };
-        let mut chosen = row![].spacing(6);
-        for code in &i.keyboard.layouts {
-            let only_one = i.keyboard.layouts.len() == 1;
-            chosen = chosen.push(
-                button(text(format!("{}{}", name_of(code), if only_one { "" } else { "  ×" })).size(11))
-                    .padding([5, 10])
-                    .style(|t, s| pill_button_style(t, s, true))
-                    .on_press_maybe((!only_one).then(|| msg(DeskMsg::RemoveLayout(code.clone())))),
-            );
-        }
-        let mut found = row![].spacing(6);
+        let only_one = i.keyboard.layouts.len() == 1;
+        let mut rows: Vec<Element<'_, Message>> = i
+            .keyboard
+            .layouts
+            .iter()
+            .map(|code| {
+                let remove = (!only_one).then(|| msg(DeskMsg::RemoveLayout(code.clone())));
+                ui::setting(name_of(code), "", ui::icon_danger(g::TRASH, "Remove", remove))
+            })
+            .collect();
         let q = self.desk.layout_search.trim().to_lowercase();
+        let mut add = column![ui::field("Add a language, for example French", &self.desk.layout_search)
+            .on_input(|q| msg(DeskMsg::LayoutSearch(q)))]
+        .spacing(8);
         if !q.is_empty() {
-            for (code, name) in i
+            let found: Vec<_> = i
                 .layouts
                 .iter()
                 .filter(|(c, n)| (n.to_lowercase().contains(&q) || *c == q) && !i.keyboard.layouts.contains(c))
-                .take(4)
-            {
-                found = found.push(pill(format!("+ {name}"), false, msg(DeskMsg::AddLayout(code.clone()))));
-            }
+                .take(6)
+                .map(|(code, name)| ui::with_icon(g::PLUS, name.as_str()).on_press(msg(DeskMsg::AddLayout(code.clone()))).into())
+                .collect();
+            add = add.push(if found.is_empty() {
+                ui::hint("No language with this name.").into()
+            } else {
+                Element::from(iced::widget::Row::with_children(found).spacing(6).wrap())
+            });
         }
-        let mut switches = row![text("Change with").size(11).color(TEXT_SECONDARY)]
-            .spacing(6)
-            .align_y(Alignment::Center);
-        for (option, label) in LAYOUT_SWITCHES {
-            switches =
-                switches.push(pill(label, i.keyboard.switch == option, msg(DeskMsg::LayoutSwitch(option))));
-        }
+        rows.push(add.into());
+        let switches = LAYOUT_SWITCHES.iter().map(|(id, name)| Pick { id: id.to_string(), name: name.to_string() }).collect();
+        rows.push(ui::setting(
+            "Change the language with",
+            "",
+            ui::select(switches, &i.keyboard.switch, "Nothing", |p| {
+                msg(DeskMsg::LayoutSwitch(LAYOUT_SWITCHES.iter().find(|(id, _)| *id == p.id).map_or("", |(id, _)| id)))
+            }),
+        ));
         column![
-            card(
-                column![
-                    row![text("Keyboard languages").size(13), horizontal_space(), hint("After the next login")],
-                    chosen.wrap(),
-                    text_input("Add a language, for example French", &self.desk.layout_search)
-                        .on_input(|q| msg(DeskMsg::LayoutSearch(q)))
-                        .style(glass_input_style)
-                        .padding([7, 10])
-                        .size(11),
-                    found.wrap(),
-                    switches.wrap(),
-                ]
-                .spacing(9)
-            ),
-            pointer_card("Mouse", Pointer::Mouse, &i.mouse),
-            pointer_card("Touchpad", Pointer::Touchpad, &i.touchpad),
+            column![ui::titled("Keyboard languages", rows), ui::hint("Changes work after the next login.")].spacing(8),
+            pointer_group("Mouse", Pointer::Mouse, &i.mouse),
+            pointer_group("Touchpad", Pointer::Touchpad, &i.touchpad),
         ]
-        .spacing(10)
+        .spacing(20)
         .into()
     }
 
     pub fn view_settings_region(&self) -> Element<'_, Message> {
         let Some(r) = &self.desk.region else {
-            return card(hint("Reading time zone and programs..."));
+            return ui::empty(g::GLOBE, "Reading the settings...", "");
         };
-        let mut zones = row![].spacing(6);
+        let mut place = column![ui::field("Search a city, for example Cairo", &self.desk.zone_search)
+            .on_input(|q| msg(DeskMsg::ZoneSearch(q)))]
+        .spacing(8);
         let q = self.desk.zone_search.trim().to_lowercase().replace(' ', "_");
         if q.len() >= 2 {
-            for z in r.zones.iter().filter(|z| z.to_lowercase().contains(&q)).take(8) {
-                zones = zones.push(pill(z.as_str(), *z == r.zone, msg(DeskMsg::SetZone(z.clone()))));
-            }
-        }
-        let zone = if r.zone.is_empty() { "unknown" } else { r.zone.as_str() };
-        let mut programs = column![text("Open with").size(13)].spacing(6);
-        for (i, (role, choice)) in FILE_ROLES.iter().zip(&r.roles).enumerate() {
-            let now = choice
-                .openers
+            let found: Vec<_> = r
+                .zones
                 .iter()
-                .find(|o| o.id == choice.current)
-                .map_or(if choice.current.is_empty() { "nothing" } else { &choice.current }, |o| &o.name);
-            let open = self.desk.open_role == Some(i);
-            programs = programs.push(
-                button(
-                    row![
-                        text(role.label).size(11).width(Length::Fixed(110.0)),
-                        text(shorten(now, 44)).size(11).color(TEXT_SECONDARY),
-                    ]
-                    .spacing(8),
-                )
-                .width(Length::Fill)
-                .padding([7, 10])
-                .style(move |t, s| sidebar_row_style(t, s, open))
-                .on_press(msg(DeskMsg::OpenRole(i))),
-            );
-            if open {
-                let mut offers = row![].spacing(6);
-                for o in &choice.openers {
-                    offers = offers.push(pill(
-                        shorten(&o.name, 30),
-                        o.id == choice.current,
-                        msg(DeskMsg::SetRole(i, o.clone())),
-                    ));
-                }
-                programs = programs.push(if choice.openers.is_empty() {
-                    hint("No installed program opens these files.")
-                } else {
-                    offers.wrap().into()
-                });
-            }
+                .filter(|z| z.to_lowercase().contains(&q))
+                .take(8)
+                .map(|z| ui::choice(z.replace('_', " "), *z == r.zone).on_press(msg(DeskMsg::SetZone(z.clone()))).into())
+                .collect();
+            place = place.push(if found.is_empty() {
+                ui::hint("No city with this name. Try a bigger one nearby.").into()
+            } else {
+                Element::from(iced::widget::Row::with_children(found).spacing(6).wrap())
+            });
         }
+        let zone = if r.zone.is_empty() { "Unknown".into() } else { r.zone.replace('_', " ") };
+        let programs = FILE_ROLES
+            .iter()
+            .zip(&r.roles)
+            .enumerate()
+            .map(|(i, (role, choice))| {
+                if choice.openers.is_empty() {
+                    return ui::setting(role.label, "", ui::hint("No program is installed for this"));
+                }
+                let picks = choice.openers.iter().map(|o| Pick { id: o.id.clone(), name: shorten(&o.name, 40) }).collect();
+                let openers = choice.openers.clone();
+                let pick = ui::select(picks, &choice.current, "Not chosen", move |p| {
+                    match openers.iter().find(|o| o.id == p.id) {
+                        Some(o) => msg(DeskMsg::SetRole(i, o.clone())),
+                        None => Message::Toast("This program is no longer installed.".into()),
+                    }
+                });
+                ui::setting(role.label, "", pick)
+            })
+            .collect();
         column![
-            card(
-                column![
-                    row![
-                        text("Time zone").size(13),
-                        horizontal_space(),
-                        text(zone).size(11).color(ACCENT_SKY),
-                    ],
-                    text_input("Search a city, for example Cairo", &self.desk.zone_search)
-                        .on_input(|q| msg(DeskMsg::ZoneSearch(q)))
-                        .style(glass_input_style)
-                        .padding([7, 10])
-                        .size(11),
-                    zones.wrap(),
-                ]
-                .spacing(9)
-            ),
-            card(programs),
+            ui::titled("Time zone", vec![ui::setting("Now", "", ui::body(zone)), place.into()]),
+            ui::titled("Open with", programs),
         ]
-        .spacing(10)
+        .spacing(20)
         .into()
     }
 }
 
-fn pointer_card<'a>(title: &'static str, which: Pointer, p: &PointerSettings) -> Element<'a, Message> {
-    let toggle = |label: &'static str, option: &'static str, on: bool| {
-        pill(
-            label,
-            on,
-            msg(DeskMsg::PointerSave(which, option, if on { "no" } else { "yes" }.into())),
-        )
+fn pointer_group<'a>(title: &'static str, which: Pointer, p: &PointerSettings) -> Element<'a, Message> {
+    let toggle = |name: &'static str, about: &'static str, option: &'static str, on: bool| {
+        ui::setting(name, about, ui::switch(on, msg(DeskMsg::PointerSave(which, option, if on { "no" } else { "yes" }.into()))))
     };
-    let mut switches = row![toggle("Natural scrolling", "naturalScroll", p.natural_scroll)].spacing(6);
+    let speed = slider(-1.0_f32..=1.0, p.speed, move |v| msg(DeskMsg::PointerSpeed(which, v)))
+        .step(0.05_f32)
+        .on_release(msg(DeskMsg::PointerSave(which, "accelSpeed", format!("{:.2}", p.speed))))
+        .style(slider_style);
+    let mut rows = vec![
+        ui::setting(
+            "Speed",
+            "",
+            row![ui::hint("Slow"), speed.width(Length::Fixed(200.0)), ui::hint("Fast")].spacing(10).align_y(Alignment::Center),
+        ),
+        toggle("Natural scrolling", "The page follows your fingers, as on a phone.", "naturalScroll", p.natural_scroll),
+    ];
     if which == Pointer::Touchpad {
-        switches = switches.push(toggle("Tap to click", "tap", p.tap));
+        rows.push(toggle("Tap to click", "", "tap", p.tap));
     }
-    switches = switches.push(toggle("Left-handed", "leftHanded", p.left_handed));
-    card(
-        column![
-            text(title).size(13),
-            row![
-                text("Speed").size(11).color(TEXT_SECONDARY),
-                slider(-1.0_f32..=1.0, p.speed, move |v| msg(DeskMsg::PointerSpeed(which, v)))
-                    .step(0.05_f32)
-                    .on_release(msg(DeskMsg::PointerSave(which, "accelSpeed", format!("{:.2}", p.speed))))
-                    .style(glass_slider_style),
-                Space::with_width(4),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            switches,
-        ]
-        .spacing(9),
-    )
+    rows.push(toggle("Left-handed", "Swaps the left and right button.", "leftHanded", p.left_handed));
+    ui::titled(title, rows)
 }

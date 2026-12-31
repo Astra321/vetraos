@@ -27,14 +27,20 @@
   - `ai_monitor.rs` — Live Ollama `/api/ps` + `/api/tags` & API key status monitor.
   - `system_controls.rs` — PipeWire volume, `vetra-brightness` (`amdgpu_bl*`), Wi-Fi (`nmcli` auto-save `psk-flags=0` & `autoconnect=yes`), `wlr-randr` displays, Spotlight `?ai` / `/files`, battery, Focus Mode.
   - `ui_vault.rs` — Loads 24 baked-in offline React Bits / Shadcn / Motion TSX components from `/usr/share/vibeos/ui-vault/components.json`.
+  - `commands.rs` — What Jarvis does by itself without a model: `understand()` (whole sentences only, otherwise the model gets them) and `carry_out()`. Switching off needs a press on the screen; models get only what `allowed_for_models()` lets through. Reminders are `systemd-run --user` timers named `vetra-reminder-<time>-<ms>`, each also a file in `~/.vibeos/reminders/`: `koda-desktop-start` sets them again after a restart (`--restore-reminders`) and Jarvis tells which ones were due while the computer was off. Weather comes from open-meteo.com, only on request.
+  - `talk.rs` — Conversation with Jarvis: a small model talks (setting `talk_model`: `auto`, `same` or the name of a local model) and hands over to the model of the chat with the word WORK. What is sent is only ever added to: a changed start costs a local model about 3.5 s. `is_work()` finds plain work without asking. After changing the wording, run `cargo test -p vibe-core --lib live_ -- --ignored --nocapture` with Ollama running: `live_conversation` counts right hand-overs, `live_memory` what Jarvis knows after a restart.
+  - `lookback.rs` — Memory over sessions and restarts, read from `~/VetraMemory`: `summary()` at the start of a conversation, `about()` for one question, `forget()`.
+  - `voice.rs` — Talks to `jarvis_engine.py --serve`, which the Jarvis window keeps running, in JSON lines. Without it, one program per sentence as before.
   - `devtools.rs` — Offline JSON formatter/minifier, Base64, JWT decoder, UUID v4, Unix timestamp.
   - `apps.rs`, `blueprints.rs`, `clipboard.rs`, `ports.rs`, `skills.rs`, `telemetry.rs`.
 - **`crates/vibe-shell/src/`** — Native Wayland Iced 0.13 GUI suite (`wlr-layer-shell` + desktop apps):
   - `bar.rs` (`koda-bar`) — 50px floating Obsidian Smooth dock with `zwlr_foreign_toplevel_manager_v1` (`toplevels.rs`) focus/unminimize/minimize toggling, cursor-anchored right-click menus, telemetry, battery, Focus timer, Snip trigger.
   - `panel.rs` (`koda-panel`) — Spotlight 2.0 (`start`), Control Center 2.0 (`qs`), VetraOS Settings (`settings`), Vetra Hub (`hub`: `Skills | UI Vault | Blueprints | Store | DevTools | WinBox | Rewind`), Port Radar (`ports`), AI Radar (`ai`), Clipboard Vault (`clip`), Win+X (`winx`), Snip+OCR (`snip`), Hardware OSD (`osd`).
   - `ai_studio.rs` (`vetra-ai-studio`) — Full two-sided persistent chat & Universal AI Harness (`Chat | Agent | Advisor | Swarm`, `Staging` preview/apply tray, `Accounts` connector, `Live Servers`).
-  - `installer_gui.rs` (`vetra-install-gui`) — 4-step graphical Dual-Boot NVMe Setup Wizard.
-  - `theme.rs` — Ethereal Obsidian Double-Bezel design tokens (`22px → 17px` concentric radii, zero emoji tofu glyphs).
+  - `installer_gui.rs` (`vetra-install-gui`) — 5-step graphical installer.
+  - Views are apart from the logic: `panel_shell.rs`, `panel_settings.rs`, `panel_hub.rs`, `panel_desktop.rs` (parts of `koda-panel`), `studio_view.rs`, `files_view.rs`, `hud_view.rs`, `installer_view.rs`.
+  - `jarvis_hud.rs`, `hud_view.rs`, `jarvis_orb.rs` (`vetra-jarvis-hud`) — the Jarvis window and its hologram. Also started without a window: `--remind TEXT` (by systemd when a reminder is due), `--restore-reminders` (at login), `--do TEXT`, `--do-for-model TEXT` and `--recall TEXT` (by `jarvis_engine.py`, answer in JSON).
+  - `theme.rs` (colours, sizes, control styles), `ui.rs` (shared pieces), `glyphs.rs` (icon font, built by `scripts/build-icon-font.py`). Rules: `docs/DESIGN.md`.
 - **`os/mkosi.extra/usr/local/bin/`** — Key OS helper scripts:
   - `koda-desktop-start`, `koda-lock` (frosted Obsidian `swaylock` with `--indicator-idle-visible`), `koda-osd`, `vetra-brightness`, `vetra-audio-init`, `vetra-ollama-chat`, `vetra-update`, `vetra-db`, `vetra-https`, `vetra-env`, `vetra-gparted`, `koda-installer`.
 
@@ -58,6 +64,6 @@ sudo cp ~/Projects/VetraOS/build/vetra-nvme/grubx64.efi /boot/efi/EFI/VetraOS/gr
 
 ## 4. Known Preferences & Rules
 - **Brand:** Always **VetraOS 2.2 (Obsidian)** (never KodaOS in user-facing UI/text; keep internal binary names `koda-bar`/`koda-panel` compatible).
-- **Design System:** Double-bezel Ethereal Obsidian dark glass, concentric radii, crisp vector GPU status dots (avoid unicode emoji/Dingbats in Iced widgets to prevent tofu boxes), zero blocking I/O in `panel.rs`/`bar.rs` UI threads.
+- **Design System:** `docs/DESIGN.md`. Icons from the icon font, no emoji. Zero blocking I/O in `panel.rs`/`bar.rs` UI threads.
 - **Safety:** NEVER modify Windows `C:` NTFS (`/dev/nvme0n1p3`) or `/boot/efi/EFI/Microsoft/`.
 - **Installed AI & Dev Stack:** Antigravity, Claude Desktop, VS Code, Zed, Chromium, Thunar, Alacritty, Wine 12 + `/dev/ntsync`, Node 22/Bun/pnpm, Python 3/`uv`, OpenJDK 21, Ollama + GTX 1650 CUDA (`qwen2.5-coder:1.5b`/`3b` recommended for 4 GB VRAM), Podman, Tailscale, 200+ synced skills + 24 offline React Bits UI Vault components.

@@ -28,6 +28,8 @@ pub struct TurnHandle {
     progress: Arc<Mutex<Progress>>,
     chat_id: String,
     beyond_limit: Arc<AtomicBool>,
+    /// The model has said what matters; the rest of this one call is not needed
+    enough: Arc<AtomicBool>,
 }
 
 impl TurnHandle {
@@ -55,8 +57,24 @@ impl TurnHandle {
     }
 }
 
+pub(crate) type Sink = Box<dyn FnMut(&str)>;
+
 thread_local! {
     static CURRENT: RefCell<Option<TurnHandle>> = const { RefCell::new(None) };
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+}
+
+/// While `f` runs, new text of the model goes to `sink`, which decides what is shown.
+pub(crate) fn with_sink<R>(sink: Sink, f: impl FnOnce() -> R) -> R {
+    struct Remove;
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            SINK.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    SINK.with(|s| *s.borrow_mut() = Some(sink));
+    let _remove = Remove;
+    f()
 }
 
 /// Runs `f` as the turn `handle` belongs to.
@@ -71,8 +89,18 @@ pub fn run_in_turn<R>(handle: &TurnHandle, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The running call should end: somebody pressed Stop, or the rest is not needed.
 pub fn cancelled() -> bool {
-    CURRENT.with(|c| c.borrow().as_ref().is_some_and(TurnHandle::is_stopped))
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|t| t.is_stopped() || t.enough.load(Ordering::Relaxed)))
+}
+
+/// Ends the running call of the model without stopping the turn. Has to be taken back afterwards.
+pub(crate) fn enough(yes: bool) {
+    CURRENT.with(|c| {
+        if let Some(turn) = c.borrow().as_ref() {
+            turn.enough.store(yes, Ordering::Relaxed);
+        }
+    });
 }
 
 pub(crate) fn may_go_beyond_limit() -> bool {
@@ -91,8 +119,19 @@ fn update(f: impl FnOnce(&mut Progress)) {
     });
 }
 
-/// Adds text that the model has just written.
+/// Takes text that the model has just written.
 pub(crate) fn publish(delta: &str) {
+    match SINK.with(|s| s.borrow_mut().take()) {
+        Some(mut sink) => {
+            sink(delta);
+            SINK.with(|s| *s.borrow_mut() = Some(sink));
+        }
+        None => show(delta),
+    }
+}
+
+/// Adds text to what the window shows.
+pub(crate) fn show(delta: &str) {
     update(|p| p.text.push_str(delta));
 }
 

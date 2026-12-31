@@ -74,10 +74,13 @@ fn add_new_shortcuts(mine: &str, delivered: &str, before: &str) -> (String, Vec<
 }
 
 /// Files in the home folder that an update may renew.
-const DELIVERED: [&str; 4] = [
+const DELIVERED: [&str; 7] = [
     ".config/labwc/rc.xml",
     ".config/labwc/menu.xml",
     ".config/mako/config",
+    ".config/alacritty/alacritty.toml",
+    ".config/gtk-3.0/gtk.css",
+    ".config/gtk-4.0/gtk.css",
     ".profile",
 ];
 

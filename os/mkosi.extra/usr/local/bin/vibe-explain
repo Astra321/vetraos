@@ -36,5 +36,5 @@ else
   echo "Captured error:"
   printf '%s\n' "$CLIP"
   echo ""
-  echo "Tip: Run 'vibe-wizard' or pull a local model in Vetra AI Studio."
+  echo "Tip: Run 'vibe-wizard' or pull a local model in AI Studio."
 fi

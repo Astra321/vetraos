@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vibe Recorder (Win+Shift+R) — Toggle 60fps Wayland demo clip recording into ~/Videos/VibeClips/
+# Screen recorder (Win+Shift+R) — Toggle 60fps Wayland demo clip recording into ~/Videos/VibeClips/
 set -euo pipefail
 
 # Private to this session; the shared /tmp is not
@@ -20,10 +20,10 @@ if [ -f "$PID_FILE" ]; then
     rm -f "$PID_FILE"
     LAST="$(ls -1t "$OUT_DIR"/vibe-*.mp4 2>/dev/null | head -n 1 || true)"
     if [ -z "$LAST" ] || [ ! -s "$LAST" ]; then
-      notify-send -a "Vetra Recorder" "Recording Failed" "No video was written" 2>/dev/null || true
+      notify-send -a "Screen recorder" "Nothing was recorded" "No video was written. Try again." 2>/dev/null || true
       exit 1
     fi
-    notify-send -a "Vetra Recorder" "Recording Saved" "Saved demo clip to $OUT_DIR" 2>/dev/null || true
+    notify-send -a "Screen recorder" "Recording saved" "It is in Videos/VibeClips." 2>/dev/null || true
     echo "[vibe-record] Saved demo clip to $OUT_DIR"
     exit 0
   fi
@@ -31,7 +31,7 @@ if [ -f "$PID_FILE" ]; then
 fi
 
 if ! command -v wf-recorder >/dev/null 2>&1; then
-  notify-send -a "Vetra Recorder" "wf-recorder not installed" 2>/dev/null || true
+  notify-send -a "Screen recorder" "Recording is not possible" "The program wf-recorder is missing." 2>/dev/null || true
   command -v vetra-log >/dev/null 2>&1 && vetra-log vibe-record RECORDER_MISSING "wf-recorder binary not found" ""
   exit 1
 fi
@@ -50,10 +50,10 @@ fi
 REC_PID=$!
 sleep 0.5
 if ! kill -0 "$REC_PID" 2>/dev/null; then
-  notify-send -a "Vetra Recorder" "Recording Could Not Start" "wf-recorder stopped right away" 2>/dev/null || true
+  notify-send -a "Screen recorder" "Recording did not start" "Try again, or restart the computer." 2>/dev/null || true
   command -v vetra-log >/dev/null 2>&1 && vetra-log vibe-record RECORDER_START_FAIL "wf-recorder exited at start" ""
   exit 1
 fi
 echo "$REC_PID" > "$PID_FILE"
-notify-send -a "Vetra Recorder" "Recording Started" "Press Win+Shift+R again to save clip" 2>/dev/null || true
+notify-send -a "Screen recorder" "Recording" "Press Win + Shift + R again to stop." 2>/dev/null || true
 echo "[vibe-record] Recording to $OUT_FILE (press Win+Shift+R again to stop)"

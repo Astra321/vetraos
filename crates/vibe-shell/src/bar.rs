@@ -1,10 +1,12 @@
+mod glyphs;
 mod icons;
 mod theme;
 mod toplevels;
+mod ui;
 
 use chrono::Local;
 use iced::widget::{
-    button, column, container, image, mouse_area, row, text, tooltip, Space,
+    button, column, container, image, mouse_area, row, text, tooltip, MouseArea, Space,
 };
 use iced::{event, mouse, Alignment, Color, Element, Event, Length, Subscription, Task, Theme};
 use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
@@ -17,10 +19,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use theme::{
-    dock_icon_style, ghost_pill_style, glass_island_style, transparent_app_style, ACCENT_AMBER,
-    ACCENT_EMERALD, ACCENT_SKY, ACCENT_VIOLET, TEXT_MUTED, TEXT_SECONDARY,
-};
+use theme::*;
+use ui::glyphs as g;
 use toplevels::{window_matches_pinned, ToplevelTracker, WindowInfo};
 use vibe_core::ai_monitor::{sample_ai_radar, AiRadarSnapshot};
 use vibe_core::apps::{default_apps, AppEntry};
@@ -32,6 +32,10 @@ use vibe_core::system_controls::{read_battery_status, read_focus_remaining, Batt
 use vibe_core::telemetry::{SystemSnapshot, TelemetryMonitor};
 
 
+/// The bar itself; above it the window goes on, invisible, so that the names of the icons fit.
+const BAR_HEIGHT: u32 = 50;
+const NAMES_HEIGHT: u32 = 40;
+
 /// VetraOS — Slim native Wayland wlr-layer-shell Smooth taskbar.
 /// - Pure transparent vector Koda prism emblem + real full-color app icons
 /// - Left-Click app icon: Focus / Unminimize / Minimize (or Launch if closed)
@@ -42,7 +46,7 @@ fn main() -> Result<(), iced_layershell::Error> {
     vibe_core::diagnostics::install_panic_hook("koda-bar");
     KodaBar::run(Settings {
         layer_settings: LayerShellSettings {
-            size: Some((0, 50)),
+            size: Some((0, NAMES_HEIGHT + BAR_HEIGHT)),
             exclusive_zone: 58,
             anchor: Anchor::Bottom | Anchor::Left | Anchor::Right,
             margin: (0, 14, 7, 14),
@@ -51,6 +55,8 @@ fn main() -> Result<(), iced_layershell::Error> {
             start_mode: StartMode::Active,
             events_transparent: false,
         },
+        fonts: fonts(),
+        default_font: INTER,
         ..Default::default()
     })
 }
@@ -96,6 +102,16 @@ struct KodaBar {
     clock_str: String,
     date_str: String,
     last_published: String,
+    /// How often the clickable part was still to be set
+    region_left: u8,
+}
+
+/// Clicks above the bar go to the window that is seen there.
+fn only_the_bar_takes_clicks() -> Task<Message> {
+    use iced_layershell::actions::ActionCallback;
+    Task::done(Message::SetInputRegion(ActionCallback::new(|region| {
+        region.add(0, NAMES_HEIGHT as i32, i32::MAX / 2, BAR_HEIGHT as i32);
+    })))
 }
 
 fn start_background_sampler(bg: Arc<Mutex<BgTelemetry>>) {
@@ -317,6 +333,7 @@ impl Application for KodaBar {
                 clock_str: now.format("%H:%M").to_string(),
                 date_str: now.format("%b %d").to_string(),
                 last_published: String::from("\0"),
+                region_left: 5,
             },
             Task::none(),
         )
@@ -380,6 +397,11 @@ impl Application for KodaBar {
                 let now = Local::now();
                 self.clock_str = now.format("%H:%M").to_string();
                 self.date_str = now.format("%b %d").to_string();
+                // A few times: the first message may come before the window is there
+                if self.region_left > 0 {
+                    self.region_left -= 1;
+                    return only_the_bar_takes_clicks();
+                }
             }
             Message::CursorMoved(x) => {
                 self.cursor_x = x;
@@ -414,7 +436,7 @@ impl Application for KodaBar {
                         "alacritty",
                         &[
                             "--title".into(),
-                            "Vetra J.A.R.V.I.S. · Voice Assistant".into(),
+                            "Jarvis".into(),
                             "-e".into(),
                             "/usr/local/bin/vetra-jarvis".into(),
                         ],
@@ -489,366 +511,187 @@ impl Application for KodaBar {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        // 1. Unified Floating Obsidian Glass Dock (Start + Apps + Compact Tools — macOS / Linear cohesion)
-        let start_active = matches!(self.active_panel.as_deref(), Some("start" | "winx"));
-        let start_icon: Element<'_, Message> = if let Some(handle) = self.icons.get("koda") {
-            image(handle)
-                .width(Length::Fixed(25.0))
-                .height(Length::Fixed(25.0))
-                .into()
-        } else {
-            text("V").size(17).color(Color::WHITE).into()
+        let open_panel = self.active_panel.as_deref().unwrap_or("");
+        let start_picture: Element<'_, Message> = match self.icons.get("koda") {
+            Some(handle) => image(handle).width(25).height(25).into(),
+            None => ui::icon(g::GRID, 20.0).into(),
         };
-
-        let left_btn = mouse_area(
-            button(start_icon)
-                .padding([6, 9])
-                .style(move |t, s| dock_icon_style(t, s, start_active, false))
+        let start = mouse_area(
+            button(container(start_picture).center(40))
+                .padding(0)
+                .style(move |t, s| dock_icon_style(t, s, matches!(open_panel, "start" | "winx")))
                 .on_press(Message::TogglePanel("start".into())),
         )
         .on_right_press(Message::TogglePanel("winx".into()));
 
-        let v_sep = || {
-            container(Space::with_width(1))
-                .height(Length::Fixed(22.0))
-                .style(|_| container::Style {
-                    background: Some(iced::Background::Color(Color::from_rgba(
-                        1.0, 1.0, 1.0, 0.12,
-                    ))),
-                    ..Default::default()
-                })
-        };
-
-        let mut dock_row = row![left_btn, Space::with_width(2), v_sep(), Space::with_width(2)]
-            .spacing(3)
-            .align_y(Alignment::Center);
+        let mut dock = row![tip(start, "Start".into()), divider()].spacing(3).align_y(Alignment::Center);
         for app in &self.pinned_apps {
-            let matching: Vec<&WindowInfo> = self
-                .windows
-                .iter()
-                .filter(|w| window_matches_pinned(&app.id, w))
-                .collect();
-            let focused = matching.iter().any(|w| w.activated && !w.minimized);
-            let open = !matching.is_empty() || self.is_proc_running(app);
-
-            let icon_el: Element<'_, Message> = if let Some(handle) = self.icons.for_app(app) {
-                image(handle)
-                    .width(Length::Fixed(24.0))
-                    .height(Length::Fixed(24.0))
-                    .into()
-            } else {
-                text(&app.icon_badge).size(11).color(TEXT_SECONDARY).into()
+            let mut windows = self.windows.iter().filter(|w| window_matches_pinned(&app.id, w)).peekable();
+            let open = windows.peek().is_some() || self.is_proc_running(app);
+            let focused = windows.any(|w| w.activated && !w.minimized);
+            let picture = match self.icons.for_app(app) {
+                Some(handle) => image(handle).width(25).height(25).into(),
+                None => ui::icon(g::PACKAGE, 21.0).into(),
             };
-
-            let (ind_str, ind_col) = if focused {
-                ("━━", Color::from_rgb(0.96, 0.96, 0.98))
-            } else if open {
-                ("•", Color::from_rgba(1.0, 1.0, 1.0, 0.55))
-            } else {
-                ("•", Color::TRANSPARENT)
-            };
-
-            let btn = mouse_area(
-                button(
-                    column![icon_el, text(ind_str).size(5).color(ind_col)]
-                        .align_x(Alignment::Center)
-                        .spacing(1),
-                )
-                .padding([4, 9])
-                .style(move |t, s| dock_icon_style(t, s, focused, open))
-                .on_press(Message::ClickPinnedApp(app.id.clone())),
-            )
-            .on_right_press(Message::RightClickPinnedApp(app.id.clone()));
-
-            let tip = tooltip(
-                btn,
-                container(text(&app.name).size(11))
-                    .padding([5, 9])
-                    .style(glass_island_style),
-                tooltip::Position::Top,
-            )
-            .gap(8);
-
-            dock_row = dock_row.push(tip);
+            dock = dock.push(tip(
+                program(picture, focused, open, Message::ClickPinnedApp(app.id.clone()))
+                    .on_right_press(Message::RightClickPinnedApp(app.id.clone())),
+                app.name.clone(),
+            ));
         }
 
-        let dynamic_windows: Vec<&WindowInfo> = self
+        let others: Vec<&WindowInfo> = self
             .windows
             .iter()
-            .filter(|w| {
-                !self
-                    .pinned_apps
-                    .iter()
-                    .any(|p| window_matches_pinned(&p.id, w))
-            })
+            .filter(|w| !self.pinned_apps.iter().any(|p| window_matches_pinned(&p.id, w)))
             .take(5)
             .collect();
-
-        if !dynamic_windows.is_empty() {
-            dock_row = dock_row.push(v_sep());
-            for win in dynamic_windows {
-                let focused = win.activated && !win.minimized;
-                let (ind_str, ind_col) = if focused {
-                    ("━━", Color::from_rgb(0.96, 0.96, 0.98))
-                } else {
-                    ("•", Color::from_rgba(1.0, 1.0, 1.0, 0.50))
-                };
-                let icon_el: Element<'_, Message> =
-                    if let Some(handle) = self.icons.for_window(&win.app_id, &win.title) {
-                        image(handle)
-                            .width(Length::Fixed(23.0))
-                            .height(Length::Fixed(23.0))
-                            .into()
-                    } else {
-                        text("◻").size(15).color(TEXT_SECONDARY).into()
-                    };
-                let label = if !win.title.is_empty() {
-                    shorten(&win.title, 22)
-                } else {
-                    shorten(&win.app_id, 22)
-                };
-                let btn = mouse_area(
-                    button(
-                        column![icon_el, text(ind_str).size(5).color(ind_col)]
-                            .align_x(Alignment::Center)
-                            .spacing(1),
-                    )
-                    .padding([4, 8])
-                    .style(move |t, s| dock_icon_style(t, s, focused, true))
-                    .on_press(Message::ClickDynamicWindow(win.id)),
-                )
-                .on_right_press(Message::RightClickDynamicWindow(win.id, label.clone()));
-
-                let tip = tooltip(
-                    btn,
-                    container(text(label).size(11))
-                        .padding([5, 9])
-                        .style(glass_island_style),
-                    tooltip::Position::Top,
-                )
-                .gap(8);
-
-                dock_row = dock_row.push(tip);
-            }
+        if !others.is_empty() {
+            dock = dock.push(divider());
+        }
+        for w in others {
+            let picture = match self.icons.for_window(&w.app_id, &w.title) {
+                Some(handle) => image(handle).width(25).height(25).into(),
+                None => ui::icon(g::WINDOW, 21.0).into(),
+            };
+            let name = shorten(if w.title.is_empty() { &w.app_id } else { &w.title }, 34);
+            dock = dock.push(tip(
+                program(picture, w.activated && !w.minimized, true, Message::ClickDynamicWindow(w.id))
+                    .on_right_press(Message::RightClickDynamicWindow(w.id, name.clone())),
+                name,
+            ));
         }
 
-        // Compact Tools seamlessly joined inside the floating dock (quiet monochrome text + 6px status dots)
-        let hub_active = self.active_panel.as_deref() == Some("hub");
-        let ports_active = self.active_panel.as_deref() == Some("ports");
-        let ai_active = self.active_panel.as_deref() == Some("ai");
-        let clip_active = self.active_panel.as_deref() == Some("clip");
+        let servers = match self.active_ports.as_slice() {
+            [] => "Servers: none running".to_string(),
+            [one] => format!("Server running on port {}", one.port),
+            many => format!("{} servers running", many.len()),
+        };
+        let ai = if self.ai_radar.ollama_online { "Local AI: running" } else { "Local AI: not running" };
+        dock = dock
+            .push(divider())
+            .push(tool(g::GRID, false, open_panel == "hub", "Hub (Win+K)".into(), Message::TogglePanel("hub".into())))
+            .push(tool(g::SERVER, !self.active_ports.is_empty(), open_panel == "ports", servers, Message::TogglePanel("ports".into())))
+            .push(tool(g::SPARKLES, self.ai_radar.ollama_online, open_panel == "ai", ai.into(), Message::TogglePanel("ai".into())))
+            .push(tool(g::MIC, false, false, "Jarvis (Win+J)".into(), Message::LaunchJarvis))
+            .push(tool(g::CLIPBOARD, false, open_panel == "clip", "Clipboard (Win+V)".into(), Message::TogglePanel("clip".into())))
+            .push(tool(g::CROP, false, false, "Screenshot (Win+Shift+S)".into(), Message::TriggerSnip));
 
-        let port_label = if let Some(first) = self.active_ports.first() {
-            if self.active_ports.len() == 1 {
-                format!(":{}", first.port)
-            } else {
-                format!(":{} +{}", first.port, self.active_ports.len() - 1)
-            }
-        } else {
-            "Ports".into()
-        };
-        let port_color = if self.active_ports.is_empty() {
-            TEXT_SECONDARY
-        } else {
-            ACCENT_EMERALD
-        };
-        let ai_dot = if self.ai_radar.ollama_online {
-            ACCENT_EMERALD
-        } else {
-            TEXT_MUTED
-        };
-
-        dock_row = dock_row
-            .push(Space::with_width(2))
-            .push(v_sep())
-            .push(Space::with_width(2))
-            .push(
-                button(text("Hub").size(11).color(TEXT_SECONDARY))
-                    .padding([7, 9])
-                    .style(move |t, s| ghost_pill_style(t, s, hub_active))
-                    .on_press(Message::TogglePanel("hub".into())),
-            )
-            .push(
-                button(text(port_label).size(11).color(port_color))
-                    .padding([7, 9])
-                    .style(move |t, s| ghost_pill_style(t, s, ports_active))
-                    .on_press(Message::TogglePanel("ports".into())),
-            )
-            .push(
-                button(
-                    row![
-                        container(Space::with_width(5))
-                            .width(Length::Fixed(5.0))
-                            .height(Length::Fixed(5.0))
-                            .style(move |_| container::Style {
-                                background: Some(iced::Background::Color(ai_dot)),
-                                border: iced::Border {
-                                    radius: 999.0.into(),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            }),
-                        text("AI").size(11).color(TEXT_SECONDARY),
-                    ]
+        // ─── Right side: control center, then the clock with notifications ───
+        let mut state = row![].spacing(9).align_y(Alignment::Center);
+        if let Some(left) = &self.focus_remaining {
+            state = state.push(
+                row![ui::icon(g::CLOCK, 15.0).color(ACCENT), text(left).size(CAPTION).font(MEDIUM)]
                     .spacing(5)
                     .align_y(Alignment::Center),
-                )
-                .padding([7, 9])
-                .style(move |t, s| ghost_pill_style(t, s, ai_active))
-                .on_press(Message::TogglePanel("ai".into())),
-            )
-            .push(
-                tooltip(
-                    button(
-                        row![
-                            container(Space::with_width(5))
-                                .width(Length::Fixed(5.0))
-                                .height(Length::Fixed(5.0))
-                                .style(|_| container::Style {
-                                    background: Some(iced::Background::Color(ACCENT_SKY)),
-                                    border: iced::Border {
-                                        radius: 999.0.into(),
-                                        ..Default::default()
-                                    },
-                                    ..Default::default()
-                                }),
-                            text("Jarvis").size(11).color(Color::from_rgb(0.95, 0.96, 0.98)),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([7, 9])
-                    .style(|t, s| ghost_pill_style(t, s, false))
-                    .on_press(Message::LaunchJarvis),
-                    container(text("J.A.R.V.I.S. Voice HUD (Win+J)").size(11))
-                        .padding([5, 9])
-                        .style(glass_island_style),
-                    tooltip::Position::Top,
-                )
-                .gap(8),
-            )
-            .push(
-                button(text("Clip").size(11).color(TEXT_SECONDARY))
-                    .padding([7, 8])
-                    .style(move |t, s| ghost_pill_style(t, s, clip_active))
-                    .on_press(Message::TogglePanel("clip".into())),
-            )
-            .push(
-                tooltip(
-                    button(text("Snip").size(11).color(TEXT_SECONDARY))
-                        .padding([7, 8])
-                        .style(|t, s| ghost_pill_style(t, s, false))
-                        .on_press(Message::TriggerSnip),
-                    container(text("Snip & OCR (Win+Shift+S)").size(11))
-                        .padding([5, 9])
-                        .style(glass_island_style),
-                    tooltip::Position::Top,
-                )
-                .gap(8),
-            );
-
-        let unified_dock = container(dock_row)
-            .padding([3, 8])
-            .style(glass_island_style);
-
-        // 4. Right Control Island — Focus Timer + Battery % + RAM/GPU + Clock
-        //    Left-click = Control Center | Right-click = Settings
-        let qs_active = matches!(self.active_panel.as_deref(), Some("qs" | "settings"));
-        let ntsync_dot = if self.snapshot.ntsync_ready {
-            ACCENT_EMERALD
-        } else {
-            ACCENT_AMBER
-        };
-        let mem_str = if let Some(gpu) = &self.snapshot.gpu {
-            format!(
-                "{:.1}G · {}°",
-                self.snapshot.used_ram_mb as f32 / 1024.0,
-                gpu.temp_c
-            )
-        } else if self.snapshot.used_ram_mb > 0 {
-            format!("{:.1}G", self.snapshot.used_ram_mb as f32 / 1024.0)
-        } else {
-            "Ready".into()
-        };
-
-        let mut right_items = row![].spacing(6).align_y(Alignment::Center);
-        if let Some(rem) = &self.focus_remaining {
-            right_items = right_items.push(
-                text(format!("Focus {rem}"))
-                    .size(11)
-                    .color(ACCENT_VIOLET),
             );
         }
-        right_items = right_items.push(
-            container(Space::with_width(6))
-                .width(Length::Fixed(6.0))
-                .height(Length::Fixed(6.0))
-                .style(move |_| container::Style {
-                    background: Some(iced::Background::Color(ntsync_dot)),
-                    border: iced::Border {
-                        radius: 999.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-        );
-        right_items = right_items.push(text(mem_str).size(11).color(TEXT_SECONDARY));
-        if let Some(bat) = &self.battery {
-            let bat_col = if bat.charging {
-                ACCENT_EMERALD
-            } else if bat.percent <= 20 {
-                Color::from_rgb(0.96, 0.34, 0.36)
+        if let Some(b) = &self.battery {
+            let color = if b.charging {
+                SUCCESS
+            } else if b.percent <= 20 {
+                DANGER
             } else {
                 TEXT_SECONDARY
             };
-            let prefix = if bat.charging { "+" } else { "" };
-            right_items = right_items.push(
-                text(format!("{prefix}{}%", bat.percent))
-                    .size(11)
-                    .color(bat_col),
+            state = state.push(
+                row![
+                    ui::icon(g::BATTERY, 17.0).color(color),
+                    text(format!("{}%{}", b.percent, if b.charging { " +" } else { "" })).size(CAPTION).font(MEDIUM),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
             );
         }
-        // The clock opens notifications and the calendar
-        let notices_active = self.active_panel.as_deref() == Some("notices");
-        let mut clock = row![
-            text(&self.clock_str).size(12),
-            text(&self.date_str).size(10).color(TEXT_MUTED),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-        if self.unread > 0 {
-            clock = clock.push(text(format!("{} new", self.unread.min(99))).size(10).color(ACCENT_SKY));
+        state = state.push(ui::icon(g::SLIDERS, 17.0));
+        let mut about = "Control center (Win+A)".to_string();
+        if self.snapshot.used_ram_mb > 0 {
+            about += &format!(" · Memory {:.1} GB", self.snapshot.used_ram_mb as f32 / 1024.0);
         }
-        let clock_btn = button(clock)
-            .padding([7, 11])
-            .style(move |t, s| ghost_pill_style(t, s, notices_active))
-            .on_press(Message::TogglePanel("notices".into()));
-
-        let right_btn = mouse_area(
-            button(right_items)
-                .padding([7, 11])
-                .style(move |t, s| ghost_pill_style(t, s, qs_active))
+        if let Some(gpu) = &self.snapshot.gpu {
+            about += &format!(" · Graphics {} °C", gpu.temp_c);
+        }
+        let control = mouse_area(
+            button(container(state).center_y(40))
+                .padding([0, 12])
+                .style(move |t, s| dock_icon_style(t, s, open_panel == "qs" || open_panel.starts_with("settings")))
                 .on_press(Message::TogglePanel("qs".into())),
         )
         .on_right_press(Message::TogglePanel("settings".into()));
 
-        let right_island = container(row![right_btn, clock_btn].spacing(2)).padding([3, 4]).style(glass_island_style);
+        let mut clock = row![
+            text(&self.clock_str).size(BODY).font(SEMIBOLD).color(TEXT_PRIMARY),
+            text(&self.date_str).size(CAPTION).color(TEXT_SECONDARY),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+        if self.unread > 0 {
+            clock = clock.push(
+                row![ui::icon(g::BELL, 15.0).color(ACCENT), text(self.unread.min(99)).size(CAPTION).font(MEDIUM).color(TEXT_PRIMARY)]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+            );
+        }
+        let clock = button(container(clock).center_y(40))
+            .padding([0, 12])
+            .style(move |t, s| dock_icon_style(t, s, open_panel == "notices"))
+            .on_press(Message::TogglePanel("notices".into()));
 
+        let island = |content| container(content).height(BAR_HEIGHT as f32).center_y(BAR_HEIGHT as f32).padding([0, 5]).style(glass_island_style);
         container(
             row![
                 Space::with_width(Length::FillPortion(1)),
-                unified_dock,
+                island(dock),
                 Space::with_width(Length::FillPortion(1)),
-                right_island,
+                island(row![tip(control, about), tip(clock, "Notifications and calendar (Win+N)".into())].spacing(2)),
             ]
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+            .align_y(Alignment::Center),
         )
-        .width(Length::Fill)
         .height(Length::Fill)
-        .center_y(Length::Fill)
+        .align_y(Alignment::End)
         .into()
     }
+}
+
+fn divider<'a>() -> Element<'a, Message> {
+    container(iced::widget::vertical_rule(1).style(hairline_style)).height(24).padding([0, 4]).into()
+}
+
+fn tip<'a>(what: impl Into<Element<'a, Message>>, name: String) -> Element<'a, Message> {
+    tooltip(what, container(text(name).size(CAPTION)).padding([5, 9]).style(tooltip_style), tooltip::Position::Top)
+        .gap(8)
+        .into()
+}
+
+/// A program: a line under it when it has the focus, a dot when it is open.
+fn program<'a>(picture: Element<'a, Message>, focused: bool, open: bool, act: Message) -> MouseArea<'a, Message> {
+    let mark = container(Space::new(if focused { 16 } else { 4 }, 3)).style(move |_| container::Style {
+        background: Some(if focused { ACCENT } else if open { TEXT_MUTED } else { Color::TRANSPARENT }.into()),
+        border: iced::Border { radius: 2.0.into(), ..Default::default() },
+        ..Default::default()
+    });
+    mouse_area(
+        button(
+            container(column![Space::with_height(3), picture, mark].spacing(3).align_x(Alignment::Center)).center(40),
+        )
+        .padding(0)
+        .style(move |t, s| dock_icon_style(t, s, focused))
+        .on_press(act),
+    )
+}
+
+/// A tool of the shell. The dot says that something is running behind it.
+fn tool<'a>(glyph: char, running: bool, open: bool, name: String, act: Message) -> Element<'a, Message> {
+    let dot = running.then(|| container(ui::dot(SUCCESS)).align_right(Length::Fill).padding([5, 5]));
+    tip(
+        button(
+            iced::widget::stack![container(ui::icon(glyph, 19.0)).center(Length::Fill)].push_maybe(dot).width(36).height(40),
+        )
+        .padding(0)
+        .style(move |t, s| dock_icon_style(t, s, open))
+        .on_press(act),
+        name,
+    )
 }
 
 impl KodaBar {

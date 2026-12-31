@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=Vetra WinBox (.exe Runner)
-Comment=Run Windows .exe and .msi applications with Wine
+Name=Windows programs
+Comment=Starts .exe and .msi files
 Exec=/usr/local/bin/vibe-exe run %f
 Icon=/usr/share/kodaos/icons/wine.png
 Terminal=false

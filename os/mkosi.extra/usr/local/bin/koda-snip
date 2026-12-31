@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # VetraOS Snip & Vision OCR (Win+Shift+S)
 # Drag-select any screen region -> copies PNG, saves screenshot, extracts OCR text,
-# and opens the Vetra Snip floating action overlay (Copy / OCR / Annotate / Ask AI).
+# and opens the floating action overlay (Copy / OCR / Annotate / Ask AI).
 set -euo pipefail
 
 DIR="${HOME}/Pictures/Screenshots"
@@ -12,17 +12,17 @@ RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 [ -d "$RT" ] || { RT="$HOME/.vibeos/run"; mkdir -p "$RT" && chmod 700 "$RT"; }
 OCR_FILE="$RT/koda-snip-ocr.txt"
 
-GEOM="$(slurp -b '#080c1488' -c '#38bdf8ff' -w 2 2>/dev/null || true)"
+GEOM="$(slurp -b '#0a0a0c99' -c '#5cc2faff' -w 2 2>/dev/null || true)"
 if [ -z "$GEOM" ]; then
   exit 0
 fi
 
 if ! grim -g "$GEOM" "$OUT"; then
-  notify-send -a "Vetra Snip" "Screenshot Failed" "The screen could not be captured" 2>/dev/null || true
+  notify-send -a "Screenshots" "No screenshot" "The screen could not be read. Try again." 2>/dev/null || true
   exit 1
 fi
-TITLE="Screenshot Copied"
-wl-copy --type image/png < "$OUT" 2>/dev/null || TITLE="Screenshot Saved (not copied)"
+TITLE="Screenshot copied"
+wl-copy --type image/png < "$OUT" 2>/dev/null || TITLE="Screenshot saved, but not copied"
 
 rm -f "$OCR_FILE"
 if command -v tesseract >/dev/null 2>&1; then
@@ -30,7 +30,7 @@ if command -v tesseract >/dev/null 2>&1; then
 fi
 
 if command -v notify-send >/dev/null 2>&1; then
-  notify-send -a "Vetra Snip" "$TITLE" "Saved to Pictures/Screenshots"
+  notify-send -a "Screenshots" "$TITLE" "It is also in Pictures/Screenshots."
 fi
 
 /usr/local/bin/koda-toggle-panel "snip:${OUT}"

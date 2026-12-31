@@ -331,6 +331,7 @@ pub(crate) struct Conversation<'a> {
     system: String,
     tools: Vec<ToolSpec>,
     messages: Vec<Value>,
+    quick: bool,
 }
 
 impl<'a> Conversation<'a> {
@@ -359,7 +360,14 @@ impl<'a> Conversation<'a> {
             system: system.to_string(),
             tools,
             messages: Vec::new(),
+            quick: false,
         }
+    }
+
+    /// A spoken conversation: the first word counts more than long thinking. For the small models.
+    pub fn quick(mut self) -> Self {
+        self.quick = true;
+        self
     }
 
     /// Earlier text of the chat. Providers want the person to speak first, and no empty texts.
@@ -434,6 +442,14 @@ impl<'a> Conversation<'a> {
                     "system": self.system,
                     "messages": self.messages,
                 });
+                if self.quick {
+                    body["max_tokens"] = json!(1500);
+                    if self.model.starts_with("claude-haiku-5") {
+                        // Otherwise it thinks before the first word. The larger models refuse this
+                        body["thinking"] = json!({ "type": "disabled" });
+                        body["output_config"] = json!({ "effort": "low" });
+                    }
+                }
                 if !self.tools.is_empty() {
                     // Repeats the same start in every step, so let it be stored
                     body["cache_control"] = json!({ "type": "ephemeral" });
@@ -461,6 +477,9 @@ impl<'a> Conversation<'a> {
                     "systemInstruction": { "parts": [{ "text": self.system }] },
                     "contents": self.messages,
                 });
+                if self.quick && self.model.starts_with("gemini-2.5-flash") {
+                    body["generationConfig"] = json!({ "thinkingConfig": { "thinkingBudget": 0 } });
+                }
                 if !self.tools.is_empty() {
                     let list: Vec<Value> = self
                         .tools
@@ -760,6 +779,24 @@ mod tests {
         assert_eq!((r.calls[0].name.as_str(), &r.calls[0].args), ("read_file", &Ok(json!({"path":"x"}))));
         assert_eq!(r.message["parts"][2]["thoughtSignature"], "S");
         assert_eq!((tokens.input, tokens.output), (9, 5));
+    }
+
+    #[test]
+    fn a_quick_conversation_does_not_think_first() {
+        let cfg = AiHarnessConfig { anthropic_key: "k".into(), gemini_key: "k".into(), ..Default::default() };
+        let body = |p: ProviderKind, model: &str, quick: bool| {
+            let c = Conversation::new(&cfg, &p, model, "sys", Vec::new());
+            let mut c = if quick { c.quick() } else { c };
+            c.push_text(true, "Hello");
+            c.request().unwrap().2
+        };
+        let b = body(ProviderKind::Anthropic, "claude-haiku-5-5", true);
+        assert_eq!((&b["thinking"]["type"], &b["output_config"]["effort"], &b["max_tokens"]), (&json!("disabled"), &json!("low"), &json!(1500)));
+        // The larger models refuse a request with this
+        assert!(body(ProviderKind::Anthropic, "claude-opus-5-6", true).get("thinking").is_none());
+        assert!(body(ProviderKind::Anthropic, "claude-haiku-5-5", false).get("thinking").is_none());
+        assert_eq!(body(ProviderKind::Gemini, "gemini-2.5-flash", true)["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+        assert!(body(ProviderKind::Gemini, "gemini-2.5-flash", false).get("generationConfig").is_none());
     }
 
     #[test]

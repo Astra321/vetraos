@@ -1,17 +1,54 @@
-/* VetraOS — Unified sleek GTK4 styling */
+/* VetraOS look for GTK 4 programs. Colours as in docs/DESIGN.md */
+@define-color accent_color #5cc2fa;
+@define-color accent_bg_color #5cc2fa;
+@define-color accent_fg_color #0d0d12;
+@define-color destructive_color #ff7378;
+@define-color success_color #3dd994;
+@define-color warning_color #f5bd47;
+@define-color window_bg_color #0a0a0c;
+@define-color window_fg_color #f4f4f7;
+@define-color view_bg_color #0f0f12;
+@define-color view_fg_color #f4f4f7;
+@define-color headerbar_bg_color #0f0f12;
+@define-color headerbar_fg_color #f4f4f7;
+@define-color sidebar_bg_color #0f0f12;
+@define-color card_bg_color #16161a;
+@define-color popover_bg_color #212127;
+@define-color dialog_bg_color #16161a;
+
 window, .background {
-  background-color: #0b101b;
-  color: #e6edf7;
+  background-color: #0a0a0c;
+  color: #f4f4f7;
+}
+
+headerbar {
+  background-color: #0f0f12;
+  background-image: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: none;
 }
 
 button {
-  border-radius: 9px;
+  border-radius: 8px;
 }
 
 entry {
-  border-radius: 10px;
+  border-radius: 8px;
+  background-color: #0a0a0c;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f4f4f7;
 }
 
 scrollbar slider {
   border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+scrollbar slider:hover {
+  background-color: rgba(255, 255, 255, 0.38);
+}
+
+selection {
+  background-color: #5cc2fa;
+  color: #0d0d12;
 }

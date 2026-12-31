@@ -1,14 +1,15 @@
-# VetraOS — Floating Glass Desktop Notifications (mako)
+# VetraOS notifications. Colours as in docs/DESIGN.md
 font=Inter 10
-background-color=#090d16ee
-text-color=#eef4ff
-border-color=#38bdf866
+background-color=#121215f7
+text-color=#f4f4f7
+border-color=#ffffff1f
 border-size=1
 border-radius=14
-padding=12,14
-margin=14,14,14,14
-width=330
-height=110
+padding=14,16
+margin=14
+width=360
+height=140
+format=<b>%s</b>\n%b
 default-timeout=5000
 ignore-timeout=0
 # Kept for the notification list (Win+N)
@@ -17,10 +18,10 @@ anchor=top-right
 layer=overlay
 icons=1
 max-icon-size=36
-progress-color=over #38bdf844
+progress-color=over #5cc2fa33
 
 [urgency=high]
-border-color=#f87171cc
+border-color=#ff7378cc
 default-timeout=0
 
 [mode=dnd]
