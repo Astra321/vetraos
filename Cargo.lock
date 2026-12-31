@@ -3973,7 +3973,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibe-core"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3988,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-exe"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3998,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-session"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "anyhow",
  "vibe-core",
@@ -4006,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-shell"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-skills"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-tools"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "anyhow",
  "chrono",

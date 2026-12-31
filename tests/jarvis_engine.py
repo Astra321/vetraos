@@ -116,5 +116,60 @@ ck("a stop starts no second voice",asyncio.run(stop_stream()) is True and len(vo
 MODE="broken"
 ck("without network the offline voice speaks",asyncio.run(asyncio.wait_for(say(),20)) is True and len(voices)==2 and offline==["x y"],(voices,offline))
 ck("offline pid gone",not je.SPEAK_PID_FILE.exists())
+# end of a recording: judged against the room, at any loudness
+def ends(levels,**k):
+    g=je.SpeechGate(**{"max_sec":30,"silence_sec":1.5,"start_timeout":7,**k})
+    for i,l in enumerate(levels):
+        w=g.feed(l)
+        if w: return round((i+1)/10,1),w
+    return None
+import random; random.seed(1)
+def talk(vol,room,sec): return [room*random.uniform(.9,1.1)+(vol*random.uniform(.15,1) if i%6 else 0) for i in range(int(sec*10))]
+for vol,room in ((6000,60),(600,40),(80,12),(30,4),(900,300)):
+    quiet=lambda s:[room*random.uniform(.9,1.1) for _ in range(int(s*10))]
+    t,w=ends(talk(vol,room,5)+quiet(9)) or (0,""); ck(f"gate at once {vol}",w=="silence" and 5<=t<=6.7,(t,w))
+    t,w=ends(quiet(1)+talk(vol,room,3)+quiet(1)+talk(vol,room,3)+quiet(9)) or (0,""); ck(f"gate pause {vol}",w=="silence" and 8<=t<=9.7,(t,w))
+    ck(f"gate nobody {vol}",ends(quiet(20))==(7.0,"nothing"),ends(quiet(20)))
+ck("gate knock",ends([10]*10+[900]+[10]*100)==(7.0,"nothing")); ck("gate max",ends(talk(900,20,60))==(30.0,"max"))
+# languages: never all 99
+env=dict(os.environ); [os.environ.pop(k,None) for k in ("LC_ALL","LC_MESSAGES","LANG")]
+L=lambda lang="",**c:(os.environ.__setitem__("LANG",lang),je.spoken_languages(c))[1]
+for want,got in ((["en"],L()),(["en"],L("C.UTF-8")),(["en"],L("en_US.UTF-8")),(["de","en"],L("de_DE.UTF-8")),(["en","ar"],L("en_US.UTF-8",voice="ar-EG-SalmaNeural")),
+    (["en"],L("de_DE.UTF-8",language="en")),(["en","ar"],L(language="en,ar")),([],L(language="any"))): ck(f"languages {want}",want==got,got)
+os.environ.clear(); os.environ.update(env)
+# settings nobody chose are not kept, chosen ones are
+je.JARVIS_CFG_PATH.parent.mkdir(parents=True,exist_ok=True)
+def conf(d): je.JARVIS_CFG_PATH.write_text(json.dumps(d)); return je.load_jarvis_cfg()
+c=conf({"whisper_model":"base","silence_sec":1.25,"max_listen_sec":18}); ck("old defaults",(c["whisper_model"],c["silence_sec"],c["max_listen_sec"])==("auto",1.5,30),c)
+c=conf({"whisper_model":"medium","silence_sec":2.0}); ck("own choice",(c["whisper_model"],c["silence_sec"])==("medium",2.0),c)
+# what Whisper is asked, and that a guess is not passed on as if it had been said
+asked=[]; SAY=("Open the terminal.",-0.3,1.0); BIG=False
+class W:
+    def __init__(self,name,**k):
+        if k.get("local_files_only") and not BIG: raise OSError("not here")
+        self.name=name
+    def detect_language(self,a,**k): return "zh",0.5,[("zh",0.5),("ar",0.2),("en",0.1)]
+    def transcribe(self,a,**k):
+        asked.append((self.name,k)); t,s,c=SAY
+        return [types.SimpleNamespace(text=t,start=0.0,end=1.0,avg_logprob=s,compression_ratio=c)] if t else [],None
+sys.modules["faster_whisper"]=types.SimpleNamespace(WhisperModel=W); je.log_vetra_error=lambda *a:None
+def hear(say,**c):
+    global SAY; SAY=say; asked.clear(); conf({"language":"en",**c}); return je.transcribe_wav("x.wav","auto")
+ck("heard",hear(SAY)==(True,"Open the terminal.")); n,k=asked[0]
+ck("asked",(n,k["language"],k["beam_size"],k["temperature"],k["hotwords"])==("base","en",5,0.0,"Jarvis"),(n,k))
+ck("a guess",hear(("The shits are the locked guys",-1.0,1.0))[0] is False); ck("base may be less sure",hear(("Stop!",-0.85,1.0))[0] is True)
+ck("stuck",hear(("la la la la",-0.1,3.0))[0] is False); ck("silence asks twice",hear(("",0,0))[0] is False and len(asked)==2)
+hear(SAY,language="en,ar"); ck("only between the two",asked[0][1]["language"]=="ar",asked); hear(SAY,language="any"); ck("any",asked[0][1]["language"] is None)
+je._WHISPER_MODEL_CACHE.clear(); BIG=True; hear(SAY); ck("better model",asked[0][0]=="small",asked); ck("better model is stricter",hear(("Stop!",-0.85,1.0))[0] is False)
+# a whole recording from an imitation microphone: a pause of one second does not end it
+import wave, select as realsel
+if os.name=="nt": sys.modules["select"]=types.SimpleNamespace(select=lambda r,w,x,t:(r,w,x))
+MIC="""import sys,random,struct
+def part(v,n):
+    for i in range(n): sys.stdout.buffer.write(struct.pack('<1600h',*[int(random.gauss(0,v if i%6 else 20)) for _ in range(1600)]))
+part(20,5);part(600,20);part(20,10);part(600,20);part(20,60)"""
+je._resolve_live_recorder_cmd=lambda:([sys.executable,"-c",MIC],"imitation"); je.publish_live_state=lambda *a,**k:None
+ok,msg,ms=je.record_voice_vad(str(T/"rec.wav")); ck("whole recording",ok and 6800<=ms<=7300,(ok,msg,ms))
+with wave.open(str(T/"rec.wav")) as w: ck("wav",(w.getframerate(),w.getnchannels(),w.getnframes())==(16000,1,ms*16),w.getparams())
 print("jarvis-tests bad",bad)
 sys.exit(1 if bad else 0)

@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -250,11 +251,17 @@ DEFAULT_JARVIS_CFG = {
     "pitch": "+0Hz",
     "auto_speak": True,
     "chimes": True,
-    "whisper_model": "base",
+    # "auto": the more accurate model once it is on this computer, "base" until then
+    "whisper_model": "auto",
+    # What you speak: "en", "ar", "en,ar", "any", or "auto" for the language of the system
+    "language": "auto",
     "wake_word": "jarvis",
-    "silence_sec": 1.25,
-    "max_listen_sec": 18,
+    "silence_sec": 1.5,
+    "max_listen_sec": 30,
 }
+
+# Until 2.8.0 these defaults were written into everybody's settings file. Nobody chose them.
+OLD_DEFAULTS = {"whisper_model": "base", "silence_sec": 1.25, "max_listen_sec": 18}
 
 
 # ─── Config & Harness Loading ────────────────────────────────────────────────
@@ -265,7 +272,7 @@ def load_jarvis_cfg() -> dict:
         if JARVIS_CFG_PATH.exists():
             data = json.loads(JARVIS_CFG_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                cfg.update(data)
+                cfg.update({k: v for k, v in data.items() if OLD_DEFAULTS.get(k) != v})
     except Exception:
         pass
     return cfg
@@ -1369,10 +1376,54 @@ def _resolve_live_recorder_cmd() -> tuple[list[str], str]:
     return ([], "")
 
 
+class SpeechGate:
+    """Decides from the loudness of each 0.1 s when somebody has finished speaking.
+
+    Everything is measured against the room and the voice itself, never against a fixed loudness: the
+    same sentence is 100 times louder on one microphone than on another."""
+
+    CHUNK_SEC = 0.1
+
+    def __init__(self, max_sec: float, silence_sec: float, start_timeout: float) -> None:
+        self.max_sec, self.silence_sec, self.start_timeout = max_sec, silence_sec, start_timeout
+        self.levels: list[float] = []
+        self.started = False
+        self.quiet = 0  # chunks since the last sound of the voice
+        self.loud_run = 0
+
+    def floor(self) -> float:
+        """Loudness of the room. Even without a pause, the gaps between words come close to it."""
+        ordered = sorted(self.levels[-100:])
+        return max(ordered[len(ordered) // 10], 1.0)
+
+    def feed(self, level: float) -> str:
+        """Returns why the recording ends, or "" while it goes on."""
+        self.levels.append(level)
+        floor = self.floor()
+        if self.started:
+            # The voice counts until it has nearly sunk to the room: the end of a sentence is quiet
+            loud = sorted(self.levels[-100:])
+            voice = loud[int(len(loud) * 0.9)]
+            sounding = level > floor + max(0.12 * (voice - floor), 0.5 * floor)
+        else:
+            sounding = level > floor * 2.5 + 3.0
+        self.loud_run = self.loud_run + 1 if sounding else 0
+        if self.loud_run >= 2:  # one alone is a click or a knock
+            self.started = True
+        if self.started:
+            self.quiet = 0 if sounding else self.quiet + 1
+        seconds = len(self.levels) * self.CHUNK_SEC
+        if self.started and self.quiet * self.CHUNK_SEC >= self.silence_sec - 1e-6:
+            return "silence"
+        if not self.started and seconds >= self.start_timeout:
+            return "nothing"
+        return "max" if seconds >= self.max_sec else ""
+
+
 def record_voice_vad(
     out_wav: str,
-    max_sec: float = 16.0,
-    silence_sec: float = 1.35,
+    max_sec: float = 30.0,
+    silence_sec: float = 1.5,
     start_timeout: float = 7.0,
     log_silence: bool = True,
     _retried_fix: bool = False,
@@ -1405,22 +1456,14 @@ def record_voice_vad(
     chunk_bytes = 3200  # 100ms at 16kHz, 16-bit mono
     buf = bytearray()
     frames: list[bytes] = []
-    ambient_samples: list[float] = []
-    speech_started = False
-    silence_chunks = 0
     peak_rms = 0.0
-    noise_floor = 60.0
+    gate = SpeechGate(max_sec, silence_sec, start_timeout)
+    ended = ""
     started_at = time.monotonic()
-    threshold = 120.0
 
     try:
-        while True:
-            elapsed = time.monotonic() - started_at
-            if elapsed >= max_sec:
-                break
-            if not speech_started and elapsed >= start_timeout:
-                break
-
+        # The clock is only for a microphone that delivers nothing or too little
+        while not ended and time.monotonic() - started_at < max_sec + 3.0:
             ready, _, _ = select.select([fd], [], [], 0.15)
             if not ready:
                 if proc.poll() is not None:
@@ -1440,29 +1483,10 @@ def record_voice_vad(
                 rms = _pcm_rms(chunk)
                 if rms > peak_rms:
                     peak_rms = rms
-                publish_live_state("listening", min(1.0, rms / max(1800.0, noise_floor * 3.0)))
-
-                # Calibrate ambient noise floor over the first 0.3s (no low 1400 ceiling so high-gain mics still detect silence!)
-                if len(ambient_samples) < 3:
-                    ambient_samples.append(rms)
-                    if len(ambient_samples) == 3:
-                        noise_floor = min(ambient_samples) * 0.7 + (sum(ambient_samples) / 3.0) * 0.3
-                        threshold = max(75.0, min(20000.0, noise_floor * 1.65 + 45.0))
-                    continue
-
-                if rms >= threshold:
-                    speech_started = True
-                    silence_chunks = 0
-                else:
-                    # Gently adapt noise floor downward/upward during quiet frames
-                    noise_floor = noise_floor * 0.88 + rms * 0.12
-                    threshold = max(75.0, min(20000.0, noise_floor * 1.65 + 45.0))
-                    if speech_started:
-                        silence_chunks += 1
-                        if silence_chunks * 0.1 >= silence_sec:
-                            break
-            if speech_started and silence_chunks * 0.1 >= silence_sec:
-                break
+                ended = gate.feed(rms)
+                publish_live_state("listening", min(1.0, rms / max(1800.0, gate.floor() * 3.0)))
+                if ended:
+                    break
         if len(buf) >= 2:
             frames.append(bytes(buf[: len(buf) - (len(buf) % 2)]))
     finally:
@@ -1491,7 +1515,7 @@ def record_voice_vad(
                 )
         msg = f"Mic captured near-zero audio (peak_rms={peak_rms:.1f}, src={rec_name}). Check Fn+F9 hardware mic-mute or click Fix Mic."
         if log_silence:
-            log_vetra_error("jarvis-mic", "MIC_SILENT", msg, f"threshold={threshold:.1f}, dur_ms={dur_ms}")
+            log_vetra_error("jarvis-mic", "MIC_SILENT", msg, f"room={gate.floor():.1f}, dur_ms={dur_ms}")
         return False, msg, dur_ms
 
     norm_pcm = _normalize_pcm16(raw_pcm)
@@ -1523,43 +1547,109 @@ def _load_pcm16_wav_f32(wav_path: str):
     return wav_path
 
 
-def transcribe_wav(wav_path: str, model_size: str = "base", log_silence: bool = True) -> tuple[bool, str]:
+_WHISPER_LOCK = threading.Lock()
+BETTER_WHISPER = "small"
+# Below this the model is guessing. Measured with speech in a room with echo and with speech played
+# backwards: what was understood is above, invented text mostly below. The small model is never as sure
+SURE_ENOUGH = {"better": -0.75, "base": -0.9}
+
+
+def _whisper_model(size: str):
+    """The speech model and its limit of certainty, loaded once. "auto" never starts a large download in
+    the middle of a sentence."""
+    from faster_whisper import WhisperModel
+
+    with _WHISPER_LOCK:
+        if size not in _WHISPER_MODEL_CACHE:
+            opts = {"device": "cpu", "compute_type": "int8", "cpu_threads": min(6, max(2, (os.cpu_count() or 4) // 2))}
+            if size in ("auto", BETTER_WHISPER):
+                try:
+                    loaded = WhisperModel(BETTER_WHISPER, local_files_only=True, **opts), SURE_ENOUGH["better"]
+                except Exception:
+                    loaded = WhisperModel("base", **opts), SURE_ENOUGH["base"]
+            else:
+                loaded = WhisperModel(size, **opts), SURE_ENOUGH["base"]
+            _WHISPER_MODEL_CACHE[size] = loaded
+        return _WHISPER_MODEL_CACHE[size]
+
+
+def warm_up_whisper() -> None:
+    try:
+        _whisper_model(load_jarvis_cfg().get("whisper_model", "auto"))
+    except Exception:
+        pass  # transcribe_wav tries again and reports it
+
+
+def spoken_languages(cfg: dict) -> list[str]:
+    """The languages Jarvis may write; empty means any. Guessing among all 99 turns unclear English into
+    Chinese or Portuguese."""
+    choice = str(cfg.get("language") or "auto").lower().strip()
+    if choice == "any":
+        return []
+    if choice != "auto":
+        return [c for c in re.split(r"[,\s]+", choice) if c] or ["en"]
+    system = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "").lower()
+    code = re.match(r"([a-z]{2})(?:[_.@-]|$)", system)
+    langs = [code.group(1)] if code else ["en"]
+    if str(cfg.get("voice", "")).startswith("ar-") and "ar" not in langs:
+        langs.append("ar")
+    if "en" not in langs:
+        langs.append("en")
+    return langs
+
+
+def _choose_language(model, audio, langs: list[str]) -> str | None:
+    if len(langs) < 2:
+        return langs[0] if langs else None
+    try:
+        probs = dict(model.detect_language(audio, vad_filter=True)[2])
+        return max(langs, key=lambda c: probs.get(c, 0.0))
+    except Exception:
+        return langs[0]
+
+
+def _hear(model, audio, language: str | None, name: str = "", **vad) -> tuple[str, float]:
+    """The text, and how sure the model is of it: 0 is certain, -1 is a guess."""
+    segments, _info = model.transcribe(
+        audio,
+        language=language,
+        beam_size=5,
+        # Otherwise it tries up to five times more with growing chance when unsure: slow, and invented text
+        temperature=0.0,
+        vad_filter=True,
+        condition_on_previous_text=False,
+        hotwords=name or None,  # otherwise "Jarvis" becomes "Travis" or "Dress"
+        **({"vad_parameters": vad} if vad else {}),
+    )
+    heard = [seg for seg in segments if seg.text.strip()]
+    seconds = sum(max(seg.end - seg.start, 0.01) for seg in heard)
+    sure = sum(seg.avg_logprob * max(seg.end - seg.start, 0.01) for seg in heard) / seconds if heard else 0.0
+    if any(seg.compression_ratio > 2.4 for seg in heard):
+        sure = -9.0  # the same words over and over: it got stuck
+    return " ".join(seg.text.strip() for seg in heard), sure
+
+
+def transcribe_wav(wav_path: str, model_size: str = "auto", log_silence: bool = True) -> tuple[bool, str]:
     """Transcribes speech locally using faster-whisper int8 on CPU (leaves GPU VRAM free for Ollama)."""
     try:
-        from faster_whisper import WhisperModel
-
-        model = _WHISPER_MODEL_CACHE.get(model_size)
-        if model is None:
-            model = WhisperModel(
-                model_size,
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=min(8, max(4, os.cpu_count() or 4)),
-            )
-            _WHISPER_MODEL_CACHE[model_size] = model
+        cfg = load_jarvis_cfg()
+        model, limit = _whisper_model(model_size)
         audio_input = _load_pcm16_wav_f32(wav_path)
-        segments, _info = model.transcribe(
-            audio_input,
-            beam_size=1,
-            vad_filter=True,
-            condition_on_previous_text=False,
-        )
-        text = " ".join(seg.text.strip() for seg in segments).strip()
+        language = _choose_language(model, audio_input, spoken_languages(cfg))
+        name = "جارفيس" if language == "ar" else str(cfg.get("wake_word") or "jarvis").title()
+        text, sure = _hear(model, audio_input, language, name)
         if not text:
-            # Once more with a more sensitive speech filter, for soft laptop microphones. Without any
-            # filter Whisper invents sentences ("Thank you.") out of plain noise.
-            segments2, _ = model.transcribe(
-                audio_input,
-                beam_size=1,
-                vad_filter=True,
-                vad_parameters={"threshold": 0.2},
-                condition_on_previous_text=False,
-            )
-            text = " ".join(seg.text.strip() for seg in segments2 if seg.no_speech_prob < 0.6).strip()
+            # Once more with a more sensitive speech filter, for soft laptop microphones
+            text, sure = _hear(model, audio_input, language, name, threshold=0.2)
         if not text:
             if log_silence:
                 log_vetra_error("jarvis-stt", "STT_EMPTY", "Whisper returned empty transcript after fallback", wav_path)
             return False, "Could not catch any words — try speaking slightly closer to the mic or click Fix Mic."
+        if sure < limit:
+            # Whisper always writes something. A wrong command is worse than being asked to repeat it
+            if log_silence:
+                log_vetra_error("jarvis-stt", "STT_UNSURE", f"Not understood (certainty {sure:.2f})", f"language={language}")
+            return False, "I did not understand that. Please say it again, a little closer to the microphone."
         return True, text
     except ImportError:
         err = "faster-whisper not installed yet. Run: bash ~/Projects/VetraOS/scripts/setup-jarvis.sh"
@@ -2420,7 +2510,7 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                     else:
                         time.sleep(0.4)
                     continue
-                ok_t, heard = transcribe_wav(tmp_wav, cfg.get("whisper_model", "base"), log_silence=False)
+                ok_t, heard = transcribe_wav(tmp_wav, cfg.get("whisper_model", "auto"), log_silence=False)
                 Path(tmp_wav).unlink(missing_ok=True)
                 if not ok_t:
                     continue
@@ -2442,7 +2532,7 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                     cmd_wav = str(_RT_DIR / f"vetra-cmd-{os.getpid()}.wav")
                     ok2, msg2, _ = record_voice_vad(cmd_wav, max_sec=cfg["max_listen_sec"], silence_sec=cfg["silence_sec"])
                     if ok2:
-                        ok_t2, user_text = transcribe_wav(cmd_wav, cfg.get("whisper_model", "base"))
+                        ok_t2, user_text = transcribe_wav(cmd_wav, cfg.get("whisper_model", "auto"))
                         if not ok_t2:
                             print(f"\033[33m{user_text}\033[0m")
                             user_text = ""
@@ -2467,7 +2557,7 @@ def run_interactive_mode(hands_free: bool = False, workspace_str: str | None = N
                         Path(wav_path).unlink(missing_ok=True)
                         continue
                     print(f"\033[90mTranscribing ({dur/1000:.1f}s)...\033[0m", flush=True)
-                    ok_t, heard = transcribe_wav(wav_path, cfg.get("whisper_model", "base"))
+                    ok_t, heard = transcribe_wav(wav_path, cfg.get("whisper_model", "auto"))
                     Path(wav_path).unlink(missing_ok=True)
                     if not ok_t:
                         print(f"\033[33m{heard}\033[0m")
@@ -2542,9 +2632,10 @@ def main() -> None:
     parser.add_argument("--rate", type=str, default=None, help="Speech rate e.g. +6%%")
     parser.add_argument("--stop-speech", action="store_true", help="Immediately interrupt speech")
     parser.add_argument("--listen", action="store_true", help="Record with VAD & transcribe once (JSON)")
-    parser.add_argument("--max-sec", type=float, default=12.0)
-    parser.add_argument("--silence-sec", type=float, default=0.9)
+    parser.add_argument("--max-sec", type=float, default=None)
+    parser.add_argument("--silence-sec", type=float, default=None)
     parser.add_argument("--check-mic", action="store_true", help="Check microphone status (JSON)")
+    parser.add_argument("--get-speech-model", action="store_true", help="Download the more accurate speech model (about 490 MB)")
     parser.add_argument("--fix-mic", action="store_true", help="Auto-unmute & configure PipeWire mic (JSON)")
     parser.add_argument("--chime", type=str, choices=["wake", "start", "done", "error"])
     parser.add_argument("--ask", type=str, help="Run one agentic Jarvis turn and speak the answer")
@@ -2566,6 +2657,12 @@ def main() -> None:
         print(json.dumps(check_microphone()))
         return
 
+    if args.get_speech_model:
+        from faster_whisper import download_model
+
+        download_model(BETTER_WHISPER)
+        return
+
     if args.fix_mic:
         print(json.dumps(fix_microphone()))
         return
@@ -2579,14 +2676,19 @@ def main() -> None:
         if cfg.get("chimes", True) and not args.no_chime:
             play_chime("start")
         wav_path = str(_RT_DIR / f"vetra-listen-{os.getpid()}.wav")
+        # Loading takes seconds: do it while the person is still speaking
+        threading.Thread(target=warm_up_whisper, daemon=True).start()
         ok, msg, dur_ms = record_voice_vad(
-            wav_path, max_sec=args.max_sec, silence_sec=args.silence_sec
+            wav_path,
+            max_sec=args.max_sec or float(cfg["max_listen_sec"]),
+            silence_sec=args.silence_sec or float(cfg["silence_sec"]),
         )
         if not ok:
             Path(wav_path).unlink(missing_ok=True)
             print(json.dumps({"ok": False, "text": "", "error": msg, "duration_ms": dur_ms}))
             return
-        ok_t, text = transcribe_wav(wav_path, cfg.get("whisper_model", "base"))
+        # Without the tone it is hands-free mode, where most sounds are not meant for Jarvis
+        ok_t, text = transcribe_wav(wav_path, cfg.get("whisper_model", "auto"), log_silence=not args.no_chime)
         Path(wav_path).unlink(missing_ok=True)
         print(
             json.dumps(

@@ -161,6 +161,9 @@ enum Message {
     ToggleAutoSpeak,
     SetJarvisVoice(String),
     SetJarvisRate(String),
+    SetSpokenLanguage(&'static str),
+    GetBetterHearing,
+    BetterHearingDone(Result<(), String>),
     TestJarvisVoice,
     CheckMic,
     FixMic,
@@ -205,6 +208,8 @@ struct AiStudio {
     show_jarvis: bool,
     show_memory: bool,
     jarvis: JarvisConfig,
+    /// The more accurate speech model: here, on its way, or not here
+    better_hearing: Option<bool>,
     mic_status: MicStatus,
     listening: bool,
     orb_phase: f32,
@@ -262,6 +267,7 @@ impl AiStudio {
             show_jarvis: false,
             show_memory: false,
             jarvis,
+            better_hearing: vibe_core::jarvis::has_better_hearing().then_some(true),
             mic_status: MicStatus::default(),
             listening: false,
             orb_phase: 0.0,
@@ -795,6 +801,25 @@ impl AiStudio {
                 self.jarvis.rate = r.clone();
                 let _ = save_jarvis_config(&self.jarvis);
                 self.status_note = format!("Jarvis speech pace set to {r}");
+            }
+            Message::SetSpokenLanguage(language) => {
+                self.jarvis.set_language(language);
+                self.status_note = match save_jarvis_config(&self.jarvis) {
+                    Ok(()) => "Jarvis uses this language from the next sentence on.".into(),
+                    Err(e) => format!("The language could not be saved: {e}"),
+                };
+            }
+            Message::GetBetterHearing => {
+                self.better_hearing = Some(false);
+                self.status_note = "Downloading the more accurate speech model (about 490 MB)...".into();
+                return spawn_bg(|| Message::BetterHearingDone(vibe_core::jarvis::get_better_hearing()));
+            }
+            Message::BetterHearingDone(res) => {
+                self.better_hearing = vibe_core::jarvis::has_better_hearing().then_some(true);
+                self.status_note = match res {
+                    Ok(()) => "Jarvis now uses the more accurate speech model.".into(),
+                    Err(e) => format!("The speech model could not be downloaded: {e}"),
+                };
             }
             Message::TestJarvisVoice => {
                 speak_async(
@@ -1555,6 +1580,29 @@ impl AiStudio {
                 .on_press(Message::SetJarvisRate(val.into()))
         };
 
+        let mut spoken = row![text("I speak").size(11).color(TEXT_SECONDARY)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        for (code, name) in vibe_core::jarvis::SPOKEN_LANGUAGES {
+            let on = self.jarvis.language() == code;
+            spoken = spoken.push(
+                button(text(name).size(10))
+                    .padding([5, 10])
+                    .style(move |t, s| pill_button_style(t, s, on))
+                    .on_press(Message::SetSpokenLanguage(code)),
+            );
+        }
+
+        let hearing: Element<'_, Message> = match self.better_hearing {
+            Some(true) => text("More accurate speech model: on").size(10).color(TEXT_MUTED).into(),
+            Some(false) => text("Downloading the more accurate speech model...").size(10).color(TEXT_MUTED).into(),
+            None => button(text("Get the more accurate speech model (490 MB)").size(10))
+                .padding([5, 10])
+                .style(|t, s| pill_button_style(t, s, false))
+                .on_press(Message::GetBetterHearing)
+                .into(),
+        };
+
         let mic_col = if self.mic_status.ready {
             ACCENT_EMERALD
         } else {
@@ -1640,6 +1688,8 @@ impl AiStudio {
                             .on_press(Message::CheckMic),
                     ]
                     .spacing(8),
+                    spoken,
+                    hearing,
                 ]
                 .spacing(8),
             )

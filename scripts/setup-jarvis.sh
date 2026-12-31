@@ -56,6 +56,8 @@ echo "[4/5] Initializing Obsidian Memory Vault (~/VetraMemory), fixing PipeWire 
 /opt/vetra-jarvis/venv/bin/python3 -c "import sys; sys.path.insert(0, '/usr/share/vibeos/jarvis'); import jarvis_engine; v = jarvis_engine.ensure_memory_vault(); print(f'✓ Obsidian Memory Vault ready at {v}')" || true
 /usr/local/bin/vetra-jarvis --fix-mic || true
 /opt/vetra-jarvis/venv/bin/python3 -c "from faster_whisper import WhisperModel; WhisperModel('base', device='cpu', compute_type='int8'); print('✓ Whisper base (int8) cached!')" || true
+echo "Downloading the more accurate speech model (about 490 MB)..."
+/usr/local/bin/vetra-jarvis --get-speech-model || echo "Not downloaded. Jarvis uses the small model until then."
 
 echo "[5/5] Rebuilding Vetra Jarvis HUD (60 FPS Arc-Reactor), AI Studio & Taskbar..."
 if command -v cargo >/dev/null 2>&1 && [ -f "$REPO_DIR/Cargo.toml" ]; then

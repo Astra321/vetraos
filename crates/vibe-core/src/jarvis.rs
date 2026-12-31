@@ -43,8 +43,9 @@ fn default_rate() -> String {
 fn default_pitch() -> String {
     "+0Hz".into()
 }
+/// "auto": the more accurate speech model once it is on this computer, "base" until then.
 fn default_whisper() -> String {
-    "base".into()
+    "auto".into()
 }
 fn default_wake() -> String {
     "jarvis".into()
@@ -111,6 +112,39 @@ pub fn jarvis_config_path() -> PathBuf {
     let dir = vibe_home();
     let _ = fs::create_dir_all(&dir);
     dir.join("jarvis.json")
+}
+
+/// What people can say they speak, and the name shown for it.
+pub const SPOKEN_LANGUAGES: [(&str, &str); 5] =
+    [("auto", "As the system"), ("en", "English"), ("ar", "Arabic"), ("en,ar", "English + Arabic"), ("any", "Any language")];
+
+impl JarvisConfig {
+    pub fn language(&self) -> &str {
+        self.extra.get("language").and_then(|v| v.as_str()).unwrap_or("auto")
+    }
+
+    pub fn set_language(&mut self, language: &str) {
+        self.extra.insert("language".into(), language.into());
+    }
+}
+
+/// The more accurate speech model makes about a quarter of the mistakes in a room with echo.
+pub fn has_better_hearing() -> bool {
+    let cache = std::env::var_os("HF_HOME").map(PathBuf::from).or_else(|| Some(dirs::cache_dir()?.join("huggingface")));
+    let versions = cache.map(|c| c.join("hub/models--Systran--faster-whisper-small/snapshots"));
+    versions
+        .and_then(|d| fs::read_dir(d).ok())
+        .is_some_and(|mut found| found.any(|v| v.is_ok_and(|v| v.path().join("model.bin").exists())))
+}
+
+/// Downloads it, about 490 MB. A broken download goes on where it stopped.
+pub fn get_better_hearing() -> Result<(), String> {
+    let out = Command::new(jarvis_bin()).arg("--get-speech-model").output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no internet connection?").to_string())
 }
 
 pub fn load_jarvis_config() -> JarvisConfig {
@@ -453,6 +487,10 @@ mod tests {
         cfg.chimes = false;
         let out: serde_json::Value = serde_json::to_value(&cfg).unwrap();
         assert_eq!(out["mic_device"], "alsa_input.usb");
+        assert_eq!(cfg.language(), "auto");
+        cfg.set_language("en");
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["language"], "en");
+        assert_eq!(cfg.language(), "en");
         assert_eq!(out["silence_sec"], 1.4);
         assert_eq!(out["voice"], "ar-EG-SalmaNeural");
         assert_eq!(out["chimes"], false);

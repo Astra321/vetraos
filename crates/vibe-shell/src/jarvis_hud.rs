@@ -394,8 +394,8 @@ impl JarvisHud {
                         res.error
                     };
                     self.status_line = err_txt.clone();
-                    // Silence is normal while waiting for the name
-                    let silence = ["No voice", "No speech", "Could not catch"].iter().any(|s| err_txt.contains(s));
+                    // Silence and voices from a television are normal while waiting for the name
+                    let silence = ["No voice", "No speech", "Could not catch", "did not understand"].iter().any(|s| err_txt.contains(s));
                     if self.hands_free && silence {
                         self.consecutive_listen_errors = 0;
                         return listen_again(300);
