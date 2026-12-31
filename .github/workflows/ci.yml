@@ -148,6 +148,11 @@ jobs:
           install -d -o tester -m 0700 "/run/user/$(id -u tester)"
       - name: Every program opens and draws something
         run: runuser -u tester -- env HOME=/home/tester XDG_RUNTIME_DIR="/run/user/$(id -u tester)" bash tests/gui/smoke.sh target/debug gui-pictures
+      - name: Allow ordinary users their own namespaces, as Debian does
+        # The kernel is that of GitHub's Ubuntu computer, which refuses `bwrap` this. It is thrown away afterwards
+        run: |
+          f=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          [ ! -e "$f" ] || { echo "was $(cat "$f")"; echo 0 > "$f"; }
       - name: The AI sandbox holds
         run: runuser -u tester -- env HOME=/home/tester bash tests/sandbox.sh target/debug/vibe-box
       - uses: actions/upload-artifact@v4
