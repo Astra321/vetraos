@@ -93,5 +93,37 @@ try files 50 vetra-files
 try studio 50 vetra-ai-studio
 try voice 5 vetra-jarvis-hud
 try installer 50 vetra-install-gui
+# The screen goes away and comes back, as on many computers during sleep: the bar must be there again
+bar_after_screen_loss() {
+  local output keeper part=0
+  output="$(wlr-randr | awk 'NR == 1 { print $1 }')"
+  # As koda-desktop-start does it: 143 means "start me again"
+  ( while :; do "$BIN/koda-bar"; [ $? -eq 143 ] || break; sleep 0.3; done ) >"$OUT/dock-again.log" 2>&1 </dev/null &
+  keeper=$!
+  drawn() {
+    part=0
+    for _ in $(seq "${GUI_TRIES:-20}"); do
+      sleep 0.7
+      grim -t ppm "$OUT/again.ppm" 2>/dev/null || continue
+      part="$(changed "$OUT/empty.ppm" "$OUT/again.ppm")"
+      [ "$part" -ge 5 ] && return 0
+    done
+    return 1
+  }
+  if ! drawn; then
+    echo "FAIL dock-again drew nothing at the start" >>"$R"
+  else
+    wlr-randr --output "$output" --off; sleep 2; wlr-randr --output "$output" --on; sleep 1
+    if drawn; then
+      grim "$OUT/dock-again.png" 2>/dev/null
+      echo "ok   dock-again ($part of 1000)" >>"$R"
+    else
+      echo "FAIL dock-again: the bar is gone after the screen was away" >>"$R"
+    fi
+  fi
+  kill "$keeper" 2>/dev/null; pkill -x koda-bar; wait "$keeper" 2>/dev/null
+  rm -f "$OUT/again.ppm"
+}
+if command -v wlr-randr >/dev/null; then bar_after_screen_loss; else echo "skip dock-again: wlr-randr is missing" >>"$R"; fi
 rm -f "$OUT/empty.ppm"
 mv "$R" "$OUT/result.txt"

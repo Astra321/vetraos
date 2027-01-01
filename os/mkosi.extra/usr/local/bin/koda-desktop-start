@@ -100,22 +100,26 @@ if [ -x /usr/local/bin/koda-wallpaper ]; then
   /usr/local/bin/koda-wallpaper --restore </dev/null >/dev/null 2>&1 &
 fi
 
-# 8. Launch supervised native Wayland bottom dock (koda-bar) with automatic crash logging & respawn
+# 8. The bar. It is started again whenever it ends, for as long as this session runs: after a
+# crash, a software update, or when its screen went away (sleep, unplugged monitor)
 if ! pgrep -u "$USER" -x koda-bar >/dev/null 2>&1; then
   (
     restarts=0
-    while [ "$restarts" -lt 6 ]; do
+    session_runs() { [ -z "${LABWC_PID:-}" ] || kill -0 "$LABWC_PID" 2>/dev/null; }
+    while session_runs; do
       started="$(date +%s)"
       /usr/local/bin/koda-bar >>"$XDG_RUNTIME_DIR/koda-bar.log" 2>&1
       ec=$?
-      [ "$ec" -eq 0 ] && break
-      # 143: stopped on purpose, by a software update for example
+      session_runs || break
+      # 143: ended on purpose, for an update or because its screen went away
       [ "$ec" -eq 143 ] && { sleep 0.3; continue; }
-      # Only crashes shortly after each other count towards the limit
+      # Only crashes shortly after each other count
       [ $(( $(date +%s) - started )) -gt 120 ] && restarts=0
-      command -v vetra-log >/dev/null 2>&1 && vetra-log koda-bar BAR_CRASH "koda-bar exited with code $ec (restart #$restarts)" "$XDG_RUNTIME_DIR/koda-bar.log"
       restarts=$((restarts + 1))
-      sleep 1
+      [ "$restarts" -le 6 ] && command -v vetra-log >/dev/null 2>&1 && vetra-log koda-bar BAR_CRASH "koda-bar exited with code $ec (restart #$restarts)" "$XDG_RUNTIME_DIR/koda-bar.log"
+      # Without labwc's number the end of the session cannot be seen: then give up at some point
+      [ "$restarts" -ge 6 ] && [ -z "${LABWC_PID:-}" ] && break
+      if [ "$restarts" -lt 6 ]; then sleep 1; else sleep 10; fi
     done
   ) </dev/null >/dev/null 2>&1 &
 fi

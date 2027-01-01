@@ -1,5 +1,6 @@
 mod glyphs;
 mod icons;
+mod screens;
 mod theme;
 mod toplevels;
 mod ui;
@@ -44,6 +45,7 @@ const NAMES_HEIGHT: u32 = 40;
 /// - Zero blocking I/O on the UI thread
 fn main() -> Result<(), iced_layershell::Error> {
     vibe_core::diagnostics::install_panic_hook("koda-bar");
+    screens::wait_for_screen_and_watch();
     KodaBar::run(Settings {
         layer_settings: LayerShellSettings {
             size: Some((0, NAMES_HEIGHT + BAR_HEIGHT)),

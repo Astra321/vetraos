@@ -148,7 +148,8 @@ restart_dock() {
     sleep 0.3
     pgrep -u "$USER" -x koda-bar >/dev/null 2>&1 && return 0
   done
-  nohup /usr/local/bin/koda-bar </dev/null >"$RT/koda-bar.log" 2>&1 9>&- &
+  # 143: its screen went away, for example during sleep, and it wants to be started again
+  nohup bash -c 'while :; do /usr/local/bin/koda-bar; [ $? -eq 143 ] || break; sleep 0.3; done' </dev/null >"$RT/koda-bar.log" 2>&1 9>&- &
   disown 2>/dev/null || true
 }
 

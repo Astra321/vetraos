@@ -133,7 +133,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git gcc libc6-dev pkg-config \
             libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libfontconfig-dev \
-            labwc xwayland grim python3 procps fonts-dejavu-core bubblewrap sudo
+            labwc xwayland grim wlr-randr python3 procps fonts-dejavu-core bubblewrap sudo
           # labwc does not run as root, and "sudo does not work in the sandbox" means nothing without sudo
           useradd -m tester
           echo 'tester ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/tester
