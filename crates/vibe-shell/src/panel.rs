@@ -4,6 +4,7 @@ mod glyphs;
 #[path = "panel_hub.rs"]
 mod hub;
 mod icons;
+mod screens;
 #[path = "panel_settings.rs"]
 mod settings;
 #[path = "panel_shell.rs"]
@@ -137,6 +138,8 @@ fn main() -> Result<(), iced_layershell::Error> {
         let _ = fs::write(runtime_path("koda-panel.pid"), std::process::id().to_string());
         let _ = fs::write(runtime_path("koda-panel.mode"), &mode_arg);
     }
+    // An unseen panel would still count as open, and the next press of its button only close it
+    screens::wait_for_screen_and_watch(if is_osd { || exit_panel(true) } else { || exit_panel(false) });
 
     let anchor_x: Option<i32> = std::env::var("KODA_ANCHOR_X")
         .ok()

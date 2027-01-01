@@ -124,6 +124,38 @@ bar_after_screen_loss() {
   kill "$keeper" 2>/dev/null; pkill -x koda-bar; wait "$keeper" 2>/dev/null
   rm -f "$OUT/again.ppm"
 }
-if command -v wlr-randr >/dev/null; then bar_after_screen_loss; else echo "skip dock-again: wlr-randr is missing" >>"$R"; fi
+
+# A panel that was open then must be closed for real. Unseen, it would still count as open, and its
+# button would need two clicks
+panel_after_screen_loss() {
+  local output pid
+  output="$(wlr-randr | awk 'NR == 1 { print $1 }')"
+  "$BIN/koda-panel" qs >"$OUT/panel-away.log" 2>&1 </dev/null &
+  pid=$!
+  for _ in $(seq "${GUI_TRIES:-20}"); do
+    sleep 0.7
+    grim -t ppm "$OUT/away.ppm" 2>/dev/null && [ "$(changed "$OUT/empty.ppm" "$OUT/away.ppm")" -ge 20 ] && break
+  done
+  rm -f "$OUT/away.ppm"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "FAIL panel-away stopped too early" >>"$R"
+  else
+    wlr-randr --output "$output" --off; sleep 2; wlr-randr --output "$output" --on; sleep 1
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "FAIL panel-away: the panel runs on unseen after the screen was away" >>"$R"
+    elif [ -e "$XDG_RUNTIME_DIR/koda-panel.pid" ]; then
+      echo "FAIL panel-away: the panel still counts as open" >>"$R"
+    else
+      echo "ok   panel-away" >>"$R"
+    fi
+  fi
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+}
+if command -v wlr-randr >/dev/null; then
+  bar_after_screen_loss
+  panel_after_screen_loss
+else
+  echo "skip dock-again and panel-away: wlr-randr is missing" >>"$R"
+fi
 rm -f "$OUT/empty.ppm"
 mv "$R" "$OUT/result.txt"
