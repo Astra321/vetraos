@@ -89,9 +89,9 @@ fi
 # Bun (ultra-fast JS/TS/React runtime)
 curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash || skipped "Bun"
 
-# uv (Rust-powered ultra-fast Python package & venv manager) + Aider
+# uv (Rust-powered ultra-fast Python package & venv manager) + Aider, which does not run on Debian's newer Python
 curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh || skipped "uv"
-su - vibe -c "UV_TOOL_BIN_DIR=/home/vibe/.local/bin /usr/local/bin/uv tool install aider-chat" || skipped "Aider"
+su - vibe -c "UV_TOOL_BIN_DIR=/home/vibe/.local/bin /usr/local/bin/uv tool install --python 3.12 aider-chat" || skipped "Aider"
 
 # OpenCode & Goose (open-source terminal coding agents) installed for user 'vibe'
 su - vibe -c "curl -fsSL https://opencode.ai/install | bash" || skipped "OpenCode"

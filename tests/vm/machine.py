@@ -1,5 +1,5 @@
 """A virtual machine without network, driven over its serial console. Works on Linux and Windows."""
-import io, os, re, shutil, socket, subprocess, tarfile, time
+import atexit, io, os, re, shutil, socket, subprocess, tarfile, time
 from pathlib import Path
 
 WINDOWS = os.name == "nt"
@@ -40,7 +40,8 @@ def pack(target, files):
 class Machine:
     def __init__(self, work, args, uefi=True, ram=2560, port=4555, screen=False):
         self.work, self.port, self.log = Path(work), port, open(Path(work) / "serial.log", "ab")
-        cmd = [tool("qemu-system-x86_64"), "-m", str(ram), "-smp", str(min(4, os.cpu_count() or 2)), "-nic", "none",
+        # A PC of today. On QEMU's default from 1996, Linux 7.3 with UEFI gets no answer from the disc drive.
+        cmd = [tool("qemu-system-x86_64"), "-machine", "q35", "-m", str(ram), "-smp", str(min(4, os.cpu_count() or 2)), "-nic", "none",
                "-serial", f"tcp:127.0.0.1:{port},server=on,wait=on", "-qmp", f"tcp:127.0.0.1:{port + 1},server=on,wait=off",
                "-display", "none", "-vga", "virtio" if screen else "std"]
         if WINDOWS:
@@ -63,6 +64,8 @@ class Machine:
                 cmd += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
                         "-drive", f"if=pflash,format=raw,unit=1,file={store}"]
         self.process = subprocess.Popen([*cmd, *map(str, args)], stdout=open(self.work / "qemu.log", "ab"), stderr=subprocess.STDOUT)
+        # Also after an error: the next test would otherwise talk to this machine
+        atexit.register(self.process.kill)
         self.console = self.connect(port)
         self.text = ""
 

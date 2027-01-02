@@ -51,6 +51,8 @@ jobs:
           fi
       - name: Install it in a virtual machine and start it
         if: always() && hashFiles('build/*.iso') != ''
+        env:
+          PYTHONUNBUFFERED: "1"  # show each step when it happens
         run: |
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso
           sudo chmod 666 /dev/kvm
